@@ -395,6 +395,31 @@ def _looks_like_spawn_failed(output: str, command: str) -> bool:
     )
 
 
+# [Common 17-53] create_project 遇已有 .srcs/ 时 Vivado 报错会诱导加 -force，
+# 但 -force 会零警告静默清空整个 .srcs 源码树。
+_HINT_CREATE_PROJECT_EXISTS = (
+    "\n\n⚠ 高危提示：切勿按 Vivado 报错提示直接追加 '-force'！"
+    "`create_project <PRJ> <DIR> -force` 会静默清空整个 `<DIR>/<PRJ>.srcs/`"
+    "（所有 RTL/XDC/TB/IP 源码将被直接删除且无警告）。\n"
+    "安全做法：\n"
+    "  1. 已有 .xpr 时改用 `open_project <PRJ>.xpr`；\n"
+    "  2. 仅已有 .srcs/ 需补建 .xpr 时，使用 `scaffold_vivado_project(..., "
+    "allow_existing_dir=True, create_xpr=True)` 或先同盘原子改名暂存 `.srcs` "
+    "→ `create_project` → 还原 `.srcs` → `add_files -norecurse`；\n"
+    "  3. 临时派生/变体构建请把输出目录隔离到独立空目录，勿指向工程根。"
+)
+
+
+def _looks_like_create_project_exists(output: str, command: str) -> bool:
+    """[Common 17-53] Project already exists on disk → 严禁直接加 -force 覆盖 .srcs。"""
+    if "[Common 17-53]" in output and "Project already exists on disk" in output:
+        return True
+    return (
+        "please use '-force' option to overwrite" in output
+        and (".srcs" in output or "create_project" in command)
+    )
+
+
 # 超时 hint:_safe_execute except 分支命中超时类异常时追加(超时≠命令失败)
 _HINT_TIMEOUT = (
     "\n\n提示: 超时≠命令失败:Vivado 仍在执行,本 session 在该命令完成前不可用。"
@@ -415,6 +440,7 @@ _QUIRK_HINTS: tuple[tuple, ...] = (
     (_looks_like_wcfg_bom_corrupt, _HINT_WCFG_BOM_CORRUPT, False),
     (_looks_like_project_not_found, _HINT_PROJECT_NOT_FOUND, False),
     (_looks_like_spawn_failed, _HINT_SPAWN_FAILED, False),
+    (_looks_like_create_project_exists, _HINT_CREATE_PROJECT_EXISTS, False),
 )
 
 

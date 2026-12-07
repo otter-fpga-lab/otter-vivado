@@ -31,10 +31,10 @@
 ## 独立 OOC 与批处理 Tcl
 
 1. **无需 `.xpr` 的快速综合**：直接调用 `run_ooc_synth(top=..., part=..., files=[...], clock_port=..., clock_period_ns=...)`，无需手建临时工程、`.work` 或批处理脚本。
-2. **自定义批处理 Tcl**：调用 `run_batch_tcl(tcl_file=... | tcl_content=...)`，不要在 shell 中裸跑 `vivado -mode batch` 并用 `sleep` 轮询。
-3. **零浪费等待与断点续等**：
+2. **自定义批处理 Tcl**：调用 `run_batch_tcl(tcl_file=... | tcl_content=...)`，不要在 shell 中裸跑 `vivado -mode batch` 并用 `sleep` 轮询。严禁对含非空 `<PRJ>.srcs/` 的工程根执行 `create_project ... -force`（Vivado 会静默清空整棵 `.srcs/`，工具已默认拦截；已有 `.xpr` 用 `open_project`，已有 `.srcs/` 补建 `.xpr` 用 `scaffold_vivado_project` 安全保树模板或将临时构建隔离到空目录）。
+3. **零浪费等待、防超时与可视进度**：
    - **后台零 Token 自动唤醒**（Antigravity / Codex / Claude）：用 `vivado-mcp watch --job <id>` / `--run-dir <path>` / `--xpr <path>`（自适应工程规模阈值，退出码 `0/2/3/4/5` 对应完成/早错或失败/卡死/超时/内存危急）。
-   - **MCP 同步等待**：`run_ooc_synth` / `run_batch_tcl` / `get_batch_job` / `wait_run` 内置 10s 进度心跳、自适应 `stall_seconds` 与早错/卡死/内存早醒，完成后自带紧凑签收摘要（WNS/TNS/WHS/THS、LUT/FF/BRAM/DSP 与去重告警），超时不杀 Vivado，可再用 `get_batch_job` / `wait_run` 续等。
+   - **MCP 同步等待**：`run_ooc_synth` / `run_batch_tcl` / `get_batch_job` / `wait_run` 内置 10s 进度心跳、自适应 `stall_seconds` 与早错/卡死/内存早醒，完成后自带紧凑签收摘要（WNS/TNS/WHS/THS、LUT/FF/BRAM/DSP 与去重告警），超时不杀 Vivado，可再用 `get_batch_job` / `wait_run` 续等。跨宿主防 MCP `-32001` 单次超时建议传 `wait_seconds<=45` 分段续等；发起长耗时批处理构建时顺手调用 `open_vivado_console` 或给出控制台 URL，避免用户侧无进度提示。
 4. **CLI 场景**：纯命令行或自动化流水线仍可使用 `vivado-mcp local-batch` / `build --target local`。
 5. **综合后核对**：顺手核对 `[Synth 8-3848]`（未驱动网表接地，仿真通过时也可能潜伏）与异常资源量级，不擅加 `-no_srlextract` / `use_dsp="no"` 偏方掩盖问题。
 

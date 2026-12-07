@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from vivado_mcp.config import find_vivado
+from vivado_mcp.tcl_guards import check_destructive_create_project
 from vivado_mcp.vivado.child_env import sanitize_vivado_child_env
 
 
@@ -54,6 +55,7 @@ def run_local_batch(
     tclargs: list[str] | None = None,
     *,
     env: dict[str, str] | None = None,
+    allow_destructive_create_project: bool = False,
 ) -> int:
     script = Path(tcl).resolve()
     if not script.is_file():
@@ -61,7 +63,17 @@ def run_local_batch(
     cwd = Path(workspace).resolve() if workspace else Path.cwd().resolve()
     log_path = Path(log).resolve() if log else None
     validate_batch_paths(script, cwd, log_path)
-    command = build_command(find_vivado(vivado_path), script, log_path, list(tclargs or []))
+    args_list = list(tclargs or [])
+    if not allow_destructive_create_project:
+        script_text = script.read_text(encoding="utf-8-sig", errors="replace")
+        hit = check_destructive_create_project(
+            script_text,
+            cwd=cwd,
+            tcl_args=args_list,
+        )
+        if hit is not None:
+            raise ValueError(hit.format_error())
+    command = build_command(find_vivado(vivado_path), script, log_path, args_list)
     cwd.mkdir(parents=True, exist_ok=True)
     # Windows 下 .bat 需经 shell 解释；参数仍按列表传递。
     # 始终传净化 env：缺省会继承 MCP 宿主的 ELECTRON_/VSCODE_*，

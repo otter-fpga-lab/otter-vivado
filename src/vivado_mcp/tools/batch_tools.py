@@ -69,6 +69,20 @@ def _apply_watch_info(
     return summary
 
 
+def _console_hint(ctx: Context | None) -> str:
+    """只读检查控制台是否已在运行，返回 URL 或打开提示（零副作用）。"""
+    with contextlib.suppress(Exception):
+        app_ctx = get_app_context(ctx)
+        srv = getattr(app_ctx, "console_http", None)
+        url = getattr(srv, "url", "") if srv is not None else ""
+        if isinstance(url, str) and url.startswith("http://127.0.0.1:"):
+            return f"控制台实时查看: {url}"
+        shared = getattr(app_ctx, "console_shared_url", "")
+        if isinstance(shared, str) and shared.startswith("http://127.0.0.1:"):
+            return f"控制台实时查看: {shared}"
+    return "可调用 open_vivado_console 查看实时进度与日志"
+
+
 @mcp.tool()
 async def run_batch_tcl(
     tcl_file: str | None = None,
@@ -85,9 +99,13 @@ async def run_batch_tcl(
     stall_seconds: int | None = None,
     fail_fast: bool = True,
     mem_guard: bool = True,
+    allow_destructive_create_project: bool = False,
     ctx: Context = None,
 ) -> str:
-    """托管运行 ``vivado -mode batch``（支持命名 profile 隔离环境与 BOM 剥离），返回紧凑摘要。"""
+    """托管运行 ``vivado -mode batch``（支持命名 profile 隔离环境、BOM 剥离与
+    ``create_project -force`` 防清空 ``.srcs`` 护栏），返回紧凑摘要。
+    长构建建议 ``wait=False`` 配合 ``open_vivado_console`` 或分段
+    ``get_batch_job``（单次 <=45s）。"""
     try:
         cw_limit = max(0, min(int(max_cw_items), 50))
         wait_limit = (
@@ -105,6 +123,7 @@ async def run_batch_tcl(
             profile=profile,
             tcl_args=tcl_args,
             notrace=notrace,
+            allow_destructive_create_project=allow_destructive_create_project,
         )
         timed_out = False
         watch_info: dict[str, Any] | None = None
@@ -122,6 +141,8 @@ async def run_batch_tcl(
             record["wait_timed_out"] = True
         summary = compact_summary_from_record(record, max_cw_items=cw_limit)
         _apply_watch_info(summary, watch_info)
+        if summary.get("status") == "running":
+            summary["console_hint"] = _console_hint(ctx)
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -189,6 +210,8 @@ async def run_ooc_synth(
             record["wait_timed_out"] = True
         summary = compact_summary_from_record(record, max_cw_items=8)
         _apply_watch_info(summary, watch_info)
+        if summary.get("status") == "running":
+            summary["console_hint"] = _console_hint(ctx)
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -208,7 +231,8 @@ async def get_batch_job(
     mem_guard: bool = True,
     ctx: Context = None,
 ) -> str:
-    """查询、等待（wait_seconds 0~1800，含 10s 心跳与卡死/早错/内存早醒）或取消批处理/OOC 任务。"""
+    """查询、等待（wait_seconds 0~1800；跨宿主防 MCP -32001 超时建议单次 <=45s 分段续等或改用
+    ``vivado-mcp watch``，含 10s 心跳与卡死/早错/内存早醒）或取消批处理/OOC 任务。"""
     try:
         registry = _registry(ctx)
         tail_limit = max(0, min(int(log_tail_lines), 200))

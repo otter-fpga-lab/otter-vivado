@@ -1,11 +1,17 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-07 完成两批维护：Batch 1 统一原生工程建仓/平铺 Download 签出/扩展卫生体检已推送 `67ec0ab`；Batch 2 UX-01～UX-09 落地）
+Status: READY_FOR_REAL_USE（2026-12-07 完成三批维护：Batch 1 `67ec0ab` + Batch 2 `6cf9d18` + `create_project -force` 防清空 `.srcs` 硬护栏与安全保树模板修复）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba` 与 `otter_vivado_ux_notes.md` UX-01～UX-10）统一 GUI/无头建仓骨架与目录卫生，并补齐复旦微 230T8H / Windows 虚拟内存提交上限 / 工具链 Profile 隔离 / 日志降噪 / watch 子 run 心跳 / BOM 剥离 / MIG 与位流头预检
-Next: 在各客户端刷新 `otter-vivado` / `otter-vitis` MCP 服务加载新版；现场新建工程、签出产物与复旦微/Vivado 2024.2 实跑验收
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 事故会话 `a9c6c2dd`）统一 GUI/无头建仓骨架与目录卫生，补齐复旦微/Windows 提交上限/Profile/心跳能力，并堵住 `create_project ... -force` 静默清空已有 `.srcs/` 的高危隐患
+Next: 在各客户端刷新 `otter-vivado` / `otter-vitis` MCP 服务加载新版；现场使用新版护栏与脚手架
 
-## 本轮两批维护收口（2026-12-07）
+## 本轮维护收口（2026-12-07）
+
+### 安全加固：`create_project -force` 防清空 `.srcs/` 硬护栏、安全保树模板与批处理可观测增强
+
+- **安全保树建仓模板（`project_scaffold.py`）**：修正 `scripts/vivado/create_project.tcl` 在目标已有 `<PRJ>.srcs/` 时不带 `-force` 触发 Vivado `[Common 17-53]`、带 `-force` 静默清空 `.srcs/` 的陷阱；改为同盘原子改名暂存 `.srcs`（`.<PRJ>.srcs.vmcp_preserve_<pid>`）→ `catch` 保护下 `create_project`（失败自动回滚）→ 立即还原 `.srcs` → `add_files -norecurse`，并经本机真实 Vivado 2024.2 实测三场景闭环通过。
+- **高危 `create_project -force` 默认硬拦截（`tcl_guards.py` / `batch_jobs.py` / `tools/batch_tools.py` / `tools/tcl_tools.py` / `local_batch.py` / `server.py`）**：启动前静态解析 Tcl（含 `namespace`/`proc`/`if`/`catch` 体与花括号路径）、`tcl_args` 目录参数（如 `-out_dir`）、`output_dir` 与 `cwd`，对指向非空 `*.srcs/` 的破坏性 `create_project -force` 默认拦截报错（支持 `allow_destructive_create_project=True` 显式放行，并豁免 `-in_memory`、空构建目录、`open_project` 已有 `.xpr` 分支及自身带 `vmcp_preserve_` 的安全脚本）；同步在 `server.py` `_QUIRK_HINTS` 为 `[Common 17-53]` 追加“严禁直接加 `-force`”反诱导警告，并在 `project_layout.py` / `SKILL.md` / `workflows.md` 固化红线。
+- **批处理子 run 发现、控制台提示与安全等待口径（`watch_engine.py` / `batch_jobs.py` / `tools/batch_tools.py` / `tools/flow_tools.py`）**：`discover_job_runs_dirs` 联动扫描 `tcl_args`/`cwd`/`output_dir` 并动态穿透回写 `job.current_phase`；运行中/超时返回附带零副作用 `console_hint`；工具文档与 Skill 注明跨宿主单次等待建议 `<=45s` 防 MCP `-32001` 超时。
 
 ### Batch 1：统一原生工程布局、建仓脚手架、平铺交付签出与扩展卫生体检（`67ec0ab`）
 

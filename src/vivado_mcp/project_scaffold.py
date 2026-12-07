@@ -272,7 +272,9 @@ def _render_create_project_tcl(
 ) -> str:
     return (
         "# 统一原生 Vivado 工程创建脚本（GUI Tcl Console 与无头 Batch 共用，产出同构 .xpr）\n"
-        "# 默认保护已有 .xpr 不被覆盖；确需重建时传 -tclargs -force。\n"
+        "# 安全保树：Vivado create_project 遇已有 <PRJ>.srcs 不带 -force 报 [Common 17-53]，\n"
+        "# 带 -force 会静默清空 .srcs；因此本脚本先同盘原子暂存 .srcs，建完 .xpr 立即还原。\n"
+        "# 默认保护已有 .xpr 不被覆盖；确需在保留 .srcs 前提下重建 .xpr 时传 -tclargs -force。\n"
         "set _force 0\n"
         "if {[info exists ::argv]} {\n"
         '    foreach _a $::argv { if {$_a eq "-force"} { set _force 1 } }\n'
@@ -284,12 +286,42 @@ def _render_create_project_tcl(
         f'set _top        "{top_name}"\n'
         f'set _sim_top    "{sim_top}"\n'
         'set _xpr_path   [file join $_proj_root "${_proj_name}.xpr"]\n'
+        'set _srcs_dir   [file join $_proj_root "${_proj_name}.srcs"]\n'
         "\n"
+        'set _stale_stash [glob -nocomplain -directory $_proj_root '
+        '".${_proj_name}.srcs.vmcp_preserve_*"]\n'
+        "if {[llength $_stale_stash] > 0} {\n"
+        '    error "VMCP_INIT_ERR: 检测到未恢复的源码暂存目录（$_stale_stash），'
+        '请先还原为 ${_proj_name}.srcs。"\n'
+        "}\n"
         "if {[file isfile $_xpr_path] && !$_force} {\n"
-        '    error "VMCP_INIT_ERR: 工程已存在（$_xpr_path）；如需覆盖重建请显式传 -force。"\n'
+        '    error "VMCP_INIT_ERR: 工程已存在（$_xpr_path）；'
+        '如需保留 .srcs 重建 .xpr 请显式传 -force。"\n'
         "}\n"
         "if {[llength [get_parts -quiet $_part]] != 1} {\n"
         '    error "VMCP_INIT_ERR: 当前 Vivado 未安装器件 $_part。"\n'
+        "}\n"
+        "\n"
+        "proc _dir_is_empty {dir} {\n"
+        "    if {[llength [glob -nocomplain -directory $dir *]] > 0} { return 0 }\n"
+        "    foreach h [glob -nocomplain -types hidden -directory $dir *] {\n"
+        "        set t [file tail $h]\n"
+        '        if {$t ne "." && $t ne ".."} { return 0 }\n'
+        "    }\n"
+        "    return 1\n"
+        "}\n"
+        "\n"
+        "proc _restore_srcs {stash target} {\n"
+        '    if {$stash eq "" || ![file exists $stash]} { return }\n'
+        "    if {[file exists $target]} {\n"
+        "        if {[_dir_is_empty $target]} {\n"
+        "            file delete -- $target\n"
+        "        } else {\n"
+        '            error "VMCP_INIT_ERR: 新建的 $target 非空，'
+        '原始源码安全保留在 $stash，请人工合并。"\n'
+        "        }\n"
+        "    }\n"
+        "    file rename -- $stash $target\n"
         "}\n"
         "\n"
         "proc _collect_files {root exts} {\n"
@@ -309,15 +341,27 @@ def _render_create_project_tcl(
         "    return $out\n"
         "}\n"
         "\n"
-        "if {$_force} {\n"
-        "    create_project $_proj_name $_proj_root -part $_part -force\n"
-        "} else {\n"
-        "    create_project $_proj_name $_proj_root -part $_part\n"
+        'set _srcs_stash ""\n'
+        "if {[file exists $_srcs_dir]} {\n"
+        '    set _srcs_stash [file join $_proj_root ".${_proj_name}.srcs.vmcp_preserve_[pid]"]\n'
+        "    file rename -- $_srcs_dir $_srcs_stash\n"
         "}\n"
+        'set _create_err ""\n'
+        "if {[catch {\n"
+        "    if {$_force} {\n"
+        "        create_project $_proj_name $_proj_root -part $_part -force\n"
+        "    } else {\n"
+        "        create_project $_proj_name $_proj_root -part $_part\n"
+        "    }\n"
+        "} _create_err]} {\n"
+        "    catch { _restore_srcs $_srcs_stash $_srcs_dir }\n"
+        "    error $_create_err\n"
+        "}\n"
+        "_restore_srcs $_srcs_stash $_srcs_dir\n"
+        "\n"
         "set_property target_language Verilog [current_project]\n"
         "set_property simulator_language Mixed [current_project]\n"
         "\n"
-        'set _srcs_dir   [file join $_proj_root "${_proj_name}.srcs"]\n'
         "set _rtl_files  [_collect_files [file join $_srcs_dir sources_1 new] "
         "{.sv .v .svh .vh .mem .hex .coe}]\n"
         "set _xdc_files  [_collect_files [file join $_srcs_dir constrs_1 new] {.xdc .tcl}]\n"

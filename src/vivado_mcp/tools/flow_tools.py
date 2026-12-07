@@ -845,7 +845,8 @@ async def wait_run(
     """只读轮询 run 至目标/完成/失败/超时，内置 10s 心跳与卡死/早错/内存早醒（超时不取消）。
 
     ``until`` 支持 ``complete`` 或 ``synth_design``..``write_bitstream``；
-    ``timeout_seconds``/``stall_seconds`` 省略时按工程规模自适应（1~1800 / 0 禁用卡死）。
+    ``timeout_seconds``/``stall_seconds`` 省略时按工程规模自适应（1~1800 / 0 禁用卡死；
+    跨宿主防 MCP -32001 超时建议单次 ``<=45s`` 分段续等或改用 ``vivado-mcp watch``）。
     """
     try:
         run_name = validate_identifier(run_name, "run_name")

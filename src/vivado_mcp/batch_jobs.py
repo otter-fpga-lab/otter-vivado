@@ -44,6 +44,7 @@ from vivado_mcp.local_batch import build_command, validate_batch_paths
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.run_feedback import inspect_vivado_init_files, query_windows_crash_events
 from vivado_mcp.shared_registry import detect_client_source, is_pid_alive
+from vivado_mcp.tcl_guards import check_destructive_create_project
 from vivado_mcp.toolchain_profiles import (
     is_fmsh_noise_line,
     merge_profile_env,
@@ -1654,6 +1655,7 @@ class BatchJob:
     part: str = ""
     project: str = ""
     tcl_path: str = ""
+    tcl_args: list[str] = field(default_factory=list)
     output_dir: str = ""
     log_path: str = ""
     cwd: str = ""
@@ -1698,6 +1700,7 @@ class BatchJob:
             "part": self.part,
             "project": self.project,
             "tcl_path": self.tcl_path,
+            "tcl_args": list(self.tcl_args),
             "output_dir": self.output_dir,
             "log_path": self.log_path,
             "cwd": self.cwd,
@@ -1730,6 +1733,7 @@ class BatchJob:
             part=str(data.get("part", "")),
             project=str(data.get("project", "")),
             tcl_path=str(data.get("tcl_path", "")),
+            tcl_args=list(data.get("tcl_args") or []),
             output_dir=str(data.get("output_dir", "")),
             log_path=str(data.get("log_path", "")),
             cwd=str(data.get("cwd", "")),
@@ -2273,17 +2277,40 @@ class BatchJobRegistry:
                 return
             started_at = job.started_at
             log_path_str = job.log_path
+            tcl_path_str = job.tcl_path
+            cwd_str = job.cwd
+            out_str = job.output_dir
+            targs = list(job.tcl_args)
         phases: list[dict[str, Any]] = []
         tail: list[dict[str, Any]] = []
         if log_path_str:
             phases, tail = _read_log_tail(Path(log_path_str), max_lines=30)
+        child_phase = ""
+        with contextlib.suppress(Exception):
+            from vivado_mcp.watch_engine import (
+                discover_job_runs_dirs,
+                scan_child_runs_progress,
+            )
+
+            rdirs = discover_job_runs_dirs(
+                Path(tcl_path_str) if tcl_path_str else None,
+                cwd=Path(cwd_str) if cwd_str else None,
+                output_dir=Path(out_str) if out_str else None,
+                tcl_args=targs,
+            )
+            if rdirs:
+                cres = scan_child_runs_progress(rdirs)
+                if cres and cres[0]:
+                    child_phase = cres[0]
         with self._lock:
             if job.status != "running":
                 return
             job.elapsed_sec = round(max(0.0, time.time() - started_at), 2)
             if phases:
                 job.phases = phases
-                job.current_phase = phases[-1]["text"]
+                job.current_phase = child_phase or phases[-1]["text"]
+            elif child_phase:
+                job.current_phase = child_phase
             if tail:
                 job.log_tail = tail
 
@@ -2298,6 +2325,7 @@ class BatchJobRegistry:
         profile: str | None = None,
         tcl_args: list[str] | None = None,
         notrace: bool = True,
+        allow_destructive_create_project: bool = False,
         kind: str = "batch_tcl",
         top: str = "",
         part: str = "",
@@ -2361,6 +2389,23 @@ class BatchJobRegistry:
         resolved_vivado = find_vivado(effective_vivado_arg)
         args_list = [str(arg) for arg in (tcl_args or [])]
 
+        if not allow_destructive_create_project:
+            guard_tcl = (
+                script_path.read_text(encoding="utf-8-sig", errors="replace")
+                if has_file
+                else str(tcl_content or "")
+            )
+            explicit_out = resolved_out if (output_dir and output_dir.strip()) else None
+            explicit_cwd = cwd_path if (cwd and cwd.strip()) else None
+            hit = check_destructive_create_project(
+                guard_tcl,
+                cwd=explicit_cwd,
+                output_dir=explicit_out,
+                tcl_args=args_list,
+            )
+            if hit is not None:
+                raise ValueError(hit.format_error())
+
         job_dir.mkdir(parents=True, exist_ok=True)
         resolved_out.mkdir(parents=True, exist_ok=True)
         exec_script_path = script_path
@@ -2386,6 +2431,7 @@ class BatchJobRegistry:
             top=top,
             part=part,
             tcl_path=str(script_path),
+            tcl_args=list(args_list),
             output_dir=str(resolved_out),
             log_path=str(log_path),
             cwd=str(cwd_path),
@@ -2487,8 +2533,8 @@ class BatchJobRegistry:
         from vivado_mcp.watch_engine import (
             PROGRESS_HEARTBEAT_SEC,
             LogWatchState,
+            discover_job_runs_dirs,
             estimate_watch_profile,
-            extract_runs_dirs_from_tcl,
             format_heartbeat_message,
             report_mcp_progress,
             scan_child_runs_progress,
@@ -2523,10 +2569,11 @@ class BatchJobRegistry:
         )
 
         started = time.monotonic()
-        child_runs_dirs = (
-            extract_runs_dirs_from_tcl(Path(job.tcl_path))
-            if job.tcl_path
-            else []
+        child_runs_dirs = discover_job_runs_dirs(
+            Path(job.tcl_path) if job.tcl_path else None,
+            cwd=Path(job.cwd) if job.cwd else None,
+            output_dir=Path(job.output_dir) if job.output_dir else None,
+            tcl_args=list(job.tcl_args),
         )
         last_child_mtime = 0.0
         deadline = started + wait_limit
@@ -2602,12 +2649,23 @@ class BatchJobRegistry:
                     }
 
             child_phase = ""
+            if not child_runs_dirs:
+                child_runs_dirs = await asyncio.to_thread(
+                    discover_job_runs_dirs,
+                    Path(job.tcl_path) if job.tcl_path else None,
+                    cwd=Path(job.cwd) if job.cwd else None,
+                    output_dir=Path(job.output_dir) if job.output_dir else None,
+                    tcl_args=list(job.tcl_args),
+                )
             if child_runs_dirs:
                 child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
                 if child_res is not None:
                     c_text, c_mtime = child_res
                     if c_text:
                         child_phase = c_text
+                        with self._lock:
+                            if job.status == "running":
+                                job.current_phase = c_text
                     if c_mtime > last_child_mtime:
                         last_child_mtime = c_mtime
                         tracker.last_activity_at = now

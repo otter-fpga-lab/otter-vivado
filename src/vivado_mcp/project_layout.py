@@ -227,6 +227,10 @@ def _rules(root: Path, values: dict[str, Path | None]) -> tuple[str, ...]:
         "持久工程（无论有/无 GUI 创建）一律落盘原生磁盘 <PRJ>.xpr；"
         "顶层 RTL <CHIP>_TOP.sv/.v 放 <PRJ>.srcs/sources_1/new/ 第一层，子模块按功能分类；"
         "单模块资源/时序评估走 run_ooc_synth 临时隔离编译，不污染正式工程。",
+        "高危红线：严禁对已含非空 <PRJ>.srcs/ 的工程根直接执行 `create_project ... -force`"
+        "（Vivado 会静默清空整棵 .srcs 源码树且无警告；勿被 [Common 17-53] 诱导加 -force）。"
+        "已有 .xpr 改用 open_project；已有 .srcs 补建 .xpr 请用 scaffold_vivado_project "
+        "或先同盘原子暂存 .srcs。",
         "不要在工程内创建 .work、.vmcp、.otter 等隐藏目录或自造工作树。",
         "仿真 TB 源码放 <PRJ>.srcs/sim_1/new/，仿真驱动脚本放 scripts/sim/，"
         "所有仿真运行产物（xsim/Questa work/、xelab.log、*.pb）统一落入 <PRJ>.sim/，"

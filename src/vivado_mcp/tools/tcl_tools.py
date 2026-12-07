@@ -21,6 +21,7 @@ from vivado_mcp.server import (
     mcp,
     sync_shared_session,
 )
+from vivado_mcp.tcl_guards import check_destructive_create_project
 from vivado_mcp.vivado.tcl_utils import tcl_quote
 
 _RE_OPEN_PROJ = re.compile(
@@ -77,15 +78,25 @@ def _sync_tcl_project_hint(
             )
 
 
+def _session_cwd_path(session) -> Path | None:
+    raw = getattr(session, "cwd", None)
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw).expanduser()
+    return None
+
+
 @mcp.tool()
 async def run_tcl(
     command: str,
     session_id: str = "default",
     timeout: int = 120,
+    allow_destructive_create_project: bool = False,
     ctx: Context = None,
 ) -> str:
     """执行任意 Vivado Tcl 命令（支持多行）。含空格/中文/特殊字符路径请用 ``safe_tcl``。
 
+    默认拦截对已有非空 ``*.srcs/`` 目录的 ``create_project ... -force``（防止 Vivado
+    静默清空源码树）；确需强制覆盖时显式传 ``allow_destructive_create_project=True``。
     注意：``timeout``（默认 120s）超时仅终止本次等待，命令仍在 Vivado 内继续执行；
     长构建请用 ``run_synthesis`` / ``run_implementation`` / ``generate_bitstream``
     或 ``run_batch_tcl``；
@@ -95,6 +106,11 @@ async def run_tcl(
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)
+
+    if not allow_destructive_create_project:
+        hit = check_destructive_create_project(command, cwd=_session_cwd_path(session))
+        if hit is not None:
+            return f"[ERROR] {hit.format_error()}"
 
     out = await _safe_execute(session, command, float(timeout), "命令执行失败")
     _sync_tcl_project_hint(ctx, session.session_id, command, out)
@@ -107,10 +123,11 @@ async def safe_tcl(
     args: list[str] = None,
     session_id: str = "default",
     timeout: int = 120,
+    allow_destructive_create_project: bool = False,
     ctx: Context = None,
 ) -> str:
     """用 Tcl ``list`` 规则转义 ``args`` 并格式化 ``template``（``{0}``/``{1}``），
-    防止路径/特殊字符注入与解析错误。"""
+    防止路径/特殊字符注入与解析错误；默认拦截对非空 ``*.srcs/`` 的 ``create_project -force``。"""
     if args is None:
         args = []
     quoted = [tcl_quote(str(a)) for a in args]
@@ -125,6 +142,11 @@ async def safe_tcl(
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)
+
+    if not allow_destructive_create_project:
+        hit = check_destructive_create_project(cmd, cwd=_session_cwd_path(session))
+        if hit is not None:
+            return f"[ERROR] {hit.format_error()}"
 
     out = await _safe_execute(session, cmd, float(timeout), "safe_tcl 执行失败")
     _sync_tcl_project_hint(ctx, session.session_id, cmd, out)

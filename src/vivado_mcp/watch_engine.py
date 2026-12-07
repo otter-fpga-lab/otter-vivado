@@ -34,6 +34,7 @@ from vivado_mcp.analysis.xpr_parser import parse_xpr
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.shared_registry import is_pid_alive
 from vivado_mcp.system_telemetry import get_host_commit_memory, get_host_memory
+from vivado_mcp.tcl_guards import extract_tcl_arg_dirs
 from vivado_mcp.toolchain_profiles import is_fmsh_noise_line, pick_preferred_run_log
 
 EXIT_CODES: dict[str, int] = {
@@ -1304,6 +1305,56 @@ def extract_runs_dirs_from_tcl(tcl_path: Path | None) -> list[Path]:
     return dirs[:4]
 
 
+def discover_job_runs_dirs(
+    tcl_path: Path | None = None,
+    *,
+    cwd: Path | None = None,
+    output_dir: Path | None = None,
+    tcl_args: list[str] | None = None,
+) -> list[Path]:
+    """UX-05 增强：综合 Tcl 静态引用、tcl_args 路径参数、cwd 与 output_dir 发现 *.runs 目录。"""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(cand: Path) -> None:
+        key = os.path.normcase(os.path.normpath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(cand)
+
+    for d in extract_runs_dirs_from_tcl(tcl_path):
+        _add(d)
+
+    arg_dirs, _ = extract_tcl_arg_dirs(tcl_args, base_cwd=cwd)
+    roots: list[Path] = []
+    roots.extend(arg_dirs)
+    if cwd is not None:
+        roots.append(cwd)
+    if output_dir is not None:
+        roots.append(output_dir)
+
+    for root in roots:
+        if not root.is_dir() or _is_link_or_junction(root):
+            continue
+        if root.name.lower().endswith(".runs"):
+            _add(root)
+            continue
+        try:
+            for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if _is_link_or_junction(entry):
+                    continue
+                low = entry.name.lower()
+                if entry.is_dir() and low.endswith(".runs"):
+                    _add(entry)
+                elif entry.is_file() and low.endswith(".xpr"):
+                    cand_runs = root / f"{entry.stem}.runs"
+                    if cand_runs.is_dir() and not _is_link_or_junction(cand_runs):
+                        _add(cand_runs)
+        except OSError:
+            continue
+    return dirs[:6]
+
+
 def scan_child_runs_progress(runs_dirs: list[Path]) -> tuple[str, float] | None:
     """UX-05: 扫描 .runs/*/{.vivado.*.rst, *.vds, *.vdi}，返回 (紧凑进度文本, 最新 mtime)。"""
     ooc_total = 0
@@ -1578,8 +1629,16 @@ async def watch_target_async(
     child_runs_dirs: list[Path] = []
     if mode == "job" and initial_job_data:
         tcl_raw = str(initial_job_data.get("tcl_path") or "").strip()
-        if tcl_raw:
-            child_runs_dirs = extract_runs_dirs_from_tcl(Path(tcl_raw))
+        cwd_raw = str(initial_job_data.get("cwd") or "").strip()
+        out_raw = str(initial_job_data.get("output_dir") or "").strip()
+        raw_targs = initial_job_data.get("tcl_args")
+        targs_list = [str(a) for a in raw_targs] if isinstance(raw_targs, list) else None
+        child_runs_dirs = discover_job_runs_dirs(
+            Path(tcl_raw) if tcl_raw else None,
+            cwd=Path(cwd_raw) if cwd_raw else None,
+            output_dir=Path(out_raw) if out_raw else None,
+            tcl_args=targs_list,
+        )
     last_child_mtime = 0.0
 
     while True:
@@ -1601,6 +1660,19 @@ async def watch_target_async(
             )
             tracker.scan_log(log_file, now)
             child_phase = ""
+            if not child_runs_dirs:
+                tcl_raw = str(jdata.get("tcl_path") or "").strip()
+                cwd_raw = str(jdata.get("cwd") or "").strip()
+                out_raw = str(jdata.get("output_dir") or "").strip()
+                raw_targs = jdata.get("tcl_args")
+                targs_list = [str(a) for a in raw_targs] if isinstance(raw_targs, list) else None
+                child_runs_dirs = await asyncio.to_thread(
+                    discover_job_runs_dirs,
+                    Path(tcl_raw) if tcl_raw else None,
+                    cwd=Path(cwd_raw) if cwd_raw else None,
+                    output_dir=Path(out_raw) if out_raw else None,
+                    tcl_args=targs_list,
+                )
             if child_runs_dirs:
                 child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
                 if child_res is not None:
