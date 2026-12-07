@@ -44,6 +44,12 @@ from vivado_mcp.local_batch import build_command, validate_batch_paths
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.run_feedback import inspect_vivado_init_files, query_windows_crash_events
 from vivado_mcp.shared_registry import detect_client_source, is_pid_alive
+from vivado_mcp.toolchain_profiles import (
+    is_fmsh_noise_line,
+    merge_profile_env,
+    resolve_toolchain_profile,
+    strip_utf8_bom_to_copy,
+)
 from vivado_mcp.vivado.child_env import sanitize_vivado_child_env
 from vivado_mcp.vivado.tcl_utils import (
     decode_vivado_output,
@@ -466,6 +472,23 @@ def _subdir_priority_key(
     return (2, 0, low)
 
 
+_RE_SLICE_ROW = re.compile(
+    r"^\|\s*(?:Slice|CLB)\s*\|\s*(\d+)\s*\|[^|]*\|[^|]*\|\s*(\d+)\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*\|",
+    re.MULTILINE,
+)
+
+
+def _extract_slice_usage(text: str) -> dict[str, Any] | None:
+    m = _RE_SLICE_ROW.search(text)
+    if not m:
+        return None
+    return {
+        "used": int(m.group(1)),
+        "avail": int(m.group(2)),
+        "pct": round(float(m.group(3)), 2),
+    }
+
+
 def _collect_artifact_files(
     root: Path,
     extra_log: Path | None = None,
@@ -529,7 +552,7 @@ def _collect_artifact_files(
                 if len(collected) >= _MAX_SCAN_FILES:
                     break
                 entry_path = Path(entry.path)
-                if entry_path.suffix.lower() in {".rpt", ".log"}:
+                if entry_path.suffix.lower() in {".rpt", ".log", ".vds", ".vdi"}:
                     try:
                         rel = entry_path.resolve(strict=True).relative_to(resolved_root)
                     except (OSError, ValueError):
@@ -570,6 +593,19 @@ def parse_directory_reports(
         for path, _ in artifacts
         if path.name.lower() == "runme.log"
     }
+    dirs_with_noisy_runme: set[str] = set()
+    for path, _ in artifacts:
+        if path.name.lower() == "runme.log":
+            try:
+                if path.stat().st_size > 4 * 1024 * 1024:
+                    dirs_with_noisy_runme.add(os.path.normcase(str(path.parent)))
+                else:
+                    with path.open("rb") as fh:
+                        sample = fh.read(32768).decode("utf-8", errors="replace")
+                    if sample.count("Unrecognized character") >= 5:
+                        dirs_with_noisy_runme.add(os.path.normcase(str(path.parent)))
+            except OSError:
+                pass
     reports_meta: list[dict[str, Any]] = []
 
     best_timing: tuple[tuple[int, int, float], dict[str, Any]] | None = None
@@ -577,6 +613,7 @@ def parse_directory_reports(
     log_timing_fallback: tuple[float, dict[str, Any]] | None = None
 
     best_util: tuple[tuple[int, float], dict[str, Any], str] | None = None
+    best_pblock_util: tuple[tuple[int, float], dict[str, Any], str] | None = None
     best_power: tuple[tuple[int, float], float] | None = None
 
     all_errors: list[CriticalWarning] = []
@@ -611,11 +648,11 @@ def parse_directory_reports(
                 "rel_path": rel_name,
                 "path": str(path),
                 "size": size,
-                "kind": "log" if suffix == ".log" else "rpt",
+                "kind": "log" if suffix in {".log", ".vds", ".vdi"} else "rpt",
             }
         )
 
-        max_bytes = _MAX_LOG_BYTES if suffix == ".log" else _MAX_RPT_BYTES
+        max_bytes = _MAX_LOG_BYTES if suffix in {".log", ".vds", ".vdi"} else _MAX_RPT_BYTES
         try:
             text, _ = _read_text_bounded(path, max_bytes)
         except OSError:
@@ -698,11 +735,32 @@ def parse_directory_reports(
                             else None
                         )
                     if any(parsed_res.values()):
+                        is_pblock_rpt = "pblock" in path.name.lower() or bool(
+                            re.search(
+                                r"report_utilization\s+-pblocks|\bPblock\s*:",
+                                text[:4096],
+                                re.IGNORECASE,
+                            )
+                        )
+                        slice_res = util.get("Slice") or util.get("CLB")
+                        if slice_res is not None:
+                            parsed_res["slice"] = {
+                                "used": slice_res.used,
+                                "avail": slice_res.available,
+                                "pct": round(slice_res.percent, 2),
+                            }
+                        else:
+                            parsed_slice = _extract_slice_usage(text)
+                            if parsed_slice is not None:
+                                parsed_res["slice"] = parsed_slice
                         u_rank = _util_rank(path)
-                        if best_util is None or u_rank > best_util[0]:
+                        if is_pblock_rpt:
+                            if best_pblock_util is None or u_rank > best_pblock_util[0]:
+                                best_pblock_util = (u_rank, parsed_res, rel_name)
+                        elif best_util is None or u_rank > best_util[0]:
                             best_util = (u_rank, parsed_res, rel_name)
         else:
-            # .log 文件
+            # .log / .vds / .vdi 文件
             if "Exiting Vivado" in text:
                 exited_vivado = True
             step = match_silent_run_child_exit("ERROR", text)
@@ -713,31 +771,53 @@ def parse_directory_reports(
                 mtime = path.stat().st_mtime
             except OSError:
                 mtime = 0.0
+            parent_key = os.path.normcase(str(path.parent))
+            is_noisy_runme = (
+                path.name.lower() == "runme.log" and parent_key in dirs_with_noisy_runme
+            )
             prio = (
                 4
                 if (primary_log and path == primary_log.resolve())
                 else (
                     3
-                    if ("impl" in rel_name.lower() and path.name.lower() == "runme.log")
+                    if (
+                        suffix in {".vds", ".vdi"}
+                        or ("impl" in rel_name.lower() and path.name.lower() == "runme.log")
+                    )
                     else (
-                        2
-                        if path.name.lower() == "runme.log"
-                        else (1 if path.name.lower() == "vivado.log" else 0)
+                        1
+                        if is_noisy_runme
+                        else (
+                            2
+                            if path.name.lower() == "runme.log"
+                            else (1 if path.name.lower() == "vivado.log" else 0)
+                        )
                     )
                 )
             )
             log_candidates.append((prio, mtime, path))
 
-            # 同目录下存在 runme.log 时跳过 vivado.log 诊断计数，避免双计
+            # 同目录存在 runme.log 时跳过 vivado.log；runme 含复微乱码时交由 .vds/.vdi 承载
+            has_clean_vds_vdi = any(
+                c_path.parent == path.parent and c_path.suffix.lower() in {".vds", ".vdi"}
+                for c_path, _ in artifacts
+            )
             duplicate_vivado_log = (
-                path.name.lower() == "vivado.log"
-                and os.path.normcase(str(path.parent)) in dirs_with_runme
+                (path.name.lower() == "vivado.log" and parent_key in dirs_with_runme)
+                or (is_noisy_runme and has_clean_vds_vdi)
+                or (
+                    suffix in {".vds", ".vdi"}
+                    and parent_key in dirs_with_runme
+                    and parent_key not in dirs_with_noisy_runme
+                )
             )
             if not duplicate_vivado_log:
                 err_lines: list[str] = []
                 cw_lines: list[str] = []
                 warn_pairs: list[tuple[int, str]] = []
                 for lineno, line in enumerate(text.splitlines(), 1):
+                    if is_fmsh_noise_line(line):
+                        continue
                     if "[Synth 8-3848]" in line:
                         synth_8_3848_count += 1
                     stripped = line.lstrip()
@@ -854,6 +934,8 @@ def parse_directory_reports(
 
     utilization = best_util[1] if best_util is not None else _empty_utilization()
     utilization_source = best_util[2] if best_util is not None else ""
+    pblock_utilization = best_pblock_util[1] if best_pblock_util is not None else None
+    pblock_utilization_source = best_pblock_util[2] if best_pblock_util is not None else ""
 
     has_log_evidence = bool(primary_log is not None or log_candidates)
     drc_errors: int | None = (
@@ -864,6 +946,8 @@ def parse_directory_reports(
         "timing": timing,
         "utilization": utilization,
         "utilization_source": utilization_source,
+        "pblock_utilization": pblock_utilization,
+        "pblock_utilization_source": pblock_utilization_source,
         "power_w": best_power[1] if best_power is not None else None,
         "synth_8_3848": synth_8_3848_count if has_log_evidence else None,
         "drc_errors": drc_errors,
@@ -1354,6 +1438,19 @@ def summarize_build_target(
         "power_w": power_w,
         "artifacts": artifacts,
     }
+
+    pblock_util_raw = parsed.get("pblock_utilization") if parsed is not None else None
+    if pblock_util_raw:
+        summary["pblock_util"] = {
+            k: pblock_util_raw.get(k)
+            for k in ("slice", "lut", "bram", "dsp")
+            if pblock_util_raw.get(k) is not None
+        }
+    elif part and "_fmk230t" in part.lower():
+        summary["pblock_warning"] = (
+            "检测到 _fmk230t（借用 325T 壳子），仅有整片利用率；"
+            "请运行 report_utilization -pblocks [get_pblocks pblock_1] 核对真实 5 行余量。"
+        )
 
     def _encoded_len(obj: dict[str, Any]) -> int:
         return len(
@@ -2033,7 +2130,13 @@ class BatchJobRegistry:
                 has_exiting = any("Exiting Vivado" in item["text"] for item in tail)
             if not has_exiting:
                 forensics["silent_exit_suspected"] = True
-                if not (log_file and log_file.is_file() and log_file.stat().st_size > 0):
+                if job.exit_code in (3221226356, -1073740940, 0xC0000374):
+                    forensics["reason"] = (
+                        "命中 Windows 堆/虚拟内存提交上限崩溃 (0xC0000374)："
+                        "物理内存可能仍有余量，但可用虚拟提交不足；"
+                        "建议将 launch_runs -jobs 降至 2 并设置 set_param general.maxThreads 4。"
+                    )
+                elif not (log_file and log_file.is_file() and log_file.stat().st_size > 0):
                     forensics["reason"] = (
                         "Vivado 未写入有效日志即非零退出（常见原因：Vivado_init.tcl 异常、"
                         "环境缺少 PROCESSOR_ARCHITECTURE 或许可证/安全软件拦截）"
@@ -2192,6 +2295,7 @@ class BatchJobRegistry:
         cwd: str | None = None,
         output_dir: str | None = None,
         vivado_path: str | None = None,
+        profile: str | None = None,
         tcl_args: list[str] | None = None,
         notrace: bool = True,
         kind: str = "batch_tcl",
@@ -2248,18 +2352,28 @@ class BatchJobRegistry:
                 f"检测到非 ASCII 时钟约束路径，已停止启动 Vivado：\n约束文件: {extra_clock_xdc[0]}"
             )
 
-        resolved_vivado = find_vivado(vivado_path)
-        args_list = [str(arg) for arg in (tcl_args or [])]
-        command = build_command(
-            resolved_vivado, script_path, log_path, args_list, notrace=notrace
+        resolved_profile = (
+            resolve_toolchain_profile(profile) if (profile and profile.strip()) else None
         )
+        effective_vivado_arg = vivado_path or (
+            resolved_profile.vivado_path if resolved_profile is not None else None
+        )
+        resolved_vivado = find_vivado(effective_vivado_arg)
+        args_list = [str(arg) for arg in (tcl_args or [])]
 
         job_dir.mkdir(parents=True, exist_ok=True)
         resolved_out.mkdir(parents=True, exist_ok=True)
-        if not has_file:
+        exec_script_path = script_path
+        if has_file:
+            exec_script_path, _bom_stripped = strip_utf8_bom_to_copy(script_path, job_dir)
+        else:
             script_path.write_text(str(tcl_content), encoding="utf-8", newline="\n")
         if extra_clock_xdc is not None:
             extra_clock_xdc[0].write_text(extra_clock_xdc[1], encoding="utf-8", newline="\n")
+
+        command = build_command(
+            resolved_vivado, exec_script_path, log_path, args_list, notrace=notrace
+        )
 
         now = time.time()
         job = BatchJob(
@@ -2285,7 +2399,9 @@ class BatchJobRegistry:
 
         try:
             proc = await self._spawn_process(
-                command, cwd_path, sanitize_vivado_child_env()
+                command,
+                cwd_path,
+                merge_profile_env(sanitize_vivado_child_env(), resolved_profile),
             )
         except (OSError, FileNotFoundError) as exc:
             forensics = await self._collect_failure_forensics(job, [], [])
@@ -2320,6 +2436,7 @@ class BatchJobRegistry:
         synth_args: list[str] | None = None,
         output_dir: str | None = None,
         vivado_path: str | None = None,
+        profile: str | None = None,
     ) -> BatchJob:
         self._ensure_loaded()
         job_id = self._new_job_id("ooc")
@@ -2348,6 +2465,7 @@ class BatchJobRegistry:
             cwd=None,
             output_dir=str(resolved_out),
             vivado_path=vivado_path,
+            profile=profile,
             kind="ooc_synth",
             top=top,
             part=part,
@@ -2370,8 +2488,10 @@ class BatchJobRegistry:
             PROGRESS_HEARTBEAT_SEC,
             LogWatchState,
             estimate_watch_profile,
+            extract_runs_dirs_from_tcl,
             format_heartbeat_message,
             report_mcp_progress,
+            scan_child_runs_progress,
         )
 
         with self._lock:
@@ -2403,6 +2523,12 @@ class BatchJobRegistry:
         )
 
         started = time.monotonic()
+        child_runs_dirs = (
+            extract_runs_dirs_from_tcl(Path(job.tcl_path))
+            if job.tcl_path
+            else []
+        )
+        last_child_mtime = 0.0
         deadline = started + wait_limit
         last_phase = ""
         last_heartbeat_at = started
@@ -2475,6 +2601,18 @@ class BatchJobRegistry:
                         ),
                     }
 
+            child_phase = ""
+            if child_runs_dirs:
+                child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
+                if child_res is not None:
+                    c_text, c_mtime = child_res
+                    if c_text:
+                        child_phase = c_text
+                    if c_mtime > last_child_mtime:
+                        last_child_mtime = c_mtime
+                        tracker.last_activity_at = now
+                        tracker.cpu_active_grace = False
+
             mem_crit, ram_pct, ram_avail = await asyncio.to_thread(tracker.check_memory)
             if mem_crit:
                 return job, False, {
@@ -2497,7 +2635,7 @@ class BatchJobRegistry:
                 }
 
             elapsed = round(min(float(wait_limit), max(0.0, now - started)), 1)
-            phase_text = cur_phase or tracker.latest_phase
+            phase_text = child_phase or cur_phase or tracker.latest_phase
             heartbeat_due = (now - last_heartbeat_at) >= PROGRESS_HEARTBEAT_SEC
             if ctx is not None and (
                 not sent_progress or phase_text != last_phase or heartbeat_due

@@ -184,6 +184,35 @@ def _win32_apis():
     return k32, ntdll
 
 
+def get_host_commit_memory() -> dict[str, Any]:
+    """查询 Windows 系统虚拟内存提交额度（Commit Limit / Available Commit Charge）。"""
+    if sys.platform == "win32":
+        k32, _ = _win32_apis()
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if k32.GlobalMemoryStatusEx(ctypes.byref(stat)) and stat.ullTotalPageFile > 0:
+            gib = float(1024**3)
+            total = stat.ullTotalPageFile
+            avail = stat.ullAvailPageFile
+            used = max(0, total - avail)
+            commit_avail_gb = round(avail / gib, 2)
+            ram_avail_gb = (
+                round(stat.ullAvailPhys / gib, 2)
+                if stat.ullTotalPhys > 0
+                else commit_avail_gb
+            )
+            return {
+                "commit_total_gb": round(total / gib, 2),
+                "commit_used_gb": round(used / gib, 2),
+                "commit_avail_gb": commit_avail_gb,
+                "commit_pct": round((used / total) * 100.0, 1),
+                "recommended_max_jobs": recommended_vivado_jobs(
+                    min(ram_avail_gb, commit_avail_gb), os.cpu_count() or 0
+                ),
+            }
+    return {}
+
+
 def get_host_memory() -> dict[str, Any]:
     """查询主机物理内存与逻辑 CPU 核数。"""
     cpu_count = os.cpu_count() or 0
@@ -963,20 +992,38 @@ def kill_eda_process(pid: int) -> dict[str, Any]:
     }
 
 
+def recommended_vivado_jobs(effective_avail_gb: float, cpu_count: int = 0) -> int:
+    """根据物理内存与 Windows 虚拟内存提交可用额度，给出安全的 launch_runs -jobs 档位建议。"""
+    cap = max(2, min(8, (cpu_count // 2) if cpu_count >= 4 else 2))
+    if effective_avail_gb < 6.0:
+        return 2
+    if effective_avail_gb < 12.0:
+        return min(4, cap)
+    return cap
+
+
 def format_memory_guard_warning(telemetry: dict[str, Any]) -> str:
-    """主机内存偏高或多 Vivado 并行时返回单行 [MEM] 警示；健康时返回空串。"""
+    """主机物理内存或 Windows 虚拟提交偏紧、或多 Vivado 并行时返回单行 [MEM] 警示；健康返回空串。"""
     if not telemetry:
         return ""
     total = float(telemetry.get("ram_total_gb") or 0.0)
     used = float(telemetry.get("ram_used_gb") or 0.0)
     avail = float(telemetry.get("ram_avail_gb") or 0.0)
     pct = float(telemetry.get("ram_pct") or 0.0)
+    commit_total = float(telemetry.get("commit_total_gb") or 0.0)
+    commit_avail = telemetry.get("commit_avail_gb")
+    commit_pct = float(telemetry.get("commit_pct") or 0.0)
     viv_count = int(telemetry.get("vivado_count") or 0)
 
     has_mem = total > 0.0
     high_mem = has_mem and (pct >= 78.0 or avail < 10.0)
+    low_commit = (
+        commit_total > 0.0
+        and commit_avail is not None
+        and (float(commit_avail) < 6.0 or commit_pct >= 88.0)
+    )
     parallel_vivado = viv_count >= 2
-    if not (high_mem or parallel_vivado):
+    if not (high_mem or low_commit or parallel_vivado):
         return ""
 
     mem_part = (
@@ -984,7 +1031,14 @@ def format_memory_guard_warning(telemetry: dict[str, Any]) -> str:
         if has_mem
         else "内存遥测未知"
     )
+    commit_part = ""
+    if commit_total > 0.0 and commit_avail is not None:
+        ca = float(commit_avail)
+        rec = recommended_vivado_jobs(min(avail, ca) if has_mem else ca)
+        commit_part = f"，虚拟提交可用 {ca:.1f}/{commit_total:.1f} GB ({commit_pct:.0f}%)"
+        if low_commit:
+            commit_part += f" [防 0xC0000374 爆堆建议 -jobs {rec}]"
     return (
-        f"[MEM] 主机{mem_part}，当前活跃 Vivado {viv_count} 个；"
-        "综合/实现高峰期注意 OOM 风险，必要时先清理残留进程。"
+        f"[MEM] 主机{mem_part}{commit_part}，当前活跃 Vivado {viv_count} 个；"
+        "综合/实现高峰期注意 OOM/虚拟提交风险，必要时先清理残留进程。"
     )

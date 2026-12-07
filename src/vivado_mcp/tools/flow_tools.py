@@ -36,6 +36,7 @@ from vivado_mcp.server import (
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
     format_memory_guard_warning,
+    get_host_commit_memory,
 )
 from vivado_mcp.tcl_scripts import (
     CHECK_PRE_BITSTREAM,
@@ -210,7 +211,9 @@ def _resolve_session_vivado_version(session) -> str:
 async def _collect_memory_guard_warning() -> str:
     with contextlib.suppress(Exception):
         return await asyncio.to_thread(
-            lambda: format_memory_guard_warning(collect_system_telemetry())
+            lambda: format_memory_guard_warning(
+                {**collect_system_telemetry(), **get_host_commit_memory()}
+            )
         )
     return ""
 

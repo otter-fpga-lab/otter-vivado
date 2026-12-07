@@ -80,6 +80,11 @@ def main() -> None:
     p_versions = sub.add_parser("versions", help="只读列出本机 Vivado 安装与默认选择，不启动 EDA。")
     p_versions.add_argument("--json", action="store_true", help="输出安装路径和版本推断的 JSON。")
 
+    p_profiles = sub.add_parser(
+        "profiles", help="只读列出可用的命名工具链 Profile（含自动发现与 profiles.toml）。"
+    )
+    p_profiles.add_argument("--json", action="store_true", help="以 JSON 格式输出。")
+
     # doctor
     p_doctor = sub.add_parser(
         "doctor",
@@ -502,6 +507,34 @@ def main() -> None:
                 print(f"{item['version_from_path']:9} {item['path']}{selected}")
             if report["selection_error"]:
                 print(f"[未选定] {report['selection_error']}")
+        return
+
+    if args.cmd == "profiles":
+        import json
+
+        from vivado_mcp.toolchain_profiles import list_toolchain_profiles, profiles_config_path
+
+        items = list_toolchain_profiles()
+        if args.json:
+            print(
+                json.dumps(
+                    {"config_path": str(profiles_config_path()), "profiles": items},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Profile 配置路径: {profiles_config_path()}")
+            for item in items:
+                env_note = (
+                    f" env={','.join(item['env_keys'])}" if item["env_keys"] else ""
+                )
+                print(
+                    f"  {item['name']:24} [{item['vendor']}] "
+                    f"{item['vivado_path']}{env_note}"
+                )
+            if not items:
+                print("  (未发现工具链 Profile)")
         return
 
     if args.cmd == "doctor":

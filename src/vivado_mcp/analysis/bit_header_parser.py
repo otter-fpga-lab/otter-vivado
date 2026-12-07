@@ -59,6 +59,10 @@ class BitHeader:
     file_size: int          # 整个 .bit 文件字节数
     sha256: str             # 整个 .bit 文件的 SHA256 十六进制摘要
     payload_offset: int | None = None
+    vendor: str = "xilinx"  # "xilinx" 或 "fmsh"（复旦微补丁/器件位流）
+    user_id: str = ""       # 'a' 段解析出的 UserID=...
+    patched: str = ""       # 'a' 段解析出的 Patched=...（如 VCCM）
+    design_meta: tuple[tuple[str, str], ...] = ()
 
     @property
     def payload_size_actual(self) -> int | None:
@@ -72,7 +76,7 @@ class BitHeader:
 
     def to_dict(self) -> dict:
         """转换为可 JSON 序列化的字典。"""
-        return {
+        out = {
             "file_path": self.file_path,
             "design": self.design,
             "part_raw": self.part_raw,
@@ -85,7 +89,15 @@ class BitHeader:
             "payload_offset": self.payload_offset,
             "payload_size_actual": self.payload_size_actual,
             "payload_complete": self.payload_complete,
+            "vendor": self.vendor,
         }
+        if self.user_id:
+            out["user_id"] = self.user_id
+        if self.patched:
+            out["patched"] = self.patched
+        if self.design_meta:
+            out["design_meta"] = dict(self.design_meta)
+        return out
 
 
 # ====================================================================== #
@@ -96,15 +108,28 @@ class BitHeader:
 def _normalize_part(part_raw: str) -> str:
     """把 .bit 里的 part（如 "7k325tffg900"）规整为 .xpr 风格的器件名。
 
-    .bit 头部省略了 ``xc`` 前缀（也不带速度等级 ``-2``）。这里仅补回
-    ``xc`` 前缀以便与 .xpr / get_property 的 ``xc...`` 比对；速度等级
-    在 .bit 中本就缺失，无法还原，故不补。
+    .bit 头部省略了 ``xc`` 前缀（也不带速度等级 ``-2``）。这里仅对 Xilinx 器件补回
+    ``xc`` 前缀；复旦微（``JFM...`` / ``FM...``）器件名原样保留，不误加 ``xc``。
     """
     if not part_raw:
         return part_raw
-    if part_raw.lower().startswith(("xc", "xa", "xq")):
+    low = part_raw.lower()
+    if low.startswith(("xc", "xa", "xq", "jfm", "fm")):
         return part_raw
     return "xc" + part_raw
+
+
+def _parse_design_meta(design: str) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for token in design.split(";")[1:]:
+        token = token.strip()
+        if "=" in token:
+            k, v = token.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k:
+                pairs.append((k, v))
+    return tuple(pairs)
 
 
 def parse_bit(file_path: str) -> BitHeader:
@@ -169,6 +194,17 @@ def parse_bit(file_path: str) -> BitHeader:
     time = str(sections.get("d", ""))
     bitstream_size = sections.get("e", 0)
 
+    design_meta = _parse_design_meta(design)
+    meta_map = {k.lower(): v for k, v in design_meta}
+    user_id = meta_map.get("userid", "")
+    patched = meta_map.get("patched", "")
+    is_fmsh = (
+        part_raw.lower().startswith(("jfm", "fm"))
+        or "fmk" in part_raw.lower()
+        or bool(patched)
+        or "fmk" in os.path.basename(file_path).lower()
+    )
+
     return BitHeader(
         file_path=file_path,
         design=design,
@@ -180,6 +216,10 @@ def parse_bit(file_path: str) -> BitHeader:
         file_size=file_size,
         sha256=sha256,
         payload_offset=sections.get("_payload_offset"),
+        vendor="fmsh" if is_fmsh else "xilinx",
+        user_id=user_id,
+        patched=patched,
+        design_meta=design_meta,
     )
 
 
@@ -268,6 +308,12 @@ def format_bit(result: BitHeader) -> str:
     lines.append(f"设计名: {result.design}")
     lines.append(f"器件 (原始): {result.part_raw}")
     lines.append(f"器件 (规整): {result.part_normalized}")
+    if result.vendor == "fmsh":
+        lines.append("厂商识别: FMSH（复旦微补丁/兼容器件位流）")
+    if result.user_id:
+        lines.append(f"UserID: {result.user_id}")
+    if result.patched:
+        lines.append(f"补丁标记 (Patched): {result.patched}")
     lines.append(f"构建日期: {result.date}")
     lines.append(f"构建时间: {result.time}")
     lines.append(

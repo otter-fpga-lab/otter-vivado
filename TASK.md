@@ -1,11 +1,27 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: CLOSED_WAITING_FOR_REAL_USE（0.3.27：工程目录约定、会话 cwd/spawn 探测、wait_run、静默退出取证与 Windows/Py3.13 修复已收口）
+Status: READY_FOR_REAL_USE（2026-12-07 完成两批维护：Batch 1 统一原生工程建仓/平铺 Download 签出/扩展卫生体检已推送 `67ec0ab`；Batch 2 UX-01～UX-09 落地）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对现场 2024.2 工程踩坑（高线程 route 静默崩溃、.vmcp/.work/单数 script 残留、spawn 污染业务仓根、attach 被长命令阻塞、Python 3.13 ctime 误报）完成工具能力、诊断取证、Skill/PITFALLS 文档与测试兼容性闭环
-Next: 重启各客户端的 MCP 以加载新代码，现场用真实工程验证 get_project_layout、start_session 的 cwd、wait_run、静默退出取证。2026-11-18 经用户授权，业务工程残留的 .vmcp/.work/.Xil 已按批次移入各自的 99_垃圾堆（附清单）；PRJ_DEBUG_XCZU7EV\.work 正被 hw_server 占用，暂未移动。用户级 Vivado_init.tcl 的全局线程数已从 32 降到 8，原文件归档在 User_Library 99_垃圾堆 的同一批次中
+Basis: 针对真实工程复盘（`ed6760ba` 与 `otter_vivado_ux_notes.md` UX-01～UX-10）统一 GUI/无头建仓骨架与目录卫生，并补齐复旦微 230T8H / Windows 虚拟内存提交上限 / 工具链 Profile 隔离 / 日志降噪 / watch 子 run 心跳 / BOM 剥离 / MIG 与位流头预检
+Next: 在各客户端刷新 `otter-vivado` / `otter-vitis` MCP 服务加载新版；现场新建工程、签出产物与复旦微/Vivado 2024.2 实跑验收
 
-## 本轮维护收口（2026-11-17，0.3.27）
+## 本轮两批维护收口（2026-12-07）
+
+### Batch 1：统一原生工程布局、建仓脚手架、平铺交付签出与扩展卫生体检（`67ec0ab`）
+
+- **统一建仓脚手架（`project_scaffold.py` / `layout_tools.py` / `vivado-mcp init-project`）**：无论 GUI 还是无头 Batch，均落盘同构原生磁盘 `<PRJ>.xpr`，`<PRJ>.srcs/sources_1/new/<CHIP>_TOP.sv/.v` 在第一层、子模块按功能分类，TB 源码在 `sim_1/new/`、仿真脚本在 `scripts/sim/`、运行产物入 `<PRJ>.sim/`，不强造 `vendor/`、`Download/archive/`、`Debug/references/`。单模块资源测试走 `run_ooc_synth` 临时隔离编译。
+- **平铺 `Download/` 签出与 `.xpr` 相对路径还原（`promote_vivado_artifacts` / `vivado-mcp promote` / `normalize-xpr`）**：日常 `.runs/` 原位覆盖；显式签出到 `Download/`（覆盖当前版）或单层 `Download/<标签>/`，自动写 SHA-256、Git HEAD、WNS/资源与用途说明进 `Download/README.md`；一键还原 Vivado 改写的 `.xpr` 绝对 `Path`。
+- **扩展目录卫生体检（`project_layout.py`）**：只读检出工程根 `xelab.log`/`*.pb`/`tight_setup_hold_pins.txt` 残留、`sim_1/` 内 `questa_*`/`work*` 运行目录污染、`.xpr` 绝对路径漂移、`Download/` 缺清单、以及 `otter-vivado.toml` 写死一次性日期垃圾堆路径。
+
+### Batch 2：UX-01～UX-09 工具链与运行时稳定性补强
+
+- **UX-01（230T8H `pblock_1` 真实利用率）**：`parse_directory_reports` 与 `summarize_build_target` 独立提取 `pblock` 利用率（含 Slice/LUT/BRAM/DSP），对 `_fmk230t` 缺失 `pblock_1` 报告时主动告警防假余量陷阱。
+- **UX-02（Windows 虚拟提交上限监控与 `0xC0000374` 诊断）**：`system_telemetry.get_host_commit_memory()` 采集系统可用虚拟提交额度与安全 `-jobs` 建议；`format_memory_guard_warning`、`watch_engine.check_memory()` 与批处理退出码取证全面覆盖低提交预警与 `3221226356`/`0xC0000374` 爆堆诊断。
+- **UX-03 / UX-06 / UX-07（命名 Profile 隔离、Hook 链式防踩踏、BOM 剥离与纯 ASCII 沙盒）**：新增 `toolchain_profiles.py` 与 `vivado-mcp profiles` CLI；`run_batch_tcl` / `run_ooc_synth` 支持 `profile="..."` 子进程隔离注入 `JFM_PATH` 等变量，外部 `tcl_file` 自动剥离 UTF-8 BOM；提供策略先行 + Hook 链式 wrapper 生成器及纯 ASCII 沙盒回拷工具。
+- **UX-04 / UX-05（复微 391k 乱码过滤与 `watch` 子 run 心跳）**：自动过滤 `Unrecognized character` 噪声并优先读取干净 `.vds`/`.vdi`；`watch_engine` 与 `wait_job_ex` 自动识别批处理 Tcl 引用的 `.runs` 目录，联动汇报 `OOC X/N` 与主 run 阶段心跳防误判卡死。
+- **UX-08 / UX-09（`parse_xpr` 与 `parse_bit_header` 预检增强）**：`parse_xpr` 提取创建工具版本并扫描关联 `MIG .prj` 的 `<TargetFPGA>` 一致性；`parse_bit_header` 识别复旦微 `JFM*`/`FM*` 器件与 `UserID` / `Patched=VCCM` 字段，不再误加 `xc` 前缀。
+
+## 上轮维护收口（2026-11-17，0.3.27）
 
 在 `c3c1fa1..HEAD` 上完成目录规范、会话隔离、异步等待、静默退出取证、配置/工程体检及跨版本测试修复并升版 `0.3.27`（仅本地提交，未推送）：
 

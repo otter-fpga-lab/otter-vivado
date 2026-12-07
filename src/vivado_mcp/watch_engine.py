@@ -33,7 +33,8 @@ from vivado_mcp.analysis.warning_parser import (
 from vivado_mcp.analysis.xpr_parser import parse_xpr
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.shared_registry import is_pid_alive
-from vivado_mcp.system_telemetry import get_host_memory
+from vivado_mcp.system_telemetry import get_host_commit_memory, get_host_memory
+from vivado_mcp.toolchain_profiles import is_fmsh_noise_line, pick_preferred_run_log
 
 EXIT_CODES: dict[str, int] = {
     "completed": 0,
@@ -1167,10 +1168,14 @@ class LogWatchState:
                     chunk = b""
                 if chunk:
                     text = chunk.decode("utf-8", errors="replace").lstrip("\ufeff")
+                    non_noise_seen = False
                     for raw_line in text.splitlines():
+                        if is_fmsh_noise_line(raw_line):
+                            continue
                         stripped = raw_line.strip()
                         if not stripped:
                             continue
+                        non_noise_seen = True
                         if _PHASE_LINE_RE.search(stripped):
                             new_phase = stripped[:200]
                             if new_phase != self.latest_phase:
@@ -1182,11 +1187,15 @@ class LogWatchState:
                                 new_errors.append(stripped)
                                 if self.first_error_at is None:
                                     self.first_error_at = now
+                    if not non_noise_seen:
+                        changed = False
             except OSError:
                 pass
         elif not self.latest_phase and size > 0:
             tail = _read_tail_bytes(log_path)
             for raw_line in tail.splitlines():
+                if is_fmsh_noise_line(raw_line):
+                    continue
                 stripped = raw_line.strip()
                 if stripped and _PHASE_LINE_RE.search(stripped):
                     self.latest_phase = stripped[:200]
@@ -1208,9 +1217,16 @@ class LogWatchState:
             return False, self.ram_pct, self.ram_avail_gb
         pct = float(mem.get("ram_pct") or 0.0)
         avail = float(mem.get("ram_avail_gb") or 0.0)
+        commit_avail_raw = mem.get("commit_avail_gb")
+        if commit_avail_raw is None:
+            with contextlib.suppress(Exception):
+                commit_avail_raw = get_host_commit_memory().get("commit_avail_gb")
+        commit_avail = float(commit_avail_raw) if commit_avail_raw is not None else None
         self.ram_pct = pct
         self.ram_avail_gb = avail
-        if self.mem_guard and pct >= MEM_CRITICAL_PCT and avail < MEM_CRITICAL_AVAIL_GB:
+        ram_low = pct >= MEM_CRITICAL_PCT and avail < MEM_CRITICAL_AVAIL_GB
+        commit_low = commit_avail is not None and commit_avail < _COMMIT_CRITICAL_AVAIL_GB
+        if self.mem_guard and (ram_low or commit_low):
             self.mem_critical_streak += 1
         else:
             self.mem_critical_streak = 0
@@ -1250,6 +1266,110 @@ class LogWatchState:
         if self.initial_log_size is None:
             return 0
         return max(0, self.log_size - self.initial_log_size)
+
+
+_TCL_XPR_REF_RE = re.compile(
+    r'["\'{\s]([A-Za-z]:[/\\][^"\'\s{}]+?\.xpr|/[^"\'\s{}]+?\.xpr)',
+    re.IGNORECASE,
+)
+_TCL_RUNS_REF_RE = re.compile(
+    r'["\'{\s]([A-Za-z]:[/\\][^"\'\s{}]+?\.runs|/[^"\'\s{}]+?\.runs)',
+    re.IGNORECASE,
+)
+_COMMIT_CRITICAL_AVAIL_GB = 2.5
+
+
+def extract_runs_dirs_from_tcl(tcl_path: Path | None) -> list[Path]:
+    """UX-05: 从批处理 Tcl 脚本中只读推断 launch_runs 目标工程的 .runs 目录。"""
+    if tcl_path is None or not tcl_path.is_file() or _is_link_or_junction(tcl_path):
+        return []
+    try:
+        text = tcl_path.read_text(encoding="utf-8-sig", errors="replace")[:65536]
+    except OSError:
+        return []
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(cand: Path) -> None:
+        key = os.path.normcase(os.path.normpath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(cand)
+
+    for m in _TCL_RUNS_REF_RE.finditer(text):
+        _add(Path(m.group(1)))
+    for m in _TCL_XPR_REF_RE.finditer(text):
+        xpr = Path(m.group(1))
+        _add(xpr.parent / f"{xpr.stem}.runs")
+    return dirs[:4]
+
+
+def scan_child_runs_progress(runs_dirs: list[Path]) -> tuple[str, float] | None:
+    """UX-05: 扫描 .runs/*/{.vivado.*.rst, *.vds, *.vdi}，返回 (紧凑进度文本, 最新 mtime)。"""
+    ooc_total = 0
+    ooc_done = 0
+    active_main: list[tuple[float, str, str]] = []
+    latest_mtime = 0.0
+    any_seen = False
+
+    for runs_dir in runs_dirs:
+        if not runs_dir.is_dir() or _is_link_or_junction(runs_dir):
+            continue
+        try:
+            entries = sorted(runs_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for sub in entries:
+            if not sub.is_dir() or sub.name.startswith(".") or _is_link_or_junction(sub):
+                continue
+            name = sub.name
+            is_main = name.startswith(("synth_", "impl_"))
+            begin_f = sub / ".vivado.begin.rst"
+            end_f = sub / ".vivado.end.rst"
+            err_f = sub / ".vivado.error.rst"
+            has_begin = begin_f.is_file()
+            has_end = end_f.is_file()
+            has_err = err_f.is_file()
+            if not (has_begin or has_end or has_err):
+                continue
+            any_seen = True
+            for mf in (begin_f, end_f, err_f):
+                if mf.is_file():
+                    with contextlib.suppress(OSError):
+                        latest_mtime = max(latest_mtime, mf.stat().st_mtime)
+            if not is_main:
+                ooc_total += 1
+                if has_end:
+                    ooc_done += 1
+            else:
+                pref_log = pick_preferred_run_log(sub)
+                log_mtime = 0.0
+                step_hint = "done" if has_end else ("error" if has_err else "running")
+                if pref_log is not None and pref_log.is_file():
+                    with contextlib.suppress(OSError):
+                        log_mtime = pref_log.stat().st_mtime
+                        latest_mtime = max(latest_mtime, log_mtime)
+                    if not (has_end or has_err):
+                        tail = _read_tail_bytes(pref_log, 8192)
+                        for ln in reversed(tail.splitlines()):
+                            s = ln.strip()
+                            if s and not is_fmsh_noise_line(s) and _PHASE_LINE_RE.search(s):
+                                step_hint = s[:72]
+                                break
+                active_main.append((log_mtime, name, step_hint))
+
+    if not any_seen:
+        return None
+    parts: list[str] = []
+    if ooc_total > 0:
+        parts.append(f"OOC {ooc_done}/{ooc_total}")
+    if active_main:
+        active_main.sort(key=lambda item: item[0], reverse=True)
+        _, mname, mhint = active_main[0]
+        parts.append(f"{mname}: {mhint}")
+    if not parts:
+        return None
+    return "[child] " + " · ".join(parts), latest_mtime
 
 
 def _is_rst_fresh(
@@ -1455,6 +1575,12 @@ async def watch_target_async(
     last_heartbeat_at = started
     watched_pid: int | None = None
     dead_pid_seen_since: float | None = None
+    child_runs_dirs: list[Path] = []
+    if mode == "job" and initial_job_data:
+        tcl_raw = str(initial_job_data.get("tcl_path") or "").strip()
+        if tcl_raw:
+            child_runs_dirs = extract_runs_dirs_from_tcl(Path(tcl_raw))
+    last_child_mtime = 0.0
 
     while True:
         now = time.monotonic()
@@ -1474,7 +1600,18 @@ async def watch_target_async(
                 resolved_rdir / "vivado.log" if resolved_rdir else None
             )
             tracker.scan_log(log_file, now)
-            phase = str(jdata.get("current_phase") or tracker.latest_phase or "")
+            child_phase = ""
+            if child_runs_dirs:
+                child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
+                if child_res is not None:
+                    c_text, c_mtime = child_res
+                    if c_text:
+                        child_phase = c_text
+                    if c_mtime > last_child_mtime:
+                        last_child_mtime = c_mtime
+                        tracker.last_activity_at = now
+                        tracker.cpu_active_grace = False
+            phase = child_phase or str(jdata.get("current_phase") or tracker.latest_phase or "")
 
             if status == "completed":
                 out_dir_raw = str(jdata.get("output_dir") or "").strip()
@@ -1592,7 +1729,7 @@ async def watch_target_async(
 
         else:
             assert resolved_rdir is not None
-            log_file = resolved_rdir / "runme.log"
+            log_file = pick_preferred_run_log(resolved_rdir) or (resolved_rdir / "runme.log")
             begin_f = resolved_rdir / ".vivado.begin.rst"
             end_f = resolved_rdir / ".vivado.end.rst"
             err_f = resolved_rdir / ".vivado.error.rst"

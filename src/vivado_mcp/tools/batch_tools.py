@@ -19,6 +19,7 @@ from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
     format_memory_guard_warning,
+    get_host_commit_memory,
 )
 
 
@@ -37,7 +38,9 @@ def _error_json(exc: Exception) -> str:
 async def _collect_memory_warning() -> str:
     with contextlib.suppress(Exception):
         return await asyncio.to_thread(
-            lambda: format_memory_guard_warning(collect_system_telemetry())
+            lambda: format_memory_guard_warning(
+                {**collect_system_telemetry(), **get_host_commit_memory()}
+            )
         )
     return ""
 
@@ -73,6 +76,7 @@ async def run_batch_tcl(
     cwd: str | None = None,
     output_dir: str | None = None,
     vivado_path: str | None = None,
+    profile: str | None = None,
     tcl_args: list[str] | None = None,
     timeout_seconds: int | None = None,
     wait: bool = True,
@@ -83,7 +87,7 @@ async def run_batch_tcl(
     mem_guard: bool = True,
     ctx: Context = None,
 ) -> str:
-    """在服务端托管运行 ``vivado -mode batch`` 并返回紧凑摘要（超时/早醒不终止 Vivado）。"""
+    """托管运行 ``vivado -mode batch``（支持命名 profile 隔离环境与 BOM 剥离），返回紧凑摘要。"""
     try:
         cw_limit = max(0, min(int(max_cw_items), 50))
         wait_limit = (
@@ -98,6 +102,7 @@ async def run_batch_tcl(
             cwd=cwd,
             output_dir=output_dir,
             vivado_path=vivado_path,
+            profile=profile,
             tcl_args=tcl_args,
             notrace=notrace,
         )
@@ -138,6 +143,7 @@ async def run_ooc_synth(
     synth_args: list[str] | None = None,
     output_dir: str | None = None,
     vivado_path: str | None = None,
+    profile: str | None = None,
     timeout_seconds: int | None = None,
     wait: bool = True,
     stall_seconds: int | None = None,
@@ -145,7 +151,7 @@ async def run_ooc_synth(
     mem_guard: bool = True,
     ctx: Context = None,
 ) -> str:
-    """独立 Out-of-Context 综合（无需 .xpr），内置自适应心跳与早醒，返回紧凑 JSON 摘要。"""
+    """独立 Out-of-Context 综合（无需 .xpr），支持命名 profile 与自适应心跳早醒，返回紧凑摘要。"""
     try:
         wait_limit = (
             None
@@ -165,6 +171,7 @@ async def run_ooc_synth(
             synth_args=synth_args,
             output_dir=output_dir,
             vivado_path=vivado_path,
+            profile=profile,
         )
         timed_out = False
         watch_info: dict[str, Any] | None = None

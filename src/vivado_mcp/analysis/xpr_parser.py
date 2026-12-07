@@ -102,6 +102,7 @@ class XprConfig:
     project_path_attr: str = ""  # <Project Path=> 属性原值
     version: str = ""          # <Project Version=>
     minor: str = ""            # <Project Minor=>
+    product_version: str = ""  # 头部注释中的 Vivado 工具版本（如 "2024.2"）
     part: str = ""             # 工程 Part（Configuration 下 Option Name="Part"）
     top: str = ""              # 顶层模块（DesignSrcs 的 TopModule）
     sim_top: str = ""          # 仿真顶层（SimulationSrcs 的 TopModule）
@@ -111,6 +112,7 @@ class XprConfig:
     files: list[XprFile] = field(default_factory=list)
     runs: list[XprRun] = field(default_factory=list)
     macros: dict[str, str] = field(default_factory=dict)  # 宏 → 展开值（标注约定）
+    mig_checks: list[dict[str, object]] = field(default_factory=list)  # UX-08 MIG .prj 一致性预检
 
     @property
     def design_srcs(self) -> list[XprFile]:
@@ -140,6 +142,7 @@ class XprConfig:
             "project_path_attr": self.project_path_attr,
             "version": self.version,
             "minor": self.minor,
+            "product_version": self.product_version,
             "part": self.part,
             "top": self.top,
             "sim_top": self.sim_top,
@@ -153,6 +156,7 @@ class XprConfig:
             "ips": [asdict(f) for f in self.ips],
             "runs": [asdict(r) for r in self.runs],
             "macros": self.macros,
+            "mig_checks": self.mig_checks,
         }
 
 
@@ -374,6 +378,103 @@ def _parse_run(
     )
 
 
+_PRODUCT_VERSION_RE = re.compile(
+    r"Product\s+Version:\s*Vivado\s+v?([0-9]{4}\.[0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+_MIG_TARGET_FPGA_RE = re.compile(r"<TargetFPGA>\s*([^<]+?)\s*</TargetFPGA>", re.IGNORECASE)
+
+
+def _extract_xpr_product_version(file_path: str) -> str:
+    try:
+        with open(file_path, "rb") as fh:
+            head = fh.read(4096).decode("utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    m = _PRODUCT_VERSION_RE.search(head)
+    return m.group(1) if m else ""
+
+
+def _normalize_mig_fpga(raw: str) -> str:
+    """将 MIG .prj 的 'xc7k325ti-fbg676/-2L' 规整为与 .xpr part 对齐的紧凑串。"""
+    cleaned = raw.strip().lower().replace("/", "")
+    # 去掉 device 与 package 之间的连字符，保留末尾速度等级连字符（如 -2l）
+    parts = cleaned.split("-")
+    if len(parts) >= 3:
+        return "".join(parts[:-1]) + "-" + parts[-1]
+    return cleaned
+
+
+def _inspect_mig_prj_consistency(
+    project_dir: str,
+    proj_part: str,
+    xpr_files: list[XprFile],
+) -> list[dict[str, object]]:
+    """UX-08: 离线扫描工程关联的 MIG .prj 文件，核对 <TargetFPGA> 与工程 part 是否一致。"""
+    if not project_dir or not proj_part:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if not p or not os.path.isfile(p) or os.path.islink(p):
+            return
+        k = _norm_fs(p)
+        if k not in seen:
+            seen.add(k)
+            candidates.append(p)
+
+    for xf in xpr_files:
+        if xf.path_resolved.lower().endswith(".prj") and not xf.path_resolved.startswith("$"):
+            _add(xf.path_resolved.replace("/", os.sep))
+
+    scripts_dir = os.path.join(project_dir.replace("/", os.sep), "scripts")
+    if os.path.isdir(scripts_dir) and not os.path.islink(scripts_dir):
+        try:
+            for name in sorted(os.listdir(scripts_dir)):
+                if name.lower().endswith(".prj"):
+                    _add(os.path.join(scripts_dir, name))
+        except OSError:
+            pass
+
+    part_low = proj_part.strip().lower()
+    is_fmsh_230t = "_fmk230t" in part_low
+    checks: list[dict[str, object]] = []
+    for prj_path in candidates[:12]:
+        try:
+            with open(prj_path, "rb") as fh:
+                text = fh.read(128 * 1024).decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        m = _MIG_TARGET_FPGA_RE.search(text)
+        if not m:
+            continue
+        target_fpga = m.group(1).strip()
+        norm_mig = _normalize_mig_fpga(target_fpga)
+        expected = "xc7k325t-ffg676/-2" if is_fmsh_230t else proj_part
+        if is_fmsh_230t:
+            compatible = norm_mig in {"xc7k325tffg676-2", "xc7k325tfbg676-2"}
+        else:
+            compatible = norm_mig == part_low or norm_mig.replace("-", "") == part_low.replace(
+                "-", ""
+            )
+        checks.append({
+            "file": prj_path.replace("\\", "/"),
+            "target_fpga": target_fpga,
+            "project_part": proj_part,
+            "compatible": compatible,
+            "hint": (
+                ""
+                if compatible
+                else (
+                    f"MIG .prj <TargetFPGA>={target_fpga} 与工程器件 {proj_part} 不一致"
+                    f"（建议改为 {expected}），否则生成 MIG IP 可能报 mig_7series 器件错配。"
+                )
+            ),
+        })
+    return checks
+
+
 def parse_xpr(file_path: str) -> XprConfig:
     """离线解析 Vivado 工程文件 .xpr，提取工程摘要。
 
@@ -422,6 +523,7 @@ def parse_xpr(file_path: str) -> XprConfig:
         project_path_attr=root.get("Path", ""),
         version=root.get("Version", ""),
         minor=root.get("Minor", ""),
+        product_version=_extract_xpr_product_version(file_path),
         macros=macros,
     )
 
@@ -452,6 +554,8 @@ def parse_xpr(file_path: str) -> XprConfig:
     for run_el in root.findall("./Runs/Run"):
         cfg.runs.append(_parse_run(run_el, project_dir=project_dir, macros=macros))
 
+    cfg.mig_checks = _inspect_mig_prj_consistency(project_dir, cfg.part, cfg.files)
+
     return cfg
 
 
@@ -473,6 +577,8 @@ def format_xpr(cfg: XprConfig) -> str:
     lines.append(f"  文件:    {cfg.file_path}")
     lines.append(f"  工程目录: {cfg.project_dir}")
     lines.append(f"  Vivado 工程版本: {cfg.version}.{cfg.minor}")
+    if cfg.product_version:
+        lines.append(f"  创建工具版本: Vivado {cfg.product_version}（跨版本打开前请核对兼容性）")
     lines.append(f"  Part:    {cfg.part}")
     lines.append(f"  顶层模块: {cfg.top or '(未设置)'}")
     lines.append(f"  仿真顶层: {cfg.sim_top or '(未设置)'}")
@@ -540,6 +646,17 @@ def format_xpr(cfg: XprConfig) -> str:
                     f"        {hook.step_id} [{hook.hook_type.upper()}] "
                     f"[{hook.category}] {hook.path_raw}{resolved_note}"
                 )
+
+    if cfg.mig_checks:
+        lines.append("")
+        lines.append(f"MIG .prj 器件一致性预检({len(cfg.mig_checks)} 个):")
+        for chk in cfg.mig_checks:
+            status_tag = "OK" if chk["compatible"] else "MISMATCH"
+            lines.append(
+                f"  [{status_tag}] {chk['file']}: <TargetFPGA>={chk['target_fpga']}"
+            )
+            if chk.get("hint"):
+                lines.append(f"      提示: {chk['hint']}")
 
     lines.append("")
     lines.append("路径宏展开（$PPRDIR 已确定展开，其余按 Vivado 默认布局推断）:")
