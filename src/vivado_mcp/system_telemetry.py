@@ -420,10 +420,20 @@ def _match_ai_client_cmdline(cmd: str) -> str:
         or "codex-code-mode" in cmd_norm
     ):
         return "Codex"
+    if "/.workbuddy/" in cmd_norm or "/workbuddy/" in cmd_norm or "workbuddy.exe" in cmd_norm:
+        return "WorkBuddy"
+    if (
+        "/.codebuddy/" in cmd_norm
+        or "/codebuddy/" in cmd_norm
+        or "codebuddy.exe" in cmd_norm
+        or "tencent-cloud.coding-copilot" in cmd_norm
+    ):
+        return "CodeBuddy"
     if "@anthropic-ai/claude-code" in cmd_norm or "/claude-code" in cmd_norm:
         return "Claude"
     if (
         "antigravity.exe" in cmd_norm
+        or "/agy.exe" in cmd_norm
         or "language_server_windows" in cmd_norm
         or "language_server_linux" in cmd_norm
         or "language_server_macos" in cmd_norm
@@ -464,12 +474,18 @@ def infer_client_from_ancestors(
     for anc_pid, stem in ancestors:
         if stem == "codex" or stem.startswith("codex-"):
             return "Codex", anc_pid
+        if stem == "workbuddy" or stem.startswith("workbuddy-"):
+            return "WorkBuddy", anc_pid
+        if stem == "codebuddy" or stem.startswith("codebuddy-"):
+            return "CodeBuddy", anc_pid
         if stem == "claude" or stem.startswith("claude-"):
             return "Claude", anc_pid
         if stem == "cursor" or stem.startswith("cursor-"):
             return "Cursor", anc_pid
         if (
             stem == "antigravity"
+            or stem == "agy"
+            or stem.startswith("agy-")
             or stem == "language_server"
             or stem.startswith("language_server_")
         ):

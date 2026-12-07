@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server import MCPServer
 
@@ -23,6 +25,11 @@ from vivado_mcp import prompts as _prompts
 from vivado_mcp.batch_jobs import BatchJobRegistry
 from vivado_mcp.config import find_vivado
 from vivado_mcp.debug_service import DebugRegistry
+from vivado_mcp.mcp_proxy import (
+    ENV_PROXY_STATE_FILE,
+    ENV_RESTORE_CONSOLE_PORT,
+    write_worker_proxy_state,
+)
 from vivado_mcp.run_monitor import MonitorRegistry
 from vivado_mcp.shared_registry import SharedRegistry
 from vivado_mcp.vivado.session import VivadoSession
@@ -148,6 +155,91 @@ def sync_shared_session(
         logger.debug("同步共享会话注册表失败 (%s)", session_id, exc_info=True)
 
 
+def compute_worker_busy_state(app_ctx: AppContext) -> tuple[bool, str]:
+    """Check whether this worker owns active Vivado sessions, builds, or debug services."""
+    reasons: list[str] = []
+    mgr = getattr(app_ctx, "session_manager", None)
+    if mgr is not None:
+        raw_sessions = getattr(mgr, "_sessions", None)
+        if isinstance(raw_sessions, dict):
+            live_sids = [
+                sid
+                for sid, sess in list(raw_sessions.items())
+                if getattr(sess, "is_alive", False)
+            ]
+            if live_sids:
+                reasons.append(f"活跃会话 {len(live_sids)} 个 ({', '.join(live_sids[:3])})")
+
+    batch = getattr(app_ctx, "batch_jobs", None)
+    if batch is not None:
+        raw_jobs = getattr(batch, "_jobs", None)
+        if isinstance(raw_jobs, dict):
+            running = [
+                j.job_id
+                for j in list(raw_jobs.values())
+                if getattr(j, "status", "") == "running"
+            ]
+            if running:
+                reasons.append(f"运行中构建 {len(running)} 个")
+
+    dbg = getattr(app_ctx, "debug_services", None)
+    if dbg is not None:
+        raw_dbg = getattr(dbg, "_services", None)
+        if isinstance(raw_dbg, dict) and raw_dbg:
+            reasons.append(f"ILA/VIO 调试服务 {len(raw_dbg)} 个")
+
+    mon = getattr(app_ctx, "run_monitors", None)
+    if mon is not None:
+        raw_mon = getattr(mon, "_monitors", None)
+        if isinstance(raw_mon, dict) and raw_mon:
+            reasons.append(f"运行观察器 {len(raw_mon)} 个")
+
+    return (bool(reasons), "；".join(reasons))
+
+
+def _active_console_port(app_ctx: AppContext) -> int | None:
+    srv = getattr(app_ctx, "console_http", None)
+    url = getattr(srv, "url", "") if srv is not None else ""
+    if isinstance(url, str) and url.startswith("http://127.0.0.1:"):
+        port = urlsplit(url).port
+        if isinstance(port, int) and port > 0:
+            return port
+    return None
+
+
+async def _restore_console_http_if_requested(app_ctx: AppContext) -> None:
+    raw = os.environ.get(ENV_RESTORE_CONSOLE_PORT, "").strip()
+    if not raw or not raw.isdigit():
+        return
+    port = int(raw)
+    if not (1 <= port <= 65535):
+        return
+    from vivado_mcp.console_http import ConsoleHttpServer
+
+    loop = asyncio.get_running_loop()
+    for _ in range(15):
+        try:
+            srv = ConsoleHttpServer(app_ctx, loop=loop, port=port)
+            await asyncio.to_thread(srv.start)
+            app_ctx.console_http = srv
+            logger.info("热重载后已恢复本地控制台 HTTP 服务: %s", srv.url)
+            return
+        except OSError:
+            await asyncio.sleep(0.1)
+    logger.warning("热重载后未能恢复控制台端口 %d（可能已被其他进程占用）", port)
+
+
+async def _proxy_state_heartbeat(app_ctx: AppContext) -> None:
+    while True:
+        busy, reason = compute_worker_busy_state(app_ctx)
+        write_worker_proxy_state(
+            busy=busy,
+            busy_reason=reason,
+            console_port=_active_console_port(app_ctx),
+        )
+        await asyncio.sleep(1.2)
+
+
 @asynccontextmanager
 async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     """MCP 服务器生命周期管理。
@@ -169,9 +261,23 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     app_context = AppContext(session_manager=manager)
     _manager_ref = manager
     _app_context_ref = app_context
+    await _restore_console_http_if_requested(app_context)
+    hb_task: asyncio.Task[None] | None = None
+    if os.environ.get(ENV_PROXY_STATE_FILE, "").strip():
+        busy, reason = compute_worker_busy_state(app_context)
+        write_worker_proxy_state(
+            busy=busy,
+            busy_reason=reason,
+            console_port=_active_console_port(app_context),
+        )
+        hb_task = asyncio.create_task(_proxy_state_heartbeat(app_context))
     try:
         yield app_context
     finally:
+        if hb_task is not None:
+            hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb_task
         _app_context_ref = None
         _manager_ref = None
         if app_context.console_http is not None:

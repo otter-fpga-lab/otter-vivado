@@ -1,13 +1,29 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-07 完成三批维护：Batch 1 `67ec0ab` + Batch 2 `6cf9d18` + `create_project -force` 防清空 `.srcs` 硬护栏与安全保树模板修复）
+Status: READY_FOR_REAL_USE（2026-12-07 完成四批维护：Batch 1 `67ec0ab` + Batch 2 `6cf9d18` + `create_project -force` 硬护栏 `bd2afa3` + 免重启薄壳热重载代理与 Vivado 控制台流水线可视化重构）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 事故会话 `a9c6c2dd`）统一 GUI/无头建仓骨架与目录卫生，补齐复旦微/Windows 提交上限/Profile/心跳能力，并堵住 `create_project ... -force` 静默清空已有 `.srcs/` 的高危隐患
-Next: 在各客户端刷新 `otter-vivado` / `otter-vitis` MCP 服务加载新版；现场使用新版护栏与脚手架
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）完成工程规范、安全护栏、免重启薄壳代理与控制台实时阶段/问题/资源可视化升级
+Next: 在客户端执行一次 `otter-vivado` / `otter-vitis` MCP 刷新切换到新薄壳代理；此后 Python 后端与控制台 UI 更新无需再重启 Antigravity
 
 ## 本轮维护收口（2026-12-07）
 
-### 安全加固：`create_project -force` 防清空 `.srcs/` 硬护栏、安全保树模板与批处理可观测增强
+### 运行时免重启薄壳代理、来源归属修复、资源解析与 Vivado 流程可视化重构
+
+- **运行时分离薄壳 MCP 代理（`mcp_proxy.py` / `__main__.py` / `server.py` / `console_http.py` / `tools/console_app_tools.py`）**：
+  - `python -m vivado_mcp` / `serve` 默认以纯标准库轻量薄壳启动并托管 `--worker` 子进程（支持 `--no-proxy` 或 `OTTER_MCP_DIRECT=1` 直连，无需改动既有宿主插件配置）。
+  - 监听源码变更与控制台 `reload_backend` 信号；仅在零在途 JSON-RPC 请求且 worker 上报空闲（无活跃 Vivado GUI/Tcl 会话、运行中批处理构建、运行观察器或 ILA/VIO 调试服务）时安全热切换（以 `OTTER_MCP_WORKER_GEN` 世代令牌匹配兼容 Windows `.venv` shim 进程树），自动重放 `initialize` + `notifications/initialized`、下发 `notifications/tools/list_changed` / `notifications/resources/list_changed`、无缝恢复本地控制台 HTTP 端口（`18765`），宿主管关闭 stdin 时可靠清理子进程与临时状态文件。
+  - 修复 `console_http.py` 启动时缓存 HTML 问题，改为每次 `GET /` 动态读盘并签发独立 CSP nonce，浏览器按 F5 即刻生效。
+- **跨客户端来源归属修正（`shared_registry.py` / `system_telemetry.py` / `ui/console`）**：
+  - 在通用 `CLAUDE_*` 之前优先识别 `WorkBuddy`（`WORKBUDDY_*` / `.workbuddy/` / `WorkBuddy.exe`）与 `CodeBuddy`（`CODEBUDDY_*` / `CODING_COPILOT_*` / `.codebuddy/` / `CodeBuddy.exe` / `tencent-cloud.coding-copilot`），并补充 `agy.exe` → `Antigravity`，根治 CodeBuddy 启动任务被误标为 `Claude` 的问题；控制台为 `CodeBuddy` / `WorkBuddy` 增加独立徽章配色。
+- **资源占用解析与 Batch `.runs` 回填（`analysis/util_parser.py` / `batch_jobs.py` / `build_eta.py`）**：
+  - 修复 `util_parser.py` 丢弃 Vivado 2024.2 脚注星号行名（`Slice LUTs*` / `CLB LUTs*`）与 `<0.01` 百分比的问题。
+  - 新增 `discover_associated_runs_dirs` 与 `enrich_batch_job_from_runs`（同时在 `_watch_job` 落盘与控制台聚合时按任务起止时间窗安全回填，并同步纳入 `allowed_report_roots` 白名单），使默认落盘用户缓存目录的批处理任务也能准确显示关联工程 `.runs/{impl_1,synth_1}` 的 `LUT/FF/BRAM/DSP`、`pblock` 占用、时序、Top/Part 与可预览 `.rpt`。
+- **Vivado Flow 实时阶段流水线与问题定位（`build_pipeline.py` / `ui/console/*` / `web/console.html`）**：
+  - 新增 `compute_build_pipeline` 聚合宏阶段（`工程与 BD → IP 预综合 (done/total + 活跃 IP) → 顶层综合 synth_1 → 布局布线 impl_1 → 生成比特流`）、当前阶段细步、Design Runs 明细表与顶置问题诊断卡片（精准标出失败阶段、Vivado `[CODE]`、首条报错与一键跳转「告警」/「直达出错日志」）。
+  - 彻底移除 `-synth_only` / 局部脚本完成时误报“已完成全部阶段”的文案，诚实区分「已完成 / 运行中 / 失败 / 未运行」；单文件构建产物 `web/console.html` 为 493.4 KB（<500 KB 预算）。
+  - **验证**：`node scripts/build_console_app.mjs` PASS、`ruff check` 0 错误、`git diff --check` 通过、全量 `pytest` **1917 passed, 180 skipped, 11 subtests passed**；只读复核本机真实历史任务 `20261207_121852_tcl_a07e71` / `141908` / `141944` 资源与阶段判定全部吻合（未改动任何业务工程；宿主一次 MCP 刷新后切换薄壳代理待实机验收）。
+
+### 安全加固：`create_project -force` 防清空 `.srcs/` 硬护栏、安全保树模板与批处理可观测增强（`bd2afa3`）
 
 - **安全保树建仓模板（`project_scaffold.py`）**：修正 `scripts/vivado/create_project.tcl` 在目标已有 `<PRJ>.srcs/` 时不带 `-force` 触发 Vivado `[Common 17-53]`、带 `-force` 静默清空 `.srcs/` 的陷阱；改为同盘原子改名暂存 `.srcs`（`.<PRJ>.srcs.vmcp_preserve_<pid>`）→ `catch` 保护下 `create_project`（失败自动回滚）→ 立即还原 `.srcs` → `add_files -norecurse`，并经本机真实 Vivado 2024.2 实测三场景闭环通过。
 - **高危 `create_project -force` 默认硬拦截（`tcl_guards.py` / `batch_jobs.py` / `tools/batch_tools.py` / `tools/tcl_tools.py` / `local_batch.py` / `server.py`）**：启动前静态解析 Tcl（含 `namespace`/`proc`/`if`/`catch` 体与花括号路径）、`tcl_args` 目录参数（如 `-out_dir`）、`output_dir` 与 `cwd`，对指向非空 `*.srcs/` 的破坏性 `create_project -force` 默认拦截报错（支持 `allow_destructive_create_project=True` 显式放行，并豁免 `-in_memory`、空构建目录、`open_project` 已有 `.xpr` 分支及自身带 `vmcp_preserve_` 的安全脚本）；同步在 `server.py` `_QUIRK_HINTS` 为 `[Common 17-53]` 追加“严禁直接加 `-force`”反诱导警告，并在 `project_layout.py` / `SKILL.md` / `workflows.md` 固化红线。

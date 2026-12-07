@@ -171,6 +171,8 @@ function clientSlug(name) {
   const s = String(name || "").trim().toLowerCase();
   if (!s) return "";
   if (s.includes("codex")) return "codex";
+  if (s.includes("workbuddy")) return "workbuddy";
+  if (s.includes("codebuddy")) return "codebuddy";
   if (s.includes("antigravity")) return "antigravity";
   if (s.includes("claude")) return "claude";
   if (s.includes("cursor")) return "cursor";
@@ -553,6 +555,7 @@ function buildItems(state) {
       elapsedText: run.elapsed || "—",
       progressPct: typeof run.progress_percent === "number" ? run.progress_percent : null,
       eta: mon.eta || run.eta || null,
+      pipeline: mon.pipeline || null,
       timing,
       utilization,
       diagnostics,
@@ -661,6 +664,7 @@ function buildItems(state) {
       progressPct:
         typeof rr.progress === "number" && Number.isFinite(rr.progress) ? rr.progress : null,
       eta: rr.eta || null,
+      pipeline: rr.pipeline || null,
       timing,
       utilization,
       diagnostics,
@@ -699,8 +703,8 @@ function buildItems(state) {
       isRemote: !isLocalOwner,
       ownerPid: typeof job.owner_pid === "number" ? job.owner_pid : null,
       vivadoPid: typeof job.pid === "number" ? job.pid : null,
-      title: job.top || basename(job.tcl_path) || job.job_id,
-      subtitle: `${job.part || "未指定 Part"} · ${job.job_id}`,
+      title: job.top || job.project || basename(job.tcl_path) || job.job_id,
+      subtitle: `${job.part || job.project || "未指定 Part"} · ${job.job_id}`,
       status: job.status || "unknown",
       top: job.top || "",
       part: job.part || "",
@@ -709,8 +713,11 @@ function buildItems(state) {
       elapsedText: fmtDuration(job.elapsed_sec),
       progressPct: null,
       eta: job.eta || null,
+      pipeline: job.pipeline || null,
       timing: job.timing || { wns: null, tns: null, whs: null, ths: null, met: null, parse_status: "missing" },
       utilization: job.utilization || { lut: null, ff: null, bram: null, dsp: null },
+      pblockUtilization: job.pblock_utilization || null,
+      pblockUtilizationSource: job.pblock_utilization_source || "",
       diagnostics: job.diagnostics || { errors: 0, critical_warnings: 0, warnings: 0, all_issues: [], warning_items: [] },
       forensics: job.forensics || null,
       reports: job.reports || [],
@@ -718,6 +725,8 @@ function buildItems(state) {
       currentPhase: job.current_phase || "",
       logTail: normalizeLogLines(job.log_tail),
       outputDir: job.output_dir || "",
+      runsDir: job.runs_dir || "",
+      xprPath: job.xpr_path || "",
       logPath: job.log_path || "",
       tclPath: job.tcl_path || "",
       exitCode: job.exit_code,
@@ -746,8 +755,11 @@ function buildItems(state) {
       elapsedText: insp.inspected_at ? fmtTime(insp.inspected_at) : "—",
       progressPct: null,
       eta: insp.eta || null,
+      pipeline: insp.pipeline || null,
       timing: insp.timing || { wns: null, tns: null, whs: null, ths: null, met: null, parse_status: "missing" },
       utilization: insp.utilization || { lut: null, ff: null, bram: null, dsp: null },
+      pblockUtilization: insp.pblock_utilization || null,
+      pblockUtilizationSource: insp.pblock_utilization_source || "",
       diagnostics: insp.diagnostics || { errors: 0, critical_warnings: 0, warnings: 0, all_issues: [], warning_items: [] },
       reports: insp.reports || [],
       phases: insp.phases || [],
@@ -833,7 +845,30 @@ function updateSummaryAndStatus(items) {
   renderSystemStatusBar(installsCount, sessionsCount);
 
   renderLocalWebStatus();
+  renderBackendReloadPill();
   updateDynamicIsland(items, { running, completed, failed, installsCount });
+}
+
+function renderBackendReloadPill() {
+  const btn = byId("btn-reload-backend");
+  if (!btn) return;
+  const bs = ui.state?.backend_status;
+  if (!bs || !bs.code_stale) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  btn.disabled = Boolean(bs.busy || !bs.proxy_managed);
+  btn.textContent = bs.busy
+    ? "待空闲重载"
+    : bs.proxy_managed
+      ? "后端已更新 · 重载"
+      : "已更新 · 需刷新MCP";
+  btn.title = bs.busy
+    ? `活跃任务中暂缓重载：${bs.busy_reason || ""}`
+    : bs.proxy_managed
+      ? "点击无感热重载 Python 后端（无需重启宿主）"
+      : "当前直连模式，刷新一次客户端 MCP 后即可免重启热重载";
 }
 
 function renderClientFilters(items) {
@@ -1264,28 +1299,40 @@ function renderRail(items) {
           : alertTone === "crit"
             ? "false"
             : "na";
-      if (!hasTiming && !alertLabel && isRunning && eta) {
-        if (eta.overrun) {
+      const pipe = item.pipeline;
+      if (!hasTiming && !alertLabel && isRunning) {
+        if (eta?.overrun) {
           wnsText = `+${fmtShortDur(eta.overrun_sec)}`;
           metAttr = "warn";
-        } else if (eta.has_history && typeof eta.estimated_pct === "number") {
+        } else if (typeof pipe?.progress_pct === "number") {
+          wnsText = `~${Math.round(pipe.progress_pct)}%`;
+          metAttr = "running";
+        } else if (eta?.has_history && typeof eta.estimated_pct === "number") {
           wnsText = `~${Math.round(eta.estimated_pct)}%`;
           metAttr = "running";
-        } else if (Number(eta.total_steps || 0) > 0) {
+        } else if (Number(eta?.total_steps || 0) > 0) {
           wnsText = `${Number(eta.completed_steps || 0)}/${Number(eta.total_steps)}`;
           metAttr = "running";
         }
       }
       const led = ledClass(item.status, item.timing);
       const alertAttr = alertTone ? ` data-alert="${escapeHtml(alertTone)}"` : "";
-      const subText =
-        hasTiming && alertTone && STATUS_LABELS[sLower]
+      const liveHint = isRunning && pipe?.headline ? pipe.headline.replace(/^正在执行：/, "") : "";
+      const subText = liveHint
+        ? liveHint
+        : hasTiming && alertTone && STATUS_LABELS[sLower]
           ? `${STATUS_LABELS[sLower]} · ${item.subtitle}`
           : item.subtitle;
       const clientPill = renderClientPill(item.clientSource);
+      const barPct =
+        isRunning && typeof pipe?.progress_pct === "number"
+          ? pipe.progress_pct
+          : isRunning && eta?.has_history && typeof eta.estimated_pct === "number"
+            ? eta.estimated_pct
+            : null;
       const miniBar =
-        isRunning && eta?.has_history && typeof eta.estimated_pct === "number"
-          ? `<span class="nav-card-eta-track"${eta.overrun ? ' data-overrun="true"' : ""} aria-hidden="true"><span class="nav-card-eta-fill" data-pct="${Math.max(0, Math.min(100, eta.estimated_pct))}"></span></span>`
+        barPct !== null
+          ? `<span class="nav-card-eta-track"${eta?.overrun ? ' data-overrun="true"' : ""} aria-hidden="true"><span class="nav-card-eta-fill" data-pct="${Math.max(0, Math.min(100, barPct))}"></span></span>`
           : "";
       html.push(`
         <button type="button" class="nav-card" data-uid="${escapeHtml(item.uid)}" data-selected="${selected}"${alertAttr}>
@@ -1526,7 +1573,12 @@ function renderEtaCard(item) {
       failedStep?.cmd || failedStep?.id || eta.active_step_id || failedStep?.label || eta.active_step_label || "";
     titleText = failName ? `在 ${failName} 阶段中止` : "构建已中止";
   } else if (isCompleted) {
-    titleText = "已完成全部阶段";
+    titleText =
+      eta.flow === "synth"
+        ? "综合阶段已完成"
+        : eta.flow === "impl"
+          ? "实现阶段已完成"
+          : "脚本阶段已完成";
   } else if (eta.active_step_label || eta.active_step_id) {
     const lbl = eta.active_step_label || "";
     const cmd = eta.active_step_id || "";
@@ -1664,11 +1716,145 @@ function renderEtaCard(item) {
   `;
 }
 
+function renderPipelineSection(item) {
+  const pipe = item.pipeline;
+  if (!pipe) return "";
+  const stages = Array.isArray(pipe.stages) ? pipe.stages : [];
+  const substeps = Array.isArray(pipe.active_substeps) ? pipe.active_substeps : [];
+  const subRuns = Array.isArray(pipe.sub_runs) ? pipe.sub_runs : [];
+  const prob = pipe.problem || null;
+  const ooc = pipe.ooc_summary || null;
+
+  const isRunning = pipe.status === "running";
+  const led = isRunning ? "led-running" : pipe.status === "failed" || pipe.status === "cancelled" ? "led-fail" : "led-ok";
+  const pctBadge =
+    isRunning && typeof pipe.progress_pct === "number"
+      ? `<span class="eta-badge" data-tone="accent">~${Math.round(pipe.progress_pct)}%</span>`
+      : "";
+
+  const stepperHtml = stages.length
+    ? `<div class="pipe-stepper" aria-label="Vivado 构建流程">${stages
+        .map((st, idx) => {
+          const s = st.state || "not_run";
+          const dot = s === "done" ? "✓" : s === "failed" ? "✕" : s === "active" ? "●" : s === "pending" ? String(idx + 1) : "—";
+          return `
+            <div class="pipe-node" data-state="${escapeHtml(s)}" title="${escapeHtml(`${st.label}: ${st.detail || s}`)}">
+              <span class="pipe-dot" aria-hidden="true">${dot}</span>
+              <span class="pipe-node-lbl">${escapeHtml(st.label)}</span>
+              <span class="pipe-node-det mono">${escapeHtml(st.detail || "")}</span>
+            </div>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  let subBoxHtml = "";
+  if (ooc && ooc.running > 0) {
+    const chips = (ooc.active_names || [])
+      .map((n) => `<span class="pipe-chip" data-state="active"><span class="pipe-chip-ic">●</span>${escapeHtml(n)}</span>`)
+      .join("");
+    subBoxHtml = `
+      <div class="pipe-subbox">
+        <div class="pipe-sub-head">
+          <span>正在并行综合 OOC IP（已完成 ${ooc.done}/${ooc.total} · 活跃 ${ooc.running}）</span>
+        </div>
+        <div class="pipe-substeps">${chips || '<span class="muted">正在等待 Vivado 子进程汇报…</span>'}</div>
+      </div>`;
+  } else if (substeps.length) {
+    const chips = substeps
+      .map((s) => {
+        const st = s.state || "pending";
+        const ic = st === "done" ? "✓" : st === "active" ? "●" : st === "failed" ? "✕" : "○";
+        const dur = typeof s.sec === "number" ? fmtEtaDur(s.sec, true) : "";
+        return `<span class="pipe-chip" data-state="${escapeHtml(st)}"><span class="pipe-chip-ic">${ic}</span><span>${escapeHtml(s.label)}</span>${dur ? `<span class="mono">${escapeHtml(dur)}</span>` : ""}</span>`;
+      })
+      .join("");
+    subBoxHtml = `
+      <div class="pipe-subbox">
+        <div class="pipe-sub-head">
+          <span>当前阶段细步</span>
+          ${pipe.active_subphase ? `<span class="mono">${escapeHtml(pipe.active_subphase)}</span>` : ""}
+        </div>
+        <div class="pipe-substeps">${chips}</div>
+      </div>`;
+  }
+
+  let probHtml = "";
+  if (prob) {
+    const codeTag = prob.code ? `[${prob.code}] ` : "";
+    const fileTag = prob.file_hint ? ` · ${prob.file_hint}` : "";
+    probHtml = `
+      <div class="pipe-problem" role="alert">
+        <div class="pipe-problem-top">
+          <span class="pipe-problem-title">⚠ ${escapeHtml(prob.summary || "构建异常")}${escapeHtml(fileTag)}</span>
+          <div class="pipe-problem-acts">
+            <button type="button" class="btn sm" data-open-diag="1">查看告警 (${escapeHtml(prob.errors ?? 0)}E / ${escapeHtml(prob.critical_warnings ?? 0)}CW)</button>
+            ${prob.log_path ? `<button type="button" class="btn sm primary" data-open-log="${escapeHtml(prob.log_path)}">直达出错日志</button>` : ""}
+          </div>
+        </div>
+        <div class="pipe-problem-msg">${escapeHtml(codeTag + (prob.message || ""))}</div>
+      </div>`;
+  }
+
+  let runsHtml = "";
+  if (subRuns.length) {
+    const runStateLabels = { done: "已完成", active: "运行中", failed: "失败", pending: "待执行", not_run: "未运行" };
+    const runStatusMap = { done: "completed", active: "running", failed: "failed", pending: "queued", not_run: "idle" };
+    const rows = subRuns
+      .map((r) => {
+        const st = r.state || "not_run";
+        const elTxt = typeof r.elapsed_sec === "number" ? fmtEtaDur(r.elapsed_sec, true) : "—";
+        const diagTxt = r.errors || r.cw ? `${r.errors || 0}E / ${r.cw || 0}CW` : "—";
+        const logBtn = r.log_path
+          ? `<button type="button" class="ug-link-btn" data-open-log="${escapeHtml(r.log_path)}">日志</button>`
+          : "—";
+        return `<tr><td class="mono">${escapeHtml(r.name)}</td><td><span class="status-badge" data-status="${runStatusMap[st] || "unknown"}">${escapeHtml(runStateLabels[st] || st)}</span></td><td class="mono">${escapeHtml(r.phase || "—")}</td><td class="mono">${escapeHtml(elTxt)}</td><td class="mono">${escapeHtml(diagTxt)}</td><td>${logBtn}</td></tr>`;
+      })
+      .join("");
+    const openAttr = isRunning || pipe.status === "failed" ? " open" : "";
+    const oocTag = ooc ? `（含 IP OOC ${ooc.done}/${ooc.total}）` : "";
+    runsHtml = `
+      <details class="pipe-runs-det"${openAttr}>
+        <summary>Design Runs 明细 · ${subRuns.length} 项${escapeHtml(oocTag)}</summary>
+        <div class="table-wrap">
+          <table><thead><tr><th>Run</th><th>状态</th><th>当前步骤</th><th>耗时</th><th>诊断</th><th>日志</th></tr></thead><tbody>${rows}</tbody></table>
+        </div>
+      </details>`;
+  }
+
+  return `
+    <div>
+      <div class="group-head">
+        <span>构建流程 · Vivado Flow</span>
+        <span class="group-head-sub">${escapeHtml(item.project || item.top || "")}</span>
+      </div>
+      <div class="group">
+        <div class="pipe-card">
+          <div class="pipe-head">
+            <div>
+              <div class="pipe-headline"><span class="led ${led}"></span><span>${escapeHtml(pipe.headline || "构建状态")}</span></div>
+              ${pipe.detail ? `<div class="pipe-sub">${escapeHtml(pipe.detail)}</div>` : ""}
+            </div>
+            <div class="pipe-head-right mono">
+              ${pctBadge}
+              <span>耗时 ${escapeHtml(item.elapsedText || "—")}</span>
+            </div>
+          </div>
+          ${stepperHtml}
+          ${subBoxHtml}
+          ${probHtml}
+          ${runsHtml}
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderOverview(item) {
   const el = byId("tab-panel-overview");
-  const errNote = item.errorMessage
-    ? `<div class="toast-banner" data-kind="error">${escapeHtml(item.errorMessage)}</div>`
-    : "";
+  const hasPipeProblem = Boolean(item.pipeline?.problem);
+  const errNote =
+    item.errorMessage && !hasPipeProblem
+      ? `<div class="toast-banner" data-kind="error">${escapeHtml(item.errorMessage)}</div>`
+      : "";
 
   if (item.category === "debug_session") {
     const dbg = item.raw || {};
@@ -1731,6 +1917,10 @@ function renderOverview(item) {
     ["dsp", "DSP 单元"],
   ];
   const util = item.utilization || {};
+  if (util.uram && typeof util.uram.pct === "number") {
+    resMeta.push(["uram", "UltraRAM"]);
+  }
+  const hasAnyUtil = resMeta.some(([k]) => util[k] && typeof util[k].pct === "number");
   const utilHtml = resMeta
     .map(([key, label]) => {
       const r = util[key];
@@ -1758,6 +1948,40 @@ function renderOverview(item) {
       `;
     })
     .join("");
+
+  const utilSrc = String(item.raw?.utilization_source || "");
+  let utilNoteText = "";
+  if (!hasAnyUtil) {
+    const synthStage = (item.pipeline?.stages || []).find((s) => s.id === "synth");
+    if (synthStage && (synthStage.state === "not_run" || synthStage.state === "pending")) {
+      utilNoteText = "顶层综合（synth_1）尚未执行完成，因此暂无资源占用报告。";
+    } else if (statusBucket(item.status) === "running") {
+      utilNoteText = "构建进行中，综合或布局布线产出 utilization 报告后将自动显示。";
+    } else {
+      utilNoteText = "未在输出目录或关联 .runs 中发现 utilization 报告。";
+    }
+  } else if (utilSrc.toLowerCase().includes("synth") && item.pipeline?.ooc_summary) {
+    utilNoteText = "当前为综合后资源预估（不含 OOC IP 黑盒内部逻辑；最终整片占用以 impl_1 实现报告为准）。";
+  }
+  const utilNoteHtml = utilNoteText ? `<p class="util-note">${escapeHtml(utilNoteText)}</p>` : "";
+
+  const pb = item.pblockUtilization;
+  let pbHtml = "";
+  if (pb && typeof pb === "object") {
+    const pbItems = [
+      ["LUT", pb.lut],
+      ["FF", pb.ff],
+      ["BRAM", pb.bram],
+      ["DSP", pb.dsp],
+    ]
+      .filter(([, v]) => v && typeof v.pct === "number")
+      .map(([lbl, v]) => `<span class="mono">${lbl} ${v.used}/${v.avail} (${Number(v.pct).toFixed(1)}%)</span>`);
+    if (pbItems.length) {
+      pbHtml = `<div class="util-pblock"><strong>Pblock 局部占用</strong>${pbItems.join("")}</div>`;
+    }
+  }
+
+  const pipelineSection = renderPipelineSection(item);
 
   const hasEta = Boolean(item.eta && Array.isArray(item.eta.steps) && item.eta.steps.length);
   const isRunning = statusBucket(item.status) === "running";
@@ -1842,7 +2066,8 @@ function renderOverview(item) {
   el.innerHTML = `
     <div class="stack">
       ${errNote}
-      ${etaTopSection}
+      ${pipelineSection}
+      ${!pipelineSection ? etaTopSection : ""}
 
       <div>
         <div class="group-head">
@@ -1856,10 +2081,12 @@ function renderOverview(item) {
       <div>
         <div class="group-head">
           <span>资源占用 · Utilization</span>
-          <span class="group-head-sub">${escapeHtml(item.raw?.utilization_source || "")}</span>
+          <span class="group-head-sub">${escapeHtml(utilSrc)}</span>
         </div>
         <div class="group">
           <div class="util-grid">${utilHtml}</div>
+          ${pbHtml}
+          ${utilNoteHtml}
         </div>
       </div>
 
@@ -1895,6 +2122,22 @@ function renderOverview(item) {
   `;
 
   applyProgressWidths(el);
+
+  for (const btn of el.querySelectorAll("[data-open-diag]")) {
+    btn.addEventListener("click", () => {
+      ui.activeTab = "diagnostics";
+      renderAll();
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-open-log]")) {
+    btn.addEventListener("click", () => {
+      const lp = btn.dataset.openLog;
+      if (lp) {
+        ui.activeTab = "reports";
+        void handleReadReport(lp, 400);
+      }
+    });
+  }
 }
 
 function renderDiagnostics(item) {
@@ -3309,6 +3552,19 @@ function bindEvents() {
   });
 
   byId("btn-refresh").addEventListener("click", () => refreshState({ silent: false }));
+  byId("btn-reload-backend")?.addEventListener("click", async () => {
+    try {
+      const sc = await transportRunAction({ action: "reload_backend" });
+      showToast(sc?.message || "已请求热重载后端", sc?.requested ? "success" : "info");
+      if (sc?.requested) {
+        setTimeout(() => {
+          void refreshState({ silent: false });
+        }, 1500);
+      }
+    } catch (err) {
+      showToast(`热重载失败: ${err?.message || String(err)}`, "error");
+    }
+  });
   byId("btn-clear-finished")?.addEventListener("click", handleClearFinished);
   byId("btn-sb-copy-url")?.addEventListener("click", () => handleCopyLocalUrl("", { source: "status" }));
   byId("btn-sb-open-browser")?.addEventListener("click", () => handleOpenLocalUrl("", { isConsole: true }));

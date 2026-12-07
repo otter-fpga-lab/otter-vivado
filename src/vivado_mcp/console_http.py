@@ -31,10 +31,11 @@ _ALLOWED_ACTIONS = frozenset(
         "ensure_local_web",
         "kill_process",
         "cleanup_stale_registry",
+        "reload_backend",
     }
 )
 _ALLOWED_KEYS = frozenset(
-    {"action", "path", "job_id", "report_path", "max_lines", "pid"}
+    {"action", "path", "job_id", "report_path", "max_lines", "pid", "force"}
 )
 
 
@@ -141,6 +142,11 @@ def _validate_action_payload(payload: Any) -> dict[str, Any]:
         if type(pid) is not int or pid < 1:
             raise ValueError("pid 必须是正整数")
         clean["pid"] = pid
+    force = payload.get("force")
+    if force is not None:
+        if not isinstance(force, bool):
+            raise ValueError("force 必须是布尔值")
+        clean["force"] = force
     return clean
 
 
@@ -261,11 +267,8 @@ class ConsoleHttpServer:
             if self._server is not None:
                 return self._url
 
-            nonce = secrets.token_urlsafe(24)
-            page_bytes = _inject_csp_nonce(read_console_html(), nonce).encode("utf-8")
-            csp = (
+            base_csp = (
                 "default-src 'none'; "
-                f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
                 "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
                 "form-action 'none'; object-src 'none'"
             )
@@ -273,7 +276,7 @@ class ConsoleHttpServer:
             app_ctx = self._app_ctx
 
             class Handler(BaseHTTPRequestHandler):
-                """仅开放 `/`、`/api/state` 与 `/api/action` 三个精确路由。"""
+                """仅开放 `/`、`/api/health`、`/api/state` 与 `/api/action` 四个精确路由。"""
 
                 def log_message(self, format, *args):
                     pass
@@ -286,12 +289,14 @@ class ConsoleHttpServer:
                     status: int,
                     body: bytes,
                     content_type: str = "text/plain; charset=utf-8",
+                    *,
+                    csp_header: str = base_csp,
                 ) -> None:
                     try:
                         self.send_response(status)
                         headers_map = {
                             "Cache-Control": "no-store",
-                            "Content-Security-Policy": csp,
+                            "Content-Security-Policy": csp_header,
                             "Referrer-Policy": "no-referrer",
                             "X-Content-Type-Options": "nosniff",
                             "X-Frame-Options": "DENY",
@@ -340,7 +345,24 @@ class ConsoleHttpServer:
                         self._respond(403, b"Forbidden")
                         return
                     if self.path == "/":
-                        self._respond(200, page_bytes, "text/html; charset=utf-8")
+                        req_nonce = secrets.token_urlsafe(24)
+                        page_bytes = _inject_csp_nonce(
+                            read_console_html(), req_nonce
+                        ).encode("utf-8")
+                        req_csp = (
+                            "default-src 'none'; "
+                            f"script-src 'nonce-{req_nonce}'; "
+                            f"style-src 'nonce-{req_nonce}'; "
+                            "connect-src 'self'; base-uri 'none'; "
+                            "frame-ancestors 'none'; "
+                            "form-action 'none'; object-src 'none'"
+                        )
+                        self._respond(
+                            200,
+                            page_bytes,
+                            "text/html; charset=utf-8",
+                            csp_header=req_csp,
+                        )
                         return
                     if self.path == "/favicon.ico":
                         self._respond(204, b"")
@@ -423,6 +445,7 @@ class ConsoleHttpServer:
                                 report_path=req.get("report_path"),
                                 max_lines=req.get("max_lines", 300),
                                 pid=req.get("pid"),
+                                force=bool(req.get("force", False)),
                             )
                         )
                         self._json(200, structured)

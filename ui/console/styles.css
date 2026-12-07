@@ -959,6 +959,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 .client-pill[data-client="codex"] { --cp: #34D399; }
 .client-pill[data-client="antigravity"] { --cp: #60A5FA; }
+.client-pill[data-client="codebuddy"] { --cp: #2DD4BF; }
+.client-pill[data-client="workbuddy"] { --cp: #FB923C; }
 .client-pill[data-client="claude"] { --cp: #FBBF24; }
 .client-pill[data-client="cursor"] { --cp: #A78BFA; }
 .client-pill[data-client="vscode"] { --cp: #38BDF8; }
@@ -972,6 +974,8 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 [data-theme="macos-light"] .client-pill[data-client="codex"] { --cp: #047857; }
 [data-theme="macos-light"] .client-pill[data-client="antigravity"] { --cp: #0369A1; }
+[data-theme="macos-light"] .client-pill[data-client="codebuddy"] { --cp: #0F766E; }
+[data-theme="macos-light"] .client-pill[data-client="workbuddy"] { --cp: #C2410C; }
 [data-theme="macos-light"] .client-pill[data-client="claude"] { --cp: #B45309; }
 [data-theme="macos-light"] .client-pill[data-client="cursor"] { --cp: #6D28D9; }
 [data-theme="macos-light"] .client-pill[data-client="vscode"] { --cp: #0284C7; }
@@ -3131,4 +3135,271 @@ td.mono {
   .sb-ram-compact {
     display: inline;
   }
+}
+
+/* =========================================================================
+   后端热重载提示 & Xilinx 风格构建阶段流水线
+   ========================================================================= */
+.reload-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--tx) 40%, transparent);
+  background: color-mix(in srgb, var(--tx) 14%, transparent);
+  color: var(--tx);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.reload-pill:hover:not(:disabled) { background: color-mix(in srgb, var(--tx) 22%, transparent); }
+.reload-pill:disabled { opacity: 0.65; cursor: default; }
+
+.pipe-card {
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pipe-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pipe-headline {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--label);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pipe-sub {
+  font-size: 12px;
+  color: var(--label-2);
+  margin-top: 2px;
+}
+.pipe-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--label-2);
+}
+
+.pipe-stepper {
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  width: 100%;
+  overflow-x: auto;
+  padding: 4px 2px 2px;
+}
+.pipe-node {
+  flex: 1 1 0%;
+  min-width: 96px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  position: relative;
+  padding: 0 6px;
+}
+.pipe-node:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 13px;
+  left: calc(50% + 16px);
+  right: calc(-50% + 16px);
+  height: 2px;
+  background: var(--hairline);
+}
+.pipe-node[data-state="done"]:not(:last-child)::after {
+  background: color-mix(in srgb, var(--green) 65%, transparent);
+}
+.pipe-node[data-state="active"]:not(:last-child)::after {
+  background: linear-gradient(90deg, var(--accent), var(--hairline));
+}
+.pipe-node[data-state="failed"]:not(:last-child)::after {
+  background: color-mix(in srgb, var(--red) 45%, var(--hairline));
+}
+
+.pipe-dot {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1.5px solid var(--hairline);
+  background: var(--pane);
+  color: var(--label-3);
+  position: relative;
+  z-index: 1;
+}
+.pipe-node[data-state="done"] .pipe-dot {
+  border-color: var(--green);
+  background: color-mix(in srgb, var(--green) 16%, var(--pane));
+  color: var(--green);
+}
+.pipe-node[data-state="active"] .pipe-dot {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, var(--pane));
+  color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.pipe-node[data-state="failed"] .pipe-dot {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red) 18%, var(--pane));
+  color: var(--red);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 20%, transparent);
+}
+.pipe-node[data-state="not_run"] .pipe-dot {
+  opacity: 0.55;
+  border-style: dashed;
+}
+.pipe-node-lbl {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--label);
+}
+.pipe-node[data-state="not_run"] .pipe-node-lbl,
+.pipe-node[data-state="pending"] .pipe-node-lbl {
+  color: var(--label-3);
+  font-weight: 500;
+}
+.pipe-node-det {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--label-3);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pipe-node[data-state="active"] .pipe-node-det { color: var(--accent); font-weight: 550; }
+.pipe-node[data-state="failed"] .pipe-node-det { color: var(--red); font-weight: 550; }
+.pipe-node[data-state="done"] .pipe-node-det { color: var(--label-2); }
+
+.pipe-subbox {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--control) 55%, transparent);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.pipe-sub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--label-2);
+  flex-wrap: wrap;
+}
+.pipe-substeps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pipe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid var(--hairline);
+  background: var(--pane);
+  color: var(--label-3);
+}
+.pipe-chip[data-state="done"] {
+  border-color: color-mix(in srgb, var(--green) 35%, transparent);
+  color: var(--label);
+}
+.pipe-chip[data-state="done"] .pipe-chip-ic { color: var(--green); }
+.pipe-chip[data-state="active"] {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--pane));
+  color: var(--accent);
+  font-weight: 600;
+}
+.pipe-chip[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  color: var(--red);
+  font-weight: 600;
+}
+
+.pipe-problem {
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--red) 42%, transparent);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pipe-problem-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pipe-problem-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--red);
+}
+.pipe-problem-msg {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--label);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.pipe-problem-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipe-runs-det {
+  border-top: 1px solid var(--hairline);
+  padding-top: 8px;
+}
+.pipe-runs-det summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--label-2);
+  user-select: none;
+}
+.pipe-runs-det[open] summary { margin-bottom: 8px; color: var(--label); }
+
+.util-note {
+  margin: 0;
+  padding: 7px 14px 10px;
+  font-size: 11.5px;
+  color: var(--label-3);
+  border-top: 1px solid var(--hairline);
+}
+.util-pblock {
+  padding: 8px 14px;
+  border-top: 1px solid var(--hairline);
+  font-size: 11.5px;
+  color: var(--label-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
 }

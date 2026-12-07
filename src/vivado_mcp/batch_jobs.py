@@ -474,9 +474,279 @@ def _subdir_priority_key(
 
 
 _RE_SLICE_ROW = re.compile(
-    r"^\|\s*(?:Slice|CLB)\s*\|\s*(\d+)\s*\|[^|]*\|[^|]*\|\s*(\d+)\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*\|",
+    r"^\|\s*(?:Slice|CLB)\*?\s*\|\s*(\d+)\s*\|[^|]*\|[^|]*\|\s*(\d+)\s*\|\s*<?([0-9]+(?:\.[0-9]+)?)\s*\|",
     re.MULTILINE,
 )
+_RE_LOG_RUNS_PATH = re.compile(
+    r"""(?P<path>(?:[A-Za-z]:[/\\]|/)[^"'<>|\r\n{}\[\]]+?\.runs)(?=[/\\"'<>|\s}\]]|$)""",
+    re.IGNORECASE,
+)
+_RE_LOG_XPR_PATH = re.compile(
+    r"""(?P<path>(?:[A-Za-z]:[/\\]|/)[^"'<>|\r\n{}\[\]]+?\.xpr)(?=["'<>|\s}\]]|$)""",
+    re.IGNORECASE,
+)
+
+
+def _has_populated_util(util: Any) -> bool:
+    if not isinstance(util, dict):
+        return False
+    return any(util.get(k) is not None for k in ("lut", "ff", "bram", "dsp", "uram"))
+
+
+def _read_bounded_log_sample(log_path: Path, half_bytes: int = 65536) -> str:
+    if not log_path.is_file() or _is_link_or_junction(log_path):
+        return ""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size <= half_bytes * 2:
+                raw = fh.read()
+            else:
+                head = fh.read(half_bytes)
+                fh.seek(max(0, size - half_bytes))
+                tail = fh.read(half_bytes)
+                raw = head + b"\n" + tail
+        return _decode_utf8_or_fallback(raw)
+    except OSError:
+        return ""
+
+
+def discover_associated_runs_dirs(
+    tcl_path: str | Path | None = None,
+    *,
+    cwd: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    log_path: str | Path | None = None,
+    tcl_args: list[str] | tuple[str, ...] | None = None,
+    runs_dir_hint: str | Path | None = None,
+) -> list[Path]:
+    """综合脚本参数、工作目录与 vivado.log，发现批处理任务关联的 ``<PRJ>.runs`` 目录。"""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(cand: Path | None) -> None:
+        if cand is None or _is_link_or_junction(cand):
+            return
+        try:
+            resolved = cand.expanduser().resolve()
+        except OSError:
+            return
+        if not resolved.is_dir() or _is_link_or_junction(resolved):
+            return
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            found.append(resolved)
+
+    if runs_dir_hint:
+        with contextlib.suppress(OSError, ValueError):
+            _add(Path(str(runs_dir_hint)))
+
+    with contextlib.suppress(Exception):
+        from vivado_mcp.watch_engine import discover_job_runs_dirs
+
+        for rd in discover_job_runs_dirs(
+            Path(str(tcl_path)) if tcl_path else None,
+            cwd=Path(str(cwd)) if cwd else None,
+            output_dir=Path(str(output_dir)) if output_dir else None,
+            tcl_args=list(tcl_args) if tcl_args else None,
+        ):
+            _add(rd)
+
+    if log_path:
+        lp = Path(str(log_path))
+        sample = _read_bounded_log_sample(lp)
+        if sample:
+            for m in _RE_LOG_RUNS_PATH.finditer(sample):
+                raw_p = m.group("path").strip()
+                if raw_p:
+                    _add(Path(raw_p))
+            for m in _RE_LOG_XPR_PATH.finditer(sample):
+                raw_xpr = m.group("path").strip()
+                if raw_xpr:
+                    xp = Path(raw_xpr)
+                    _add(xp.parent / f"{xp.stem}.runs")
+
+    return found
+
+
+def _run_dir_latest_mtime(run_dir: Path) -> float:
+    latest = 0.0
+    if not run_dir.is_dir() or _is_link_or_junction(run_dir):
+        return latest
+    try:
+        with os.scandir(run_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    continue
+                low = entry.name.lower()
+                if (
+                    low == "runme.log"
+                    or low.endswith(".rpt")
+                    or low in {".vivado.begin.rst", ".vivado.end.rst"}
+                ):
+                    with contextlib.suppress(OSError):
+                        mt = float(entry.stat(follow_symlinks=False).st_mtime)
+                        if mt > latest:
+                            latest = mt
+    except OSError:
+        return latest
+    return latest
+
+
+def _select_fresh_main_runs(
+    runs_dirs: list[Path],
+    *,
+    started_at: float,
+    finished_at: float | None,
+    is_running: bool,
+) -> tuple[Path | None, list[Path]]:
+    """从候选 ``.runs`` 目录中选出与任务时间窗匹配的主 runs 目录及 ``impl_1/synth_1``。"""
+    if not runs_dirs:
+        return None, []
+
+    now = time.time()
+    min_mt = (started_at - 15.0) if started_at > 0 else 0.0
+    max_mt = (
+        (now + 120.0)
+        if is_running
+        else ((finished_at + 120.0) if (finished_at and finished_at > 0) else (now + 120.0))
+    )
+
+    best_rd: Path | None = None
+    best_fresh: list[Path] = []
+    best_score: tuple[int, float] = (-1, -1.0)
+
+    for rd in runs_dirs:
+        fresh_runs: list[Path] = []
+        newest = 0.0
+        for name in ("impl_1", "synth_1"):
+            sub = rd / name
+            if not sub.is_dir() or _is_link_or_junction(sub):
+                continue
+            mt = _run_dir_latest_mtime(sub)
+            if mt > newest:
+                newest = mt
+            if mt > 0 and (min_mt <= 0 or (min_mt <= mt <= max_mt)):
+                fresh_runs.append(sub)
+        score = (len(fresh_runs), newest)
+        if score > best_score:
+            best_score = score
+            best_rd = rd
+            best_fresh = fresh_runs
+
+    return best_rd or runs_dirs[0], best_fresh
+
+
+def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
+    """为批处理任务回填关联工程 ``.runs/{impl_1,synth_1}`` 中的资源、时序、顶层与报告。
+
+    仅采集落在本任务起止时间窗内的有效子目录，防止错把旧构建或后续新构建的报告
+    挂到不匹配的历史任务上。
+    """
+    if not isinstance(job, dict):
+        return job
+
+    runs_dirs = discover_associated_runs_dirs(
+        job.get("tcl_path"),
+        cwd=job.get("cwd"),
+        output_dir=job.get("output_dir"),
+        log_path=job.get("log_path"),
+        tcl_args=job.get("tcl_args") if isinstance(job.get("tcl_args"), list) else None,
+        runs_dir_hint=job.get("runs_dir"),
+    )
+    if not runs_dirs:
+        return job
+
+    started_at = float(job.get("started_at") or 0.0)
+    raw_fin = job.get("finished_at")
+    finished_at = float(raw_fin) if isinstance(raw_fin, (int, float)) else None
+    is_running = job.get("status") == "running"
+
+    primary_rd, fresh_runs = _select_fresh_main_runs(
+        runs_dirs,
+        started_at=started_at,
+        finished_at=finished_at,
+        is_running=is_running,
+    )
+    if primary_rd is not None:
+        job["runs_dir"] = str(primary_rd)
+        proj_name = (
+            primary_rd.name[:-5]
+            if primary_rd.name.lower().endswith(".runs")
+            else primary_rd.name
+        )
+        if not job.get("project") and proj_name:
+            job["project"] = proj_name
+        xpr_cand = primary_rd.parent / f"{proj_name}.xpr"
+        if xpr_cand.is_file() and not _is_link_or_junction(xpr_cand):
+            job.setdefault("xpr_path", str(xpr_cand))
+
+    if not fresh_runs:
+        return job
+
+    existing_reports = list(job.get("reports") or [])
+    seen_rep_paths = {
+        os.path.normcase(str(r.get("path", "")))
+        for r in existing_reports
+        if isinstance(r, dict) and r.get("path")
+    }
+    is_failed = job.get("status") != "completed"
+
+    for run_dir in fresh_runs:
+        parsed = parse_directory_reports(
+            run_dir,
+            is_failed=is_failed,
+            max_issues=20,
+            log_tail_lines=0,
+        )
+        if not _has_populated_util(job.get("utilization")) and _has_populated_util(
+            parsed.get("utilization")
+        ):
+            job["utilization"] = parsed["utilization"]
+            src_name = str(parsed.get("utilization_source") or "")
+            job["utilization_source"] = (
+                f"{run_dir.name}/{src_name}"
+                if src_name and "/" not in src_name
+                else (src_name or run_dir.name)
+            )
+        if not job.get("pblock_utilization") and _has_populated_util(
+            parsed.get("pblock_utilization")
+        ):
+            job["pblock_utilization"] = parsed["pblock_utilization"]
+            pb_src = str(parsed.get("pblock_utilization_source") or "")
+            job["pblock_utilization_source"] = (
+                f"{run_dir.name}/{pb_src}"
+                if pb_src and "/" not in pb_src
+                else (pb_src or run_dir.name)
+            )
+        cur_timing = job.get("timing") or {}
+        new_timing = parsed.get("timing") or {}
+        if cur_timing.get("wns_ns") is None and new_timing.get("wns_ns") is not None:
+            job["timing"] = new_timing
+        if not job.get("top") and parsed.get("inferred_top"):
+            job["top"] = parsed["inferred_top"]
+        if not job.get("part") and parsed.get("inferred_part"):
+            job["part"] = parsed["inferred_part"]
+
+        for rep in parsed.get("reports") or []:
+            if not isinstance(rep, dict):
+                continue
+            rpath = str(rep.get("path") or "")
+            if not rpath:
+                continue
+            rkey = os.path.normcase(rpath)
+            if rkey in seen_rep_paths:
+                continue
+            seen_rep_paths.add(rkey)
+            item = dict(rep)
+            rname = str(item.get("name") or "")
+            if rname and "/" not in rname and "\\" not in rname:
+                item["name"] = f"{run_dir.name}/{rname}"
+            existing_reports.append(item)
+
+    job["reports"] = existing_reports
+    return job
 
 
 def _extract_slice_usage(text: str) -> dict[str, Any] | None:
@@ -1666,6 +1936,9 @@ class BatchJob:
     timing: dict[str, Any] = field(default_factory=_empty_timing)
     utilization: dict[str, Any] = field(default_factory=_empty_utilization)
     utilization_source: str = ""
+    pblock_utilization: dict[str, Any] | None = None
+    pblock_utilization_source: str = ""
+    runs_dir: str = ""
     diagnostics: dict[str, Any] = field(
         default_factory=lambda: {
             "errors": 0,
@@ -1711,6 +1984,9 @@ class BatchJob:
             "timing": copy.deepcopy(self.timing),
             "utilization": copy.deepcopy(self.utilization),
             "utilization_source": self.utilization_source,
+            "pblock_utilization": copy.deepcopy(self.pblock_utilization),
+            "pblock_utilization_source": self.pblock_utilization_source,
+            "runs_dir": self.runs_dir,
             "diagnostics": copy.deepcopy(self.diagnostics),
             "reports": copy.deepcopy(self.reports),
             "log_tail": copy.deepcopy(self.log_tail),
@@ -1744,6 +2020,13 @@ class BatchJob:
             timing=dict(data.get("timing") or _empty_timing()),
             utilization=dict(data.get("utilization") or _empty_utilization()),
             utilization_source=str(data.get("utilization_source", "")),
+            pblock_utilization=(
+                dict(data["pblock_utilization"])
+                if isinstance(data.get("pblock_utilization"), dict)
+                else None
+            ),
+            pblock_utilization_source=str(data.get("pblock_utilization_source", "")),
+            runs_dir=str(data.get("runs_dir", "")),
             diagnostics=dict(
                 data.get("diagnostics")
                 or {
@@ -2209,6 +2492,11 @@ class BatchJobRegistry:
                 job.timing = parsed["timing"]
                 job.utilization = parsed["utilization"]
                 job.utilization_source = parsed["utilization_source"]
+                if parsed.get("pblock_utilization"):
+                    job.pblock_utilization = parsed["pblock_utilization"]
+                    job.pblock_utilization_source = str(
+                        parsed.get("pblock_utilization_source") or ""
+                    )
                 job.diagnostics = {
                     "errors": parsed["diagnostics"]["errors"],
                     "critical_warnings": parsed["diagnostics"]["critical_warnings"],
@@ -2227,6 +2515,40 @@ class BatchJobRegistry:
                     job.part = parsed["inferred_part"]
                 if parsed["inferred_version"]:
                     job.vivado_version = parsed["inferred_version"]
+                job_snapshot = job.to_dict()
+
+            enriched = await asyncio.to_thread(enrich_batch_job_from_runs, job_snapshot)
+            with self._lock:
+                if enriched.get("runs_dir"):
+                    job.runs_dir = str(enriched["runs_dir"])
+                if not job.project and enriched.get("project"):
+                    job.project = str(enriched["project"])
+                if not job.top and enriched.get("top"):
+                    job.top = str(enriched["top"])
+                if not job.part and enriched.get("part"):
+                    job.part = str(enriched["part"])
+                if not _has_populated_util(job.utilization) and _has_populated_util(
+                    enriched.get("utilization")
+                ):
+                    job.utilization = dict(enriched["utilization"])
+                    job.utilization_source = str(enriched.get("utilization_source") or "")
+                if not job.pblock_utilization and _has_populated_util(
+                    enriched.get("pblock_utilization")
+                ):
+                    job.pblock_utilization = dict(enriched["pblock_utilization"])
+                    job.pblock_utilization_source = str(
+                        enriched.get("pblock_utilization_source") or ""
+                    )
+                if (
+                    job.timing.get("wns_ns") is None
+                    and isinstance(enriched.get("timing"), dict)
+                    and enriched["timing"].get("wns_ns") is not None
+                ):
+                    job.timing = dict(enriched["timing"])
+                if isinstance(enriched.get("reports"), list) and len(enriched["reports"]) > len(
+                    job.reports
+                ):
+                    job.reports = list(enriched["reports"])
 
                 # 若日志文件为空，回填子进程 stdout/stderr 尾部方便排错
                 if not job.log_tail and (stderr_ring or stdout_ring):
@@ -2884,7 +3206,17 @@ class BatchJobRegistry:
         """收集控制台允许读取报告的白名单根目录（只包含已知任务、观察器和离线检查目录）。"""
         with self._lock:
             self._ensure_loaded()
-            job_paths = [(job.output_dir, job.log_path) for job in self._jobs.values()]
+            job_entries = [
+                (
+                    job.output_dir,
+                    job.log_path,
+                    job.runs_dir,
+                    job.tcl_path,
+                    job.cwd,
+                    list(job.tcl_args),
+                )
+                for job in self._jobs.values()
+            ]
             inspected_paths = [
                 (item.get("output_dir"), item.get("log_path"))
                 for item in self._inspected.values()
@@ -2902,10 +3234,21 @@ class BatchJobRegistry:
                 seen.add(key)
                 roots.append(resolved)
 
-        for out_dir, log_path in job_paths:
+        for out_dir, log_path, runs_dir, tcl_path, cwd, tcl_args in job_entries:
             add_root(out_dir)
             if log_path:
                 add_root(log_path, is_file_hint=True)
+            if runs_dir:
+                add_root(runs_dir)
+            for rd in discover_associated_runs_dirs(
+                tcl_path,
+                cwd=cwd,
+                output_dir=out_dir,
+                log_path=log_path,
+                tcl_args=tcl_args,
+                runs_dir_hint=runs_dir,
+            ):
+                add_root(rd)
         for out_dir, log_path in inspected_paths:
             add_root(out_dir)
             if log_path:

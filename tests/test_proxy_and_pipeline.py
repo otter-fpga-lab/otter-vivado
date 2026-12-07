@@ -1,0 +1,588 @@
+"""Tests for thin MCP proxy shell, client attribution, util_parser *, .runs backfill,
+Vivado flow pipeline, and Console HTTP HTML hot-reload."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from http.client import HTTPConnection
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from vivado_mcp import batch_jobs, shared_registry, system_telemetry
+from vivado_mcp.analysis.util_parser import parse_utilization
+from vivado_mcp.build_eta import compute_build_eta
+from vivado_mcp.build_pipeline import compute_build_pipeline
+from vivado_mcp.console_http import ConsoleHttpServer
+from vivado_mcp.mcp_proxy import (
+    ENV_LOADED_FP,
+    ENV_PROXY_PID,
+    ENV_PROXY_RELOAD_FILE,
+    ENV_WATCH_ROOT,
+    get_backend_reload_status,
+    request_backend_reload,
+)
+from vivado_mcp.server import AppContext
+from vivado_mcp.vivado.session_manager import SessionManager
+
+# ---------------------------------------------------------------------------
+# 1. Thin stdio MCP proxy shell (real subprocess + real pipes)
+# ---------------------------------------------------------------------------
+
+_FAKE_WORKER_SRC = textwrap.dedent(
+    """
+    import importlib
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(os.environ["FAKE_WATCH_DIR"])))
+    import version_mod  # noqa: E402
+
+    state_file = os.environ.get("OTTER_MCP_PROXY_STATE_FILE", "")
+    busy_flag = Path(os.environ["FAKE_BUSY_FLAG"])
+
+    def write_state():
+        if not state_file:
+            return
+        busy = busy_flag.is_file()
+        p = Path(state_file)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "gen": os.environ.get("OTTER_MCP_WORKER_GEN", ""),
+                "busy": busy,
+                "busy_reason": "active build" if busy else "",
+            }),
+            encoding="utf-8",
+        )
+        os.replace(tmp, p)
+
+    write_state()
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        write_state()
+        method = msg.get("method")
+        if method == "initialize":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "fake"},
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\\n")
+            sys.stdout.flush()
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/call":
+            write_state()
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"pid": os.getpid(), "ver": version_mod.VER},
+            }
+            sys.stdout.write(json.dumps(resp) + "\\n")
+            sys.stdout.flush()
+    """
+).lstrip()
+
+
+def _run_proxy_harness(tmp_path: Path, script_body: str) -> dict:
+    watch_dir = tmp_path / "pkg"
+    watch_dir.mkdir()
+    (watch_dir / "version_mod.py").write_text('VER = "v1"\n', encoding="utf-8")
+    worker_py = tmp_path / "fake_worker.py"
+    worker_py.write_text(_FAKE_WORKER_SRC, encoding="utf-8")
+    busy_flag = tmp_path / "busy.flag"
+
+    harness = tmp_path / "harness.py"
+    harness.write_text(script_body, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(harness), str(watch_dir), str(worker_py), str(busy_flag)],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        env=env,
+    )
+    assert proc.returncode == 0, f"harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_stdio_proxy_hot_reload_busy_guard_and_eof_cleanup(tmp_path: Path):
+    harness_code = textwrap.dedent(
+        """
+        import json, os, subprocess, sys, time
+        from pathlib import Path
+
+        watch_dir, worker_py, busy_flag = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+        state_dir = watch_dir.parent / "proxy_state"
+        proxy_runner = watch_dir.parent / "run_proxy.py"
+        proxy_runner.write_text(
+            "import sys\\n"
+            "from pathlib import Path\\n"
+            "from vivado_mcp.mcp_proxy import StdioMcpProxy\\n"
+            "p = StdioMcpProxy([sys.executable, '-B', sys.argv[2]], "
+            "watch_root=Path(sys.argv[1]), state_dir=Path(sys.argv[4]), "
+            "debounce_sec=0.1, poll_interval_sec=0.05, "
+            "extra_env={'FAKE_WATCH_DIR': sys.argv[1], 'FAKE_BUSY_FLAG': sys.argv[3]})\\n"
+            "sys.exit(p.run())\\n",
+            encoding="utf-8",
+        )
+
+        cmd = [
+            sys.executable,
+            "-B",
+            str(proxy_runner),
+            str(watch_dir),
+            str(worker_py),
+            str(busy_flag),
+            str(state_dir),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\\n")
+            proc.stdin.flush()
+
+        def recv_until_id(req_id, notifs):
+            while True:
+                line = proc.stdout.readline()
+                assert line, "unexpected EOF"
+                msg = json.loads(line)
+                if "id" not in msg:
+                    notifs.append(msg.get("method"))
+                    continue
+                if msg["id"] == req_id:
+                    return msg
+
+        notifs = []
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        init_r = recv_until_id(1, notifs)
+        assert "result" in init_r
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # 1. Initial call -> v1
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ping"}})
+        r1 = recv_until_id(2, notifs)["result"]
+
+        # 2. Mark worker busy, edit source -> MUST NOT swap while busy!
+        busy_flag.write_text("1", encoding="utf-8")
+        send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ping"}})
+        r_busy_pre = recv_until_id(3, notifs)["result"]
+        time.sleep(0.05)
+        (watch_dir / "version_mod.py").write_text('VER = "v2"\\n', encoding="utf-8")
+        time.sleep(0.35)
+        send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ping"}})
+        r_busy_post = recv_until_id(4, notifs)["result"]
+
+        # 3. Clear busy flag -> refresh state -> proxy auto-swaps to v2 and emits list_changed!
+        busy_flag.unlink()
+        send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "ping"}})
+        _ = recv_until_id(5, notifs)
+        deadline = time.time() + 5.0
+        r2 = None
+        while time.time() < deadline:
+            time.sleep(0.15)
+            send({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "ping"}})
+            cand = recv_until_id(6, notifs)["result"]
+            if cand["ver"] == "v2":
+                r2 = cand
+                break
+
+        # 4. Close host stdin -> proxy + worker exit cleanly, temp IPC files removed
+        proc.stdin.close()
+        rc = proc.wait(timeout=8)
+        leftover = list(state_dir.glob("proxy_*"))
+        print(json.dumps({
+            "r1": r1,
+            "r_busy_pre": r_busy_pre,
+            "r_busy_post": r_busy_post,
+            "r2": r2,
+            "notifs": notifs,
+            "rc": rc,
+            "leftover": [p.name for p in leftover],
+        }))
+        """
+    ).lstrip()
+
+    res = _run_proxy_harness(tmp_path, harness_code)
+    assert res["r1"]["ver"] == "v1"
+    # While busy, worker PID & version MUST remain unchanged
+    assert res["r_busy_post"]["pid"] == res["r1"]["pid"]
+    assert res["r_busy_post"]["ver"] == "v1"
+    # Once idle, proxy swapped to fresh worker with v2 & emitted notifications
+    assert res["r2"] is not None
+    assert res["r2"]["ver"] == "v2"
+    assert res["r2"]["pid"] != res["r1"]["pid"]
+    assert "notifications/tools/list_changed" in res["notifs"]
+    assert "notifications/resources/list_changed" in res["notifs"]
+    assert res["rc"] == 0
+    assert res["leftover"] == []
+
+
+def test_backend_reload_status_and_request_helpers(monkeypatch, tmp_path: Path):
+    watch = tmp_path / "pkg"
+    watch.mkdir()
+    (watch / "a.py").write_text("x = 1\n", encoding="utf-8")
+    reload_file = tmp_path / "reload.flag"
+    monkeypatch.setenv(ENV_PROXY_PID, "99999")
+    monkeypatch.setenv(ENV_PROXY_RELOAD_FILE, str(reload_file))
+    monkeypatch.setenv(ENV_WATCH_ROOT, str(watch))
+    monkeypatch.setenv(ENV_LOADED_FP, "1:1")
+
+    st = get_backend_reload_status(busy=False, watch_root=watch)
+    assert st["proxy_managed"] is True
+    assert st["code_stale"] is True
+    assert st["can_reload_now"] is True
+
+    # Busy defers reload
+    deferred = request_backend_reload(busy=True, busy_reason="运行中构建 1 个")
+    assert deferred["requested"] is False
+    assert deferred["deferred"] is True
+    assert not reload_file.exists()
+
+    # Idle writes reload flag
+    ok = request_backend_reload(busy=False)
+    assert ok["requested"] is True
+    assert reload_file.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 2. Client source attribution (CodeBuddy / WorkBuddy / Antigravity)
+# ---------------------------------------------------------------------------
+
+def test_detect_client_source_distinguishes_codebuddy_and_workbuddy(monkeypatch):
+    prefixes = (
+        "CODEX_",
+        "CLAUDE",
+        "CODEBUDDY_",
+        "WORKBUDDY_",
+        "CURSOR_",
+        "ANTIGRAVITY_",
+        "CODING_COPILOT_",
+    )
+    for key in list(os.environ):
+        if any(key.upper().startswith(p) for p in prefixes):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(shared_registry, "_ancestor_process_names", lambda: [])
+
+    # CodeBuddy injects BOTH CODEBUDDY_PLUGIN_ROOT and compatibility CLAUDE_PLUGIN_ROOT
+    shared_registry.detect_client_source.cache_clear()
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", r"C:\Users\u\.codebuddy\plugins\otter-vivado")
+    monkeypatch.setenv("CODEBUDDY_PLUGIN_ROOT", r"C:\Users\u\.codebuddy\plugins\otter-vivado")
+    assert shared_registry.detect_client_source() == "CodeBuddy"
+
+    # WorkBuddy injects .workbuddy path + CLAUDE_PLUGIN_ROOT
+    shared_registry.detect_client_source.cache_clear()
+    monkeypatch.delenv("CODEBUDDY_PLUGIN_ROOT")
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", r"C:\Users\u\.workbuddy\plugins\otter-vivado")
+    assert shared_registry.detect_client_source() == "WorkBuddy"
+
+    # Ancestor agy.exe -> Antigravity
+    shared_registry.detect_client_source.cache_clear()
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT")
+    monkeypatch.setattr(
+        shared_registry, "_ancestor_process_names", lambda: ["python.exe", "agy.exe"]
+    )
+    assert shared_registry.detect_client_source() == "Antigravity"
+    shared_registry.detect_client_source.cache_clear()
+
+
+def test_system_telemetry_ancestor_recognizes_codebuddy_workbuddy_agy():
+    pmap = {100: 50, 50: 10}
+    assert system_telemetry.infer_client_from_ancestors(
+        100, pmap, {50: "node.exe", 10: "CodeBuddy.exe"}
+    ) == ("CodeBuddy", 10)
+    assert system_telemetry.infer_client_from_ancestors(
+        100, pmap, {50: "node.exe", 10: "WorkBuddy.exe"}
+    ) == ("WorkBuddy", 10)
+    assert system_telemetry.infer_client_from_ancestors(
+        100, pmap, {50: "python.exe", 10: "agy.exe"}
+    ) == ("Antigravity", 10)
+    cb_cmd = (
+        r"node.exe C:\Users\u\.vscode\extensions"
+        r"\tencent-cloud.coding-copilot-1.0\dist\server.js"
+    )
+    assert system_telemetry._match_ai_client_cmdline(cb_cmd) == "CodeBuddy"
+
+
+# ---------------------------------------------------------------------------
+# 3. Utilization parser (Vivado 2024.2 footnote asterisk & <0.01)
+# ---------------------------------------------------------------------------
+
+def test_util_parser_handles_vivado_2024_asterisk_and_lt_percent():
+    raw = textwrap.dedent(
+        """
+        +-------------------------+------+-------+------------+-----------+-------+
+        |        Site Type        | Used | Fixed | Prohibited | Available | Util% |
+        +-------------------------+------+-------+------------+-----------+-------+
+        | Slice LUTs*             | 12120|     0 |          0 |    203800 |  5.95 |
+        |   LUT as Logic          | 11900|     0 |          0 |    203800 |  5.84 |
+        |   LUT as Memory         |   220|     0 |          0 |     64000 |  0.34 |
+        | Slice Registers         | 14324|     0 |          0 |    407600 |  3.51 |
+        | Block RAM Tile          |     6|     0 |          0 |       445 |  1.35 |
+        | DSPs                    |    31|     0 |          0 |       840 |  3.69 |
+        | BUFGCTRL                |     1|     0 |          0 |        32 | <0.01 |
+        +-------------------------+------+-------+------------+-----------+-------+
+        """
+    )
+    rep = parse_utilization(raw)
+    assert rep.parse_error == ""
+    lut = rep.get("Slice LUTs")
+    assert lut is not None and lut.used == 12120 and lut.available == 203800 and lut.percent == 5.95
+    ff = rep.get("Slice Registers")
+    assert ff is not None and ff.used == 14324
+    bufg = rep.get("BUFGCTRL")
+    assert bufg is not None and bufg.percent == 0.01
+
+
+# ---------------------------------------------------------------------------
+# 4. Batch .runs backfill & Vivado Flow Pipeline
+# ---------------------------------------------------------------------------
+
+def _make_sample_project(tmp_path: Path) -> tuple[Path, Path, Path]:
+    proj_dir = tmp_path / "PRJ_DEMO"
+    proj_dir.mkdir()
+    xpr = proj_dir / "PRJ_DEMO.xpr"
+    xpr.write_text("<Project></Project>", encoding="utf-8")
+    runs = proj_dir / "PRJ_DEMO.runs"
+    synth_dir = runs / "synth_1"
+    ooc_done = runs / "ip_clk_synth_1"
+    synth_dir.mkdir(parents=True)
+    ooc_done.mkdir(parents=True)
+
+    (ooc_done / ".vivado.begin.rst").write_text("b", encoding="utf-8")
+    (ooc_done / ".vivado.end.rst").write_text("e", encoding="utf-8")
+
+    (synth_dir / ".vivado.begin.rst").write_text("b", encoding="utf-8")
+    (synth_dir / ".vivado.end.rst").write_text("e", encoding="utf-8")
+    (synth_dir / "runme.log").write_text(
+        textwrap.dedent(
+            """
+            Command: synth_design -top DEMO_TOP -part xc7k325tffg676-2
+            Starting RTL Elaboration : Time (s): cpu = 00:00:01 ; elapsed = 00:00:02 .
+            Finished RTL Elaboration : Time (s): cpu = 00:00:04 ; elapsed = 00:00:05 .
+            Start RTL Optimization : Time (s): cpu = 00:00:05 ; elapsed = 00:00:06 .
+            Finished RTL Optimization : Time (s): cpu = 00:00:20 ; elapsed = 00:00:25 .
+            Start Technology Mapping : Time (s): cpu = 00:00:21 ; elapsed = 00:00:26 .
+            Finished Technology Mapping : Time (s): cpu = 00:00:35 ; elapsed = 00:00:40 .
+            Start IO Insertion : Time (s): cpu = 00:00:36 ; elapsed = 00:00:41 .
+            Finished IO Insertion : Time (s): cpu = 00:00:40 ; elapsed = 00:00:45 .
+            Start Writing Synthesis Report : Time (s): cpu = 00:00:41 ; elapsed = 00:00:46 .
+            Finished Writing Synthesis Report : Time (s): cpu = 00:00:45 ; elapsed = 00:00:50 .
+            synth_design: Time (s): cpu = 00:00:45 ; elapsed = 00:00:52 .
+            synth_design completed successfully
+            INFO: [Common 17-206] Exiting Vivado
+            """
+        ),
+        encoding="utf-8",
+    )
+    (synth_dir / "DEMO_TOP_utilization_synth.rpt").write_text(
+        textwrap.dedent(
+            """
+            | Design       : DEMO_TOP
+            | Device       : xc7k325tffg676-2
+            +-------------------------+------+-------+------------+-----------+-------+
+            |        Site Type        | Used | Fixed | Prohibited | Available | Util% |
+            +-------------------------+------+-------+------------+-----------+-------+
+            | Slice LUTs*             | 12120|     0 |          0 |    203800 |  5.95 |
+            | Slice Registers         | 14324|     0 |          0 |    407600 |  3.51 |
+            | Block RAM Tile          |     6|     0 |          0 |       445 |  1.35 |
+            | DSPs                    |    31|     0 |          0 |       840 |  3.69 |
+            +-------------------------+------+-------+------------+-----------+-------+
+            """
+        ),
+        encoding="utf-8",
+    )
+    return proj_dir, runs, synth_dir
+
+
+def test_batch_job_runs_backfill_and_synth_only_pipeline(tmp_path: Path):
+    proj_dir, runs_dir, synth_dir = _make_sample_project(tmp_path)
+    job_out = tmp_path / "job_out"
+    job_out.mkdir()
+    vivado_log = job_out / "vivado.log"
+    vivado_log.write_text(
+        f"open_project {proj_dir / 'PRJ_DEMO.xpr'}\nlaunch_runs synth_1\n",
+        encoding="utf-8",
+    )
+
+    now = time.time()
+    job_dict = {
+        "job_id": "20261207_120000_tcl_test",
+        "kind": "batch_tcl",
+        "status": "completed",
+        "started_at": now - 60.0,
+        "finished_at": now + 5.0,
+        "elapsed_sec": 55.0,
+        "top": "",
+        "part": "",
+        "project": "",
+        "tcl_path": "",
+        "tcl_args": ["-synth_only", "1"],
+        "output_dir": str(job_out),
+        "log_path": str(vivado_log),
+        "cwd": str(proj_dir),
+        "timing": {"wns_ns": None, "tns_ns": None, "whs_ns": None, "ths_ns": None, "met": None},
+        "utilization": {"lut": None, "ff": None, "bram": None, "dsp": None, "uram": None},
+        "utilization_source": "",
+        "diagnostics": {
+            "errors": 0,
+            "critical_warnings": 0,
+            "warnings": 0,
+            "all_issues": [],
+            "top_issues": [],
+        },
+        "reports": [{"name": "vivado.log", "path": str(vivado_log), "kind": "log", "size": 50}],
+    }
+
+    batch_jobs.enrich_batch_job_from_runs(job_dict)
+    assert job_dict["project"] == "PRJ_DEMO"
+    assert job_dict["top"] == "DEMO_TOP"
+    assert job_dict["part"] == "xc7k325tffg676-2"
+    assert job_dict["utilization"]["lut"]["used"] == 12120
+    assert job_dict["utilization"]["ff"]["used"] == 14324
+    assert job_dict["utilization"]["bram"]["used"] == 6
+    assert job_dict["utilization"]["dsp"]["used"] == 31
+    assert any("DEMO_TOP_utilization_synth.rpt" in r["name"] for r in job_dict["reports"])
+
+    eta = compute_build_eta(
+        status="completed",
+        project=job_dict["project"],
+        top=job_dict["top"],
+        part=job_dict["part"],
+        xpr_path=job_dict["xpr_path"],
+        runs_dir=job_dict["runs_dir"],
+        output_dir=job_dict["output_dir"],
+        log_path=job_dict["log_path"],
+        started_at=job_dict["started_at"],
+        finished_at=job_dict["finished_at"],
+        record_history=False,
+    )
+    assert eta is not None
+    job_dict["eta"] = eta
+
+    pipe = compute_build_pipeline(job_dict, source="batch_job")
+    assert pipe is not None
+    assert pipe["headline"] == "已完成：顶层综合 (synth_1)"
+    assert "未运行" in pipe["detail"]
+    stage_map = {s["id"]: s for s in pipe["stages"]}
+    assert stage_map["project"]["state"] == "done"
+    assert stage_map["ip_ooc"]["state"] == "done"
+    assert stage_map["synth"]["state"] == "done"
+    assert stage_map["impl"]["state"] == "not_run"
+    assert stage_map["bitstream"]["state"] == "not_run"
+    assert all(s["state"] == "done" for s in pipe["active_substeps"])
+    assert pipe["problem"] is None
+
+
+def test_pipeline_failed_project_stage_ignores_stale_cached_ooc(tmp_path: Path):
+    proj_dir, runs_dir, _ = _make_sample_project(tmp_path)
+    # Age existing synth_1 and ooc runs into the past
+    old_t = time.time() - 7200.0
+    for p in runs_dir.rglob("*"):
+        if p.is_file():
+            os.utime(p, (old_t, old_t))
+
+    job_out = tmp_path / "fail_job"
+    job_out.mkdir()
+    fail_log = job_out / "vivado.log"
+    fail_log.write_text(
+        f"open_project {proj_dir / 'PRJ_DEMO.xpr'}\n"
+        "ERROR: [Common 17-170] Unknown option '-mon_dir'\n",
+        encoding="utf-8",
+    )
+    now = time.time()
+    job_dict = {
+        "job_id": "20261207_141800_tcl_fail",
+        "kind": "batch_tcl",
+        "status": "failed",
+        "started_at": now - 5.0,
+        "finished_at": now,
+        "elapsed_sec": 5.0,
+        "output_dir": str(job_out),
+        "log_path": str(fail_log),
+        "cwd": str(proj_dir),
+        "diagnostics": {
+            "errors": 1,
+            "critical_warnings": 0,
+            "all_issues": [
+                {"severity": "ERROR", "id": "Common 17-170", "message": "Unknown option '-mon_dir'"}
+            ],
+        },
+    }
+    pipe = compute_build_pipeline(job_dict, source="batch_job")
+    assert pipe is not None
+    stage_map = {s["id"]: s for s in pipe["stages"]}
+    assert stage_map["project"]["state"] == "failed"
+    assert stage_map["ip_ooc"]["state"] == "not_run"
+    assert stage_map["synth"]["state"] == "not_run"
+    assert pipe["problem"] is not None
+    assert pipe["problem"]["stage_id"] == "project"
+    assert pipe["problem"]["code"] == "Common 17-170"
+
+
+# ---------------------------------------------------------------------------
+# 5. Console HTTP GET / dynamic HTML hot-reload
+# ---------------------------------------------------------------------------
+
+def test_console_http_hot_reloads_html_on_every_get(monkeypatch, tmp_path: Path):
+    html_file = tmp_path / "console.html"
+    html_file.write_text(
+        "<html><head><style>body{}</style></head><body>V1<script>1;</script></body></html>",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIVADO_CONSOLE_APP_HTML", str(html_file))
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    srv = ConsoleHttpServer(app_ctx, port=0)
+    url = srv.start()
+    try:
+        parsed = urlsplit(url)
+        conn = HTTPConnection("127.0.0.1", parsed.port, timeout=5)
+        conn.request("GET", "/", headers={"Host": f"127.0.0.1:{parsed.port}"})
+        r1 = conn.getresponse()
+        body1 = r1.read().decode("utf-8")
+        csp1 = r1.getheader("Content-Security-Policy")
+        conn.close()
+        assert r1.status == 200 and "V1" in body1
+
+        # Update HTML on disk without restarting ConsoleHttpServer
+        html_file.write_text(
+            "<html><head><style>body{}</style></head><body>V2_HOT<script>2;</script></body></html>",
+            encoding="utf-8",
+        )
+        conn2 = HTTPConnection("127.0.0.1", parsed.port, timeout=5)
+        conn2.request("GET", "/", headers={"Host": f"127.0.0.1:{parsed.port}"})
+        r2 = conn2.getresponse()
+        body2 = r2.read().decode("utf-8")
+        csp2 = r2.getheader("Content-Security-Policy")
+        conn2.close()
+        assert r2.status == 200 and "V2_HOT" in body2
+        assert csp1 != csp2  # fresh per-request CSP nonce
+    finally:
+        srv.close()

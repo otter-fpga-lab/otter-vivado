@@ -147,27 +147,33 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
         if len(cells) <= max(used_i, avail_i, pct_i):
             continue
 
-        name = cells[0]
-        # 去重(同名资源可能在多个表格出现),只收核心资源/BRAM 子行
-        if name in _CORE_RESOURCES and name not in seen:
+        raw_name = cells[0]
+        canon_name = raw_name.rstrip("*").strip()
+        # 去重(同名资源可能在多个表格出现),只收核心资源/BRAM 子行。
+        # Vivado 2024.x 在报告中会在行名末尾附加脚注星号（如 "Slice LUTs*" / "CLB LUTs*"）
+        # 并在极小百分比处输出 "<0.01"，需规范化后解析。
+        if canon_name in _CORE_RESOURCES and canon_name not in seen:
             try:
                 used = float(cells[used_i])
                 avail = int(cells[avail_i])
-                pct = float(cells[pct_i])
+                pct_text = cells[pct_i].lstrip("<").strip()
+                pct = float(pct_text)
                 if not math.isfinite(used) or not math.isfinite(pct):
                     raise ValueError("资源数值非有限值")
                 if used < 0 or avail < 0 or pct < 0:
                     raise ValueError("资源数值不能为负")
                 if used.is_integer():
                     used = int(used)
-                elif name != "Block RAM Tile":
+                elif canon_name != "Block RAM Tile":
                     raise ValueError("该资源数量应为整数")
             except ValueError:
-                invalid_resources.append(name)
+                invalid_resources.append(canon_name)
                 continue
-            seen.add(name)
-            resources.append(ResourceUsage(name=name, used=used, available=avail, percent=pct))
-        elif name in _BRAM_DETAIL_RESOURCES and name not in seen_detail:
+            seen.add(canon_name)
+            resources.append(
+                ResourceUsage(name=canon_name, used=used, available=avail, percent=pct)
+            )
+        elif raw_name in _BRAM_DETAIL_RESOURCES and raw_name not in seen_detail:
             # 子行(如 "RAMB36E1 only")的 Available/Util% 单元格可能为空 → 记 0
             try:
                 used = int(cells[used_i])
@@ -175,12 +181,13 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
                 continue
             try:
                 avail = int(cells[avail_i]) if cells[avail_i] else 0
-                pct = float(cells[pct_i]) if cells[pct_i] else 0.0
+                pct_text = cells[pct_i].lstrip("<").strip() if cells[pct_i] else ""
+                pct = float(pct_text) if pct_text else 0.0
             except ValueError:
                 avail, pct = 0, 0.0
-            seen_detail.add(name)
+            seen_detail.add(raw_name)
             bram_detail.append(
-                ResourceUsage(name=name, used=used, available=avail, percent=pct)
+                ResourceUsage(name=raw_name, used=used, available=avail, percent=pct)
             )
 
     parse_error = ""

@@ -642,8 +642,10 @@ def find_best_log_for_target(
     log_path: str | Path | None = None,
     output_dir: str | Path | None = None,
     run_dir: str | Path | None = None,
+    runs_dir: str | Path | None = None,
     xpr_path: str | Path | None = None,
     runs: list[dict[str, Any]] | None = None,
+    started_at: float | None = None,
     finished_at: float | None = None,
     status: str = "",
 ) -> tuple[Path | None, Path | None, str]:
@@ -675,6 +677,14 @@ def find_best_log_for_target(
             return False
         try:
             return cand.stat().st_mtime > float(finished_at) + 15.0
+        except OSError:
+            return False
+
+    def _is_stale_before_start(cand: Path) -> bool:
+        if not isinstance(started_at, (int, float)) or started_at <= 0:
+            return False
+        try:
+            return cand.stat().st_mtime < float(started_at) - 15.0
         except OSError:
             return False
 
@@ -754,6 +764,18 @@ def find_best_log_for_target(
                 if cand is not None and not _is_overwritten_after_finish(cand):
                     return cand, cand.parent, sub_name
 
+    # 4.5 Explicit discovered <PRJ>.runs directory (e.g. batch Tcl job targeting project)
+    rroot = _safe_dir(Path(runs_dir)) if runs_dir else None
+    if rroot is not None:
+        for sub_name in ("impl_1", "synth_1"):
+            cand = _safe_file(rroot / sub_name / "runme.log")
+            if (
+                cand is not None
+                and not _is_overwritten_after_finish(cand)
+                and not _is_stale_before_start(cand)
+            ):
+                return cand, cand.parent, sub_name
+
     # 5. Fallback to xpr_path -> .runs/impl_1/runme.log or synth_1
     if xpr_path:
         xp = Path(xpr_path)
@@ -761,7 +783,11 @@ def find_best_log_for_target(
         if runs_root is not None:
             for sub_name in ("impl_1", "synth_1"):
                 cand = _safe_file(runs_root / sub_name / "runme.log")
-                if cand is not None and not _is_overwritten_after_finish(cand):
+                if (
+                    cand is not None
+                    and not _is_overwritten_after_finish(cand)
+                    and not _is_stale_before_start(cand)
+                ):
                     return cand, cand.parent, sub_name
 
     if lpath is not None:
@@ -1209,10 +1235,12 @@ def compute_build_eta(
     part: str = "",
     xpr_path: str = "",
     run_dir: str | Path | None = None,
+    runs_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
     log_path: str | Path | None = None,
     tcl_path: str | Path | None = None,
     elapsed_sec: float | str | None = None,
+    started_at: float | None = None,
     finished_at: float | None = None,
     runs: list[dict[str, Any]] | None = None,
     store: BuildHistoryStore | None = None,
@@ -1224,8 +1252,10 @@ def compute_build_eta(
         log_path=log_path,
         output_dir=output_dir,
         run_dir=run_dir,
+        runs_dir=runs_dir,
         xpr_path=xpr_path,
         runs=runs,
+        started_at=started_at,
         finished_at=finished_at,
         status=status,
     )

@@ -160,6 +160,7 @@ def _ancestor_process_names(max_depth: int = 16) -> list[str]:
 def detect_client_source() -> str:
     """识别当前 MCP 进程宿主客户端来源（每进程缓存一次）。"""
     env_upper = {k.upper(): v for k, v in os.environ.items() if v}
+    keys = list(env_upper.keys())
 
     # 1. 强运行时会话标志优先（避免系统级 CODEX_HOME 等静态配置变量误盖活动宿主）
     if any(
@@ -174,6 +175,27 @@ def detect_client_source() -> str:
         )
     ):
         return "Codex"
+
+    # WorkBuddy 与 CodeBuddy 会同时注入兼容的 CLAUDE_PLUGIN_ROOT / CLAUDE_PROJECT_DIR，
+    # 必须在通用 CLAUDE_* 之前优先判定，避免把 CodeBuddy/WorkBuddy 误标成 Claude。
+    plugin_hints = " ".join(
+        str(env_upper.get(k, "")).replace("\\", "/").lower()
+        for k in (
+            "WORKBUDDY_PLUGIN_ROOT",
+            "CODEBUDDY_PLUGIN_ROOT",
+            "CLAUDE_PLUGIN_ROOT",
+            "CODEBUDDY_PROJECT_DIR",
+            "CLAUDE_PROJECT_DIR",
+        )
+    )
+    if any(k.startswith("WORKBUDDY_") for k in keys) or "/.workbuddy/" in plugin_hints:
+        return "WorkBuddy"
+    if (
+        any(k.startswith("CODEBUDDY_") or k.startswith("CODING_COPILOT_") for k in keys)
+        or "/.codebuddy/" in plugin_hints
+    ):
+        return "CodeBuddy"
+
     if any(
         k in env_upper
         for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT")
@@ -202,19 +224,24 @@ def detect_client_source() -> str:
         stem = str(proc_name).replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
         if stem == "codex" or stem.startswith("codex-"):
             return "Codex"
+        if stem == "workbuddy" or stem.startswith("workbuddy-"):
+            return "WorkBuddy"
+        if stem == "codebuddy" or stem.startswith("codebuddy-"):
+            return "CodeBuddy"
         if stem == "claude" or stem.startswith("claude-"):
             return "Claude"
         if stem == "cursor" or stem.startswith("cursor-"):
             return "Cursor"
         if (
             stem == "antigravity"
+            or stem == "agy"
+            or stem.startswith("agy-")
             or stem == "language_server"
             or stem.startswith("language_server_")
         ):
             return "Antigravity"
 
     # 3. 通用环境变量前缀兜底（不把静态全局 CODEX_HOME 等配置误判为活动 Codex 会话）
-    keys = list(env_upper.keys())
     if any(k.startswith("ANTIGRAVITY_") for k in keys):
         return "Antigravity"
     if any(k.startswith("CLAUDE_") for k in keys):

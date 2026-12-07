@@ -18,15 +18,30 @@ from urllib.parse import urlsplit
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
 
-from vivado_mcp.batch_jobs import _decode_utf8_or_fallback, _is_link_or_junction
+from vivado_mcp.batch_jobs import (
+    _decode_utf8_or_fallback,
+    _is_link_or_junction,
+    enrich_batch_job_from_runs,
+)
 from vivado_mcp.build_eta import compute_build_eta
+from vivado_mcp.build_pipeline import compute_build_pipeline
 from vivado_mcp.config import list_vivado_installations
 from vivado_mcp.console_http import (
     ConsoleHttpServer,
     preferred_console_port,
     probe_existing_console_hub,
 )
-from vivado_mcp.server import AppContext, get_app_context, mcp
+from vivado_mcp.mcp_proxy import (
+    get_backend_reload_status,
+    request_backend_reload,
+    write_worker_proxy_state,
+)
+from vivado_mcp.server import (
+    AppContext,
+    compute_worker_busy_state,
+    get_app_context,
+    mcp,
+)
 from vivado_mcp.shared_registry import detect_client_source, is_pid_alive
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
@@ -221,6 +236,9 @@ def _shrink_payload(
                     item["phases"] = []
                 item.pop("forensics", None)
                 item["reports"] = (item.get("reports") or [])[:20]
+                pipe = item.get("pipeline")
+                if isinstance(pipe, dict) and isinstance(pipe.get("sub_runs"), list):
+                    pipe["sub_runs"] = pipe["sub_runs"][:4]
                 diag = item.get("diagnostics") or {}
                 if "all_issues" in diag:
                     diag["all_issues"] = (diag.get("all_issues") or [])[:8]
@@ -464,20 +482,29 @@ def _enrich_etas_sync(
         if not isinstance(job, dict):
             continue
         with contextlib.suppress(Exception):
+            enrich_batch_job_from_runs(job)
+        with contextlib.suppress(Exception):
             eta = compute_build_eta(
                 status=str(job.get("status") or ""),
                 kind=str(job.get("kind") or ""),
                 project=str(job.get("project") or ""),
                 top=str(job.get("top") or ""),
                 part=str(job.get("part") or ""),
+                xpr_path=str(job.get("xpr_path") or ""),
+                runs_dir=job.get("runs_dir") or None,
                 output_dir=job.get("output_dir") or None,
                 log_path=job.get("log_path") or None,
                 tcl_path=job.get("tcl_path") or None,
                 elapsed_sec=job.get("elapsed_sec"),
+                started_at=job.get("started_at"),
                 finished_at=job.get("finished_at"),
             )
             if eta is not None:
                 job["eta"] = eta
+        with contextlib.suppress(Exception):
+            pipe = compute_build_pipeline(job, source="batch_job")
+            if pipe is not None:
+                job["pipeline"] = pipe
 
     for rr in remote_runs:
         if not isinstance(rr, dict):
@@ -497,6 +524,10 @@ def _enrich_etas_sync(
             )
             if eta is not None:
                 rr["eta"] = eta
+        with contextlib.suppress(Exception):
+            pipe = compute_build_pipeline(rr, source="remote_run")
+            if pipe is not None:
+                rr["pipeline"] = pipe
 
     for mon in run_monitors:
         if not isinstance(mon, dict):
@@ -518,6 +549,23 @@ def _enrich_etas_sync(
             )
             if eta is not None:
                 mon["eta"] = eta
+        with contextlib.suppress(Exception):
+            mon_view = {
+                "status": str(run.get("state") or mon.get("connection") or ""),
+                "run_name": str(mon.get("run_name") or ""),
+                "target_step": str(mon.get("target_step") or ""),
+                "project": str(run.get("project") or ""),
+                "top": str(run.get("top") or ""),
+                "xpr_path": str(run.get("project_file") or ""),
+                "run_dir": run.get("directory") or None,
+                "log_path": run.get("log_path") or None,
+                "elapsed_sec": run.get("elapsed"),
+                "diagnostics": run.get("diagnostics") or {},
+                "eta": mon.get("eta"),
+            }
+            pipe = compute_build_pipeline(mon_view, source="run_monitor")
+            if pipe is not None:
+                mon["pipeline"] = pipe
 
     for insp in inspected_targets:
         if not isinstance(insp, dict):
@@ -536,6 +584,10 @@ def _enrich_etas_sync(
             )
             if eta is not None:
                 insp["eta"] = eta
+        with contextlib.suppress(Exception):
+            pipe = compute_build_pipeline(insp, source="inspected")
+            if pipe is not None:
+                insp["pipeline"] = pipe
 
 
 async def collect_console_state(
@@ -633,6 +685,19 @@ async def collect_console_state(
         ),
     )
 
+    busy, busy_reason = compute_worker_busy_state(app_ctx)
+    local_web = _local_web_info(app_ctx)
+    write_worker_proxy_state(
+        busy=busy,
+        busy_reason=busy_reason,
+        console_port=(
+            urlsplit(local_web["url"]).port
+            if local_web.get("running") and not local_web.get("shared_hub")
+            else None
+        ),
+    )
+    backend_status = get_backend_reload_status(busy=busy, busy_reason=busy_reason)
+
     state: dict[str, Any] = {
         "client": local_client,
         "sessions": sessions,
@@ -642,7 +707,8 @@ async def collect_console_state(
         "debug_sessions": debug_sessions,
         "inspected_targets": inspected_targets,
         "vivado_installs": vivado_installs,
-        "local_web": _local_web_info(app_ctx),
+        "local_web": local_web,
+        "backend_status": backend_status,
         "system": system,
         "server_time": time.time(),
     }
@@ -783,6 +849,7 @@ async def execute_console_action(
     report_path: str | None = None,
     max_lines: int = 300,
     pid: int | None = None,
+    force: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """执行控制台交互操作并返回 ``(text_summary, structured_payload)``。"""
     act = (action or "").strip()
@@ -874,6 +941,16 @@ async def execute_console_action(
             "ok": True,
             "removed_entries": removed,
             "state": state,
+        }
+
+    if act == "reload_backend":
+        busy, busy_reason = compute_worker_busy_state(app_ctx)
+        res = request_backend_reload(
+            busy=busy, busy_reason=busy_reason, force=bool(force)
+        )
+        return str(res.get("message") or "reload requested"), {
+            "action": act,
+            **res,
         }
 
     raise ValueError(f"不支持的控制台操作: {act!r}")
@@ -994,10 +1071,11 @@ async def vivado_console_action(
     report_path: str | None = None,
     max_lines: int = 300,
     pid: int | None = None,
+    force: bool = False,
     ctx: Context = None,
 ) -> CallToolResult:
     """App-only：执行控制台交互操作（离线检视、移除、受限报告预览、取消任务、
-    清理记录、终止孤儿 EDA 进程、本机服务/浏览器打开）。"""
+    清理记录、终止孤儿 EDA 进程、后端热重载、本机服务/浏览器打开）。"""
     app_ctx = get_app_context(ctx)
     try:
         summary, structured = await execute_console_action(
@@ -1008,6 +1086,7 @@ async def vivado_console_action(
             report_path=report_path,
             max_lines=max_lines,
             pid=pid,
+            force=force,
         )
         return CallToolResult(
             content=[TextContent(type="text", text=summary)],

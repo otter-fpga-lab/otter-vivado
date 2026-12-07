@@ -14,13 +14,28 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from vivado_mcp import __version__
 
 
+def _should_use_proxy(*, worker: bool = False, no_proxy: bool = False) -> bool:
+    if worker or no_proxy:
+        return False
+    direct = os.environ.get("OTTER_MCP_DIRECT", "").strip().lower()
+    return direct not in {"1", "true", "yes", "on"}
+
+
 def main() -> None:
+    # Fast-path for default stdio MCP server: launch lightweight thin proxy
+    # BEFORE importing heavy CLI/MCP sub-modules so the supervising shell stays tiny.
+    if (len(sys.argv) == 1 or sys.argv[1:] == ["serve"]) and _should_use_proxy():
+        from vivado_mcp.mcp_proxy import run_vivado_mcp_proxy
+
+        sys.exit(run_vivado_mcp_proxy())
+
     if len(sys.argv) > 1 and sys.argv[1] == "remote":
         from vivado_mcp.remote_build.core import main as remote_main
 
@@ -35,6 +50,12 @@ def main() -> None:
         prog="vivado-mcp",
         description="Vivado MCP Server — AI 驱动的 FPGA 开发助手。",
     )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="直连启动 MCP server，不启用热重载薄壳代理。",
+    )
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
     sub.add_parser("remote", help="远程构建、排队、交付和离线报告；见 remote --help。")
     p_plugin = sub.add_parser("plugin", help="生成绑定唯一源码的宿主原生插件壳，不安装宿主。")
@@ -42,9 +63,15 @@ def main() -> None:
     p_plugin.add_argument("--output", type=Path, required=True, help="新的绝对插件目录。")
 
     # serve (默认)
-    sub.add_parser(
+    p_serve = sub.add_parser(
         "serve",
-        help="启动 MCP server（stdio 传输，供 Claude Code 等 AI 工具调用）。",
+        help="启动 MCP server（stdio 传输，默认带免重启热重载薄壳代理）。",
+    )
+    p_serve.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    p_serve.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="直连启动 MCP server，不启用热重载薄壳代理。",
     )
 
     # install
@@ -400,8 +427,16 @@ def main() -> None:
             sys.exit(1)
         return
 
-    # 无参数 或 "serve" → 启动 MCP server
+    # 无参数 或 "serve" → 启动 MCP server（默认经薄壳代理以支持免重启热重载）
     if args.cmd in (None, "serve"):
+        if _should_use_proxy(
+            worker=bool(getattr(args, "worker", False)),
+            no_proxy=bool(getattr(args, "no_proxy", False)),
+        ):
+            from vivado_mcp.mcp_proxy import run_vivado_mcp_proxy
+
+            sys.exit(run_vivado_mcp_proxy())
+
         from vivado_mcp.server import mcp
 
         mcp.run(transport="stdio")
