@@ -6,7 +6,25 @@ Otter Vivado 操作 Vivado 的工程、运行和报告。交付给人的是原�
 2018.3/2024.2 为优先兼容目标，2020.2/2022.2 持续兼容；具体选择与验收边界见
 [版本兼容说明](VERSION_COMPATIBILITY.md)。旧工程优先用原版本打开，不自动升级。
 
-## 新工程的可运行入口
+## 新工程的标准创建入口（GUI 与无头同构）
+
+新建需要长期维护、随时可双击进 Vivado GUI 的工程（正式应用或调试板工程），优先用统一脚手架：
+
+```powershell
+.\.venv\Scripts\vivado-mcp.exe init-project D:\vivado_work\PRJ_DEMO_XC7K325 `
+    --part xc7k325tifbg676-2L --with-vitis --create-xpr
+```
+
+或在客户端直接调用 `scaffold_vivado_project(..., create_xpr=True)`。省略 `--create-xpr` 时仅离线生成骨架与 `scripts/vivado/create_project.tcl`，随后可在空闲 Vivado GUI Tcl Console 执行 `source {scripts/vivado/create_project.tcl}`，两者产出完全同构的原生磁盘 `.xpr`：
+
+- 工程根放 `<PRJ>.xpr`、`.gitignore`、`otter-vivado.toml`、`README.md`；
+- `<PRJ>.srcs/sources_1/new/` 第一层放 `<CHIP>_TOP.sv`（或 `.v`），子模块按功能自然分组；
+- `<PRJ>.srcs/constrs_1/new/` 放按功能拆分的 `.xdc`；`<PRJ>.srcs/sim_1/new/` 仅放 TB 源码，仿真脚本放 `scripts/sim/`，所有 xsim/Questa 运行产物落入 `<PRJ>.sim/`；
+- 日常构建在 `.runs/` 原位覆盖；需要留存或交付的固件（含 `.xsa`）用 `vivado-mcp promote` / `promote_vivado_artifacts` 签出到 `Download/`（多版本直接单层 `Download/<标签>/`，不套 `archive/`）并自动更新 `Download/README.md`；
+- 过程文件放 `Debug/<YYYYMMDD_主题>/`，用完随手清理或移入 `99_垃圾堆`；单模块资源/时序测试走 `run_ooc_synth` 临时隔离编译，不污染正式工程。
+- Vivado 打开 `.xpr` 后若把顶行 `Path=` 改写为绝对路径，可执行 `vivado-mcp normalize-xpr <工程.xpr>` 还原为相对路径，保持 Git diff 干净。
+
+### 极简演示样例（`create_demo.tcl`）
 
 在本机 Vivado **空闲且未打开工程**的 GUI Tcl Console 中执行：
 

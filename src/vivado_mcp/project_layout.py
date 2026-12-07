@@ -224,14 +224,23 @@ def _rules(root: Path, values: dict[str, Path | None]) -> tuple[str, ...]:
         else "未找到 99_垃圾堆：不要自动创建回收站，需要丢弃文件时先问用户。"
     )
     return (
+        "持久工程（无论有/无 GUI 创建）一律落盘原生磁盘 <PRJ>.xpr；"
+        "顶层 RTL <CHIP>_TOP.sv/.v 放 <PRJ>.srcs/sources_1/new/ 第一层，子模块按功能分类；"
+        "单模块资源/时序评估走 run_ooc_synth 临时隔离编译，不污染正式工程。",
         "不要在工程内创建 .work、.vmcp、.otter 等隐藏目录或自造工作树。",
-        f"过程文件（导出、实验、临时报告）放 {show('debug_dir')}<YYYYMMDD_主题>/ 子目录。",
+        "仿真 TB 源码放 <PRJ>.srcs/sim_1/new/，仿真驱动脚本放 scripts/sim/，"
+        "所有仿真运行产物（xsim/Questa work/、xelab.log、*.pb）统一落入 <PRJ>.sim/，"
+        "不要散落工程根或 sim_1/。",
+        f"过程文件（导出、实验、临时报告）放 {show('debug_dir')}<YYYYMMDD_主题>/ 子目录，"
+        "用完随手清理。",
         f"关键结论只追加到 {show('notes_file')}，不另建零散笔记。",
         f"智能体生成的脚本放 {show('scripts_dir')}；"
         "临时脚本不要挂到 run 的 TCL.PRE/POST；严禁挂指向工程外或 %TEMP% 的钩子；"
         "确需规避（见 PITFALLS C3）时用工程内脚本。",
         "构建使用 Vivado 原生 .runs/.gen 目录，重新编译直接覆盖，不另建工作树。",
-        f"交付固件与说明放 {show('download_dir')}。",
+        f"交付固件与 .xsa 留存放 {show('download_dir')}"
+        f"（多版本直接单层 {show('download_dir')}<标签>/，不套 archive/），"
+        "并更新 Download/README.md 说明用途与 SHA-256。",
         f"Vivado 运行目录（.Xil/.jou/.log）默认 {values['vivado_cwd']}，不要落在工程根。",
         trash,
     )
@@ -687,6 +696,234 @@ def _is_convention_work_dir(candidate: Path, *, timeout_seconds: float) -> bool:
     return _has_repo_work_convention(scan_roots, timeout_seconds=timeout_seconds)
 
 
+_ROOT_CLUTTER_EXACT = frozenset({
+    "xelab.log", "xvlog.log", "xsim.log", "xsim.jou",
+    "xelab.pb", "xvlog.pb", "xsim.pb",
+    "vivado.log", "vivado.jou", "tight_setup_hold_pins.txt",
+})
+_ROOT_CLUTTER_PATTERNS = (
+    re.compile(r"^vivado_pid\d+\.(str|debug|zip)$", re.IGNORECASE),
+    re.compile(r"^hs_err_pid\d+\.log$", re.IGNORECASE),
+    re.compile(r"^webtalk.*\.(log|jou)$", re.IGNORECASE),
+)
+_SIM_RUNTIME_DIR_PATTERNS = (
+    re.compile(r"^questa_", re.IGNORECASE),
+    re.compile(r"^work(_.*)?$", re.IGNORECASE),
+    re.compile(r"^xsim\.dir$", re.IGNORECASE),
+)
+_DELIVERABLE_EXTS = frozenset({".bit", ".bin", ".xsa", ".pdi", ".mcs"})
+_DATED_TRASH_RE = re.compile(r"99_垃圾堆[/\\]\d{8}")
+_XPR_ABS_PATH_RE = re.compile(
+    r'<Project\b[^>]*?\bPath="([A-Za-z]:[/\\][^"]+|/[^"]+|\\\\[^"]+)"',
+    re.DOTALL,
+)
+_XPR_TOP_MODULE_RE = re.compile(r'<Option\s+Name="TopModule"\s+Val="([^"]+)"')
+
+
+def _is_root_clutter_file(name: str) -> bool:
+    low = name.lower()
+    if low in _ROOT_CLUTTER_EXACT:
+        return True
+    return any(p.match(name) for p in _ROOT_CLUTTER_PATTERNS)
+
+
+def _inspect_extended_hygiene(layout: ProjectLayout, items: list[dict[str, Any]]) -> None:
+    """扩展只读卫生体检：根目录仿真日志残留、sim_1 运行目录污染、.xpr 绝对路径、Download 清单等。"""
+    root = layout.project_root
+
+    # 1. 工程根散落的仿真/Vivado 日志与过程文件
+    clutter_files: list[str] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) and _is_root_clutter_file(entry.name):
+                    clutter_files.append(entry.name)
+                    if len(clutter_files) >= 20:
+                        break
+    except OSError:
+        clutter_files = []
+    if clutter_files:
+        clutter_files.sort()
+        items.append({
+            "kind": "root_sim_log_clutter",
+            "severity": "warning",
+            "path": str(root),
+            "files": clutter_files,
+            "message": (
+                f"工程根存在 {len(clutter_files)} 个仿真/Vivado 临时日志残留"
+                f"（{', '.join(clutter_files[:6])}{'...' if len(clutter_files) > 6 else ''}）；"
+                "仿真运行目录应落在 <PRJ>.sim/，Vivado 会话 cwd 应落在 vivado_cwd。"
+            ),
+            "suggestion": _trash_suggestion(layout.trash_dir, "工程根散落的仿真/日志残留"),
+        })
+
+    # 2. .srcs/sim_1/ 中的仿真运行目录污染 或 工程根 sim_tmp/
+    stem = layout.xpr.stem if layout.xpr else root.name
+    sim1_dir = root / f"{stem}.srcs" / "sim_1"
+    polluted_sim_dirs: list[Path] = []
+    if sim1_dir.is_dir() and not _is_link_or_junction(sim1_dir):
+        try:
+            with os.scandir(sim1_dir) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False) and any(
+                        p.match(entry.name) for p in _SIM_RUNTIME_DIR_PATTERNS
+                    ):
+                        polluted_sim_dirs.append(Path(entry.path))
+                        if len(polluted_sim_dirs) >= 20:
+                            break
+        except OSError:
+            pass
+    root_sim_tmp = root / "sim_tmp"
+    if root_sim_tmp.is_dir() and not _is_link_or_junction(root_sim_tmp):
+        polluted_sim_dirs.append(root_sim_tmp)
+    if polluted_sim_dirs:
+        polluted_sim_dirs.sort(key=lambda p: p.name.lower())
+        preview = ", ".join(p.name for p in polluted_sim_dirs[:6])
+        more = "..." if len(polluted_sim_dirs) > 6 else ""
+        items.append({
+            "kind": "sim_source_runtime_pollution",
+            "severity": "warning",
+            "path": str(polluted_sim_dirs[0]),
+            "paths": [str(p) for p in polluted_sim_dirs],
+            "message": (
+                f"仿真源码目录或工程根混入 {len(polluted_sim_dirs)} 个仿真运行目录"
+                f"（{preview}{more}）；脚本应放 scripts/sim/，编译库/日志应落入 {stem}.sim/。"
+            ),
+            "suggestion": _trash_suggestion(layout.trash_dir, "混入源码区的仿真运行目录"),
+        })
+
+    # 3. .xpr 首部绝对 Path 漂移 & 顶层 RTL 位置检查
+    if layout.xpr is not None and layout.xpr.is_file():
+        head_text = _read_bounded_text(layout.xpr, 8192) or ""
+        abs_m = _XPR_ABS_PATH_RE.search(head_text)
+        if abs_m:
+            items.append({
+                "kind": "xpr_absolute_path_drift",
+                "severity": "warning",
+                "path": str(layout.xpr),
+                "recorded_path": abs_m.group(1),
+                "expected_path": layout.xpr.name,
+                "message": (
+                    f"{layout.xpr.name} 顶行 Path 被改写为绝对路径（{abs_m.group(1)}），"
+                    "会污染 Git diff 并在换目录/换机时失效。"
+                ),
+                "suggestion": (
+                    f"运行 vivado-mcp normalize-xpr \"{layout.xpr}\" "
+                    "（或 promote_vivado_artifacts(..., normalize_xpr=True)）还原为相对 Path。"
+                ),
+            })
+
+        # 顶层 RTL 位置（仅 info 提示）
+        src_new = root / f"{stem}.srcs" / "sources_1" / "new"
+        if src_new.is_dir() and not _is_link_or_junction(src_new):
+            full_xpr = _read_bounded_text(layout.xpr, 256 * 1024) or head_text
+            top_m = _XPR_TOP_MODULE_RE.search(full_xpr)
+            if top_m:
+                top_mod = top_m.group(1).strip()
+                if top_mod and not any(
+                    (src_new / f"{top_mod}{ext}").is_file() for ext in (".sv", ".v")
+                ):
+                    nested: Path | None = None
+                    try:
+                        with os.scandir(src_new) as sub_entries:
+                            for sub in sub_entries:
+                                if not sub.is_dir(follow_symlinks=False):
+                                    continue
+                                for ext in (".sv", ".v"):
+                                    cand = Path(sub.path) / f"{top_mod}{ext}"
+                                    if cand.is_file():
+                                        nested = cand
+                                        break
+                                if nested is not None:
+                                    break
+                    except OSError:
+                        nested = None
+                    if nested is not None:
+                        items.append({
+                            "kind": "top_rtl_not_at_root",
+                            "severity": "info",
+                            "path": str(nested),
+                            "top_module": top_mod,
+                            "message": (
+                                f"顶层模块 {top_mod} 当前位于子目录 "
+                                f"{nested.relative_to(root).as_posix()}，"
+                                f"建议放在 {stem}.srcs/sources_1/new/ 第一层以便一眼识别。"
+                            ),
+                            "suggestion": (
+                                "新建工程统一将 <CHIP>_TOP.sv/.v 放 sources_1/new/ 第一层；"
+                                "老工程按需调整。"
+                            ),
+                        })
+
+    # 4. Download/ 缺少 README.md 或存在未登记的根目录交付物
+    if layout.download_dir.is_dir() and not _is_link_or_junction(layout.download_dir):
+        deliverables: list[str] = []
+        try:
+            with os.scandir(layout.download_dir) as entries:
+                for entry in entries:
+                    if (
+                        entry.is_file(follow_symlinks=False)
+                        and Path(entry.name).suffix.lower() in _DELIVERABLE_EXTS
+                    ):
+                        deliverables.append(entry.name)
+        except OSError:
+            deliverables = []
+        if deliverables:
+            deliverables.sort()
+            dl_readme = layout.download_dir / "README.md"
+            if not dl_readme.is_file():
+                items.append({
+                    "kind": "download_missing_manifest",
+                    "severity": "warning",
+                    "path": str(layout.download_dir),
+                    "files": deliverables,
+                    "message": (
+                        f"Download 目录已有 {len(deliverables)} 个交付文件"
+                        f"（{', '.join(deliverables[:5])}），"
+                        "但缺少 Download/README.md 说明用途与哈希。"
+                    ),
+                    "suggestion": (
+                        "使用 promote_vivado_artifacts 或手动补充 "
+                        "Download/README.md 记录各文件用途与 SHA-256。"
+                    ),
+                })
+            else:
+                readme_text = _read_bounded_text(dl_readme, 256 * 1024) or ""
+                undoc = [name for name in deliverables if name not in readme_text]
+                if undoc:
+                    items.append({
+                        "kind": "download_undocumented_files",
+                        "severity": "info",
+                        "path": str(dl_readme),
+                        "files": undoc,
+                        "message": (
+                            f"Download/README.md 尚未登记以下交付文件：{', '.join(undoc[:6])}。"
+                        ),
+                        "suggestion": (
+                            "使用 promote_vivado_artifacts 更新清单"
+                            "或在 Download/README.md 补记用途与 SHA-256。"
+                        ),
+                    })
+
+    # 5. otter-vivado.toml 中把长期目录写死成一次性日期垃圾堆路径
+    if layout.config_path is not None and layout.config_path.is_file():
+        cfg_text = _read_bounded_text(layout.config_path, 64 * 1024) or ""
+        if _DATED_TRASH_RE.search(cfg_text):
+            items.append({
+                "kind": "dated_trash_in_config",
+                "severity": "warning",
+                "path": str(layout.config_path),
+                "message": (
+                    f"{layout.config_path.name} 将长期目录（如 debug_dir/vivado_cwd）"
+                    "指向了带日期的 99_垃圾堆 子目录，容易造成后续调试文件落错位置。"
+                ),
+                "suggestion": (
+                    '建议将 [layout] 恢复为固定目录（如 debug_dir = "Debug"、'
+                    'download_dir = "Download"），移除一次性日期垃圾堆路径。'
+                ),
+            })
+
+
 def inspect_layout_hygiene(
     layout: ProjectLayout,
     *,
@@ -811,6 +1048,7 @@ def inspect_layout_hygiene(
                 "suggestion": _trash_suggestion(layout.trash_dir, "旧 Debug 子目录"),
             })
 
+    _inspect_extended_hygiene(layout, items)
     return items
 
 

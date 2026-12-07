@@ -191,6 +191,65 @@ def main() -> None:
     p_summary.add_argument("--dir", required=True, help="日志或报告目录，递归读取 log/rpt/txt。")
     p_summary.add_argument("--json", action="store_true", help="输出结构化 JSON。")
 
+    p_init = sub.add_parser(
+        "init-project",
+        help="按统一规范初始化原生 Vivado 工程骨架（可选 --create-xpr 立即生成 .xpr）。",
+    )
+    p_init.add_argument("project_dir", help="目标工程目录路径。")
+    p_init.add_argument("--part", required=True, help="目标 Vivado 器件型号。")
+    p_init.add_argument("--name", default="", help="工程名（默认取目录名，须符合 UG895）。")
+    p_init.add_argument("--top", default="", help="顶层模块名（默认由器件推导 <CHIP>_TOP）。")
+    p_init.add_argument(
+        "--lang", choices=("sv", "v"), default="sv", help="顶层 RTL 语言（默认 sv）。"
+    )
+    p_init.add_argument(
+        "--with-vitis", action="store_true", help="同时准备干净的 Vitis/.gitignore。"
+    )
+    p_init.add_argument(
+        "--allow-existing",
+        action="store_true",
+        help="允许在非空目录补齐缺失文件（不覆盖已有文件）。",
+    )
+    p_init.add_argument(
+        "--create-xpr", action="store_true", help="立即调用 Vivado batch 生成原生 .xpr。"
+    )
+    p_init.add_argument("--vivado-path", default="", help="显式 Vivado 可执行文件路径。")
+
+    p_promote = sub.add_parser(
+        "promote",
+        help="将 .runs/impl_1 或指定产物签出到 Download/（或单层 Download/<label>/）。",
+    )
+    p_promote.add_argument("project", help="工程 .xpr 路径或工程目录。")
+    p_promote.add_argument(
+        "--file", dest="files", action="append", help="显式产物路径；省略则收集 impl_1。"
+    )
+    p_promote.add_argument(
+        "--label", default="", help="可选单层留档标签（落 Download/<label>/，不套 archive/）。"
+    )
+    p_promote.add_argument("--note", default="", help="写入 Download/README.md 的用途说明。")
+    p_promote.add_argument(
+        "--run", default="impl_1", help="自动收集产物时的 run 名称（默认 impl_1）。"
+    )
+    p_promote_ow = p_promote.add_mutually_exclusive_group()
+    p_promote_ow.add_argument(
+        "--overwrite", action="store_true", default=None, help="允许覆盖已有文件。"
+    )
+    p_promote_ow.add_argument(
+        "--no-overwrite", dest="overwrite", action="store_false", help="禁止覆盖已有文件。"
+    )
+    p_promote.add_argument(
+        "--normalize-xpr",
+        action="store_true",
+        help="同时将 .xpr 顶行绝对 Path 还原为相对路径。",
+    )
+
+    p_norm = sub.add_parser(
+        "normalize-xpr",
+        help="检查或还原 .xpr 顶行被 Vivado 改写的绝对 Path 为相对文件名。",
+    )
+    p_norm.add_argument("xpr", help="目标 .xpr 文件路径。")
+    p_norm.add_argument("--check", action="store_true", help="仅检查不写入；存在漂移时退出码 1。")
+
     p_connect = sub.add_parser("connect", help="一次接入源码 MCP 与原地 Skill 目录引用。")
     p_connect.add_argument(
         "--client", nargs="+", choices=("cursor", "claude-code", "codex", "antigravity", "all"),
@@ -347,6 +406,67 @@ def main() -> None:
         from vivado_mcp.report_summary_cli import command_report_summary
 
         sys.exit(command_report_summary(args.dir, json_output=args.json))
+
+    if args.cmd == "init-project":
+        import json
+
+        from vivado_mcp.project_scaffold import scaffold_vivado_project
+
+        try:
+            res = scaffold_vivado_project(
+                args.project_dir,
+                part=args.part,
+                project_name=args.name,
+                top_name=args.top,
+                hdl_lang=args.lang,
+                with_vitis=args.with_vitis,
+                allow_existing_dir=args.allow_existing,
+                create_xpr=args.create_xpr,
+                vivado_path=args.vivado_path,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        except (ValueError, FileExistsError, RuntimeError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if args.cmd == "promote":
+        import json
+
+        from vivado_mcp.project_layout import LayoutError
+        from vivado_mcp.project_scaffold import promote_artifacts
+
+        try:
+            res = promote_artifacts(
+                args.project,
+                files=args.files,
+                label=args.label,
+                note=args.note,
+                overwrite=args.overwrite,
+                run_name=args.run,
+                normalize_xpr=args.normalize_xpr,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        except (LayoutError, ValueError, FileNotFoundError, FileExistsError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if args.cmd == "normalize-xpr":
+        import json
+
+        from vivado_mcp.project_layout import LayoutError
+        from vivado_mcp.project_scaffold import normalize_xpr_project_path
+
+        try:
+            res = normalize_xpr_project_path(args.xpr, check_only=args.check)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            if args.check and res["drifted"]:
+                sys.exit(1)
+        except (LayoutError, ValueError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     if args.cmd == "build":
         from vivado_mcp.build_cli import command_build

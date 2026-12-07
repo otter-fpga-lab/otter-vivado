@@ -11,12 +11,13 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 **会话与编译（智能体易漏）**：`run_synthesis` / `run_implementation` 在**已有 session 的那一个 Vivado 进程**里 `launch_runs`，GUI 开着就是综合宿主，不是另占一份“编译名额”。不要为了编译再 `start_session(mode="tcl")` 开第二份。默认 `gui` 端口 9999：已有窗口则 attach 复用，换 `session_id` 也不会自动多开；要第二个独立 GUI 才用 `port=0`。同一 session 的 Tcl 串行，不同 session 才可并行。许可 seat 是 Xilinx 按 `vivado.exe` 进程计，插件不另设名额。
 
-**目录与产物（每个工程先做一次，智能体易漏）**：开工先 `get_project_layout(project=<.xpr>)` 取约定；用户口头给过的目录偏好写进 .xpr 旁的 `otter-vivado.toml`，以后不再每轮重问。
+**目录与产物（每个工程先做一次，智能体易漏）**：开工先 `get_project_layout(project=<.xpr>)` 取约定；新建持久工程（无论正式应用或调试板工程、无论是否开 GUI）优先用 `scaffold_vivado_project`（CLI `vivado-mcp init-project`），保证无头与 GUI 创建产出 100% 同构的原生 `.xpr`。
 
-- 过程文件（日志、串口记录、抓图、VCD、导出包）放 `debug_dir/YYYYMMDD_主题/`，自写 Tcl/Python 放 `scripts_dir`，关键结论只追加到 `notes_file`。`export_ila`、`create_debug_experiment`、`export_debug_bundle` 不传 `output_dir` 时自动落在这里。
-- 构建按 Vivado 原生 `.runs/.gen` 编译覆盖，不建工作树、工程副本或 `%TEMP%` 备份。需要保留的多版本固件放 `download_dir`，并附说明。
-- 不创建 `.work`、`.vmcp`、`.otter` 等隐藏目录，已有的也不当草稿箱（工程根已被 `.gitignore` 且有仓库脚本约定的 `.work/` 在 `get_project_layout` 中降级为 `info` 提示）。不给 run 挂指向 TEMP 或工程外的 `TCL.PRE/POST`；临时参数用完即还原。
-- 过程目录用完移入 `trash_dir`（最近的 `99_垃圾堆`）并附清单；为 null 时留在 Debug，不擅自删除。
+- **完整工程 vs 临时单模块评估**：完整/调试工程必在工程根落盘原生 `<PRJ>.xpr`，`<PRJ>.srcs/sources_1/new/` 第一层放顶层 `<CHIP>_TOP.sv/.v`，子模块按功能分类；单模块资源/时序测试走 `run_ooc_synth` 临时隔离编译，测完仅保留脚本或指标摘要，不污染正式工程。
+- **仿真隔离**：RTL TB 源码放 `<PRJ>.srcs/sim_1/new/`，仿真驱动脚本放 `scripts/sim/`，所有 xsim/Questa 运行产物（`work/`、`xelab.log`、`*.pb`）统一落 `<PRJ>.sim/`，严禁拉在工程根或塞进 `.srcs/sim_1/`。
+- **覆盖与交付签出**：日常构建按 Vivado 原生 `.runs/.gen` 原位覆盖，不建工作树、工程副本或 `%TEMP%` 备份。需要留存或交付的固件（含留存 `.xsa`）用 `promote_vivado_artifacts`（CLI `vivado-mcp promote`）签出到 `Download/`（多版本直接单层 `Download/<标签>/`，不套 `archive/`）并更新 `Download/README.md`；需要还原被 Vivado 改写的 `.xpr` 绝对 `Path` 时传 `normalize_xpr=True`（CLI `vivado-mcp normalize-xpr`）。
+- **调试与清理**：过程文件（日志、串口记录、抓图、VCD、导出包）放 `Debug/<YYYYMMDD_主题>/`，关键结论追加到 `notes_file`（不造深层嵌套目录），用完随手移入 `trash_dir`（最近的 `99_垃圾堆`）并附清单；为 null 时留在 `Debug/`，不擅自删除。自写长期脚本放 `scripts_dir`。
+- **禁止污染**：不创建 `.work`、`.vmcp`、`.otter` 等隐藏目录（工程根已被 `.gitignore` 且有仓库脚本约定的 `.work/` 在 `get_project_layout` 中降级为 `info` 提示）。不给 run 挂指向 TEMP 或工程外的 `TCL.PRE/POST`；`otter-vivado.toml` 不写死一次性日期垃圾堆路径。
 - Vivado 自身的 `.Xil/.jou/.log` 落在会话 cwd，默认与 GUI 相同的 `%APPDATA%\Xilinx\Vivado`，无须再 `cd` 到仓根或 TEMP。
 
 **会话选择**：9999 上的 GUI 已打开同一工程 → 复用。它属于别的工程或别的线程 → 不要 attach 后切换它的工程；用 `start_session(port=0)` 开独立实例，或用 MCP 托管批处理（见下）。等待构建用 `wait=False` 发起，再用 `wait_run(until=...)` 或 run monitor 快照；不要 sleep 循环调用 `get_run_progress`。

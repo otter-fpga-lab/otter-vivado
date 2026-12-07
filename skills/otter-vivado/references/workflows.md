@@ -40,7 +40,7 @@
 
 ## 原生 GUI 交接
 
-用户需要新建且可由 GUI 接续的工程时，默认使用磁盘 Project Mode，显式指定新目录、part/top、源和约束；不以 `-in_memory` 或临时 Tcl 状态代替持久工程。可运行样例是仓库 `examples/progress/create_demo.tcl`，现有工程则保留其原组织方式。
+用户需要新建且可由 GUI 接续的持久工程（完整应用或调试板工程）时，无论是否有 GUI，默认使用 `scaffold_vivado_project`（CLI `vivado-mcp init-project`）创建原生磁盘 Project Mode：根下必有 `<PRJ>.xpr`，`<PRJ>.srcs/sources_1/new/<CHIP>_TOP.sv/.v` 在第一层，子模块按功能分类，仿真运行产物落 `<PRJ>.sim/`，交付签出走平铺 `Download/`（多版本直接单层 `Download/<标签>/`，不套 `archive/`）并更新 `Download/README.md`。单模块资源/时序评估走 `run_ooc_synth` 临时隔离编译，不污染正式工程。可运行极简样例仍是仓库 `examples/progress/create_demo.tcl`，现有工程保留其原组织方式。
 
 Windows 本机操作优先使用用户实际安装的 Vivado GUI。交付时记录可打开的 `.xpr` 路径，或非工程流的 `.dcp`/重建 Tcl、源码与约束位置；同时给出 Vivado 版本、part/top、会话和完成阶段。检查外部文件引用是否仍可用，不把临时目录、浏览器 URL 或聊天记录当作唯一工程交付。
 
