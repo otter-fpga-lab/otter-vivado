@@ -46,11 +46,10 @@ async def test_console_tool_metadata_entrypoints_visibility_and_resource(monkeyp
     assert "vivado_console_action" in tools
 
     open_tool = tools["open_vivado_console"]
-    assert open_tool.meta["ui"]["resourceUri"] == CONSOLE_APP_URI
-    entrypoints = open_tool.meta["com.google.antigravity/ui"]["entrypoints"]
-    assert {"type": "aux_pane", "title": "Vivado 控制台"} in entrypoints
-    assert {"type": "global", "title": "Vivado 控制台"} in entrypoints
-    # 点击侧栏时宿主以 {} 启动，不允许必填参数
+    # 完整控制台以独立常驻本地 Web 运行，不再挂载 Antigravity 左侧栏/侧栏入口
+    open_meta = open_tool.meta or {}
+    assert "com.google.antigravity/ui" not in open_meta
+    assert "ui" not in open_meta
     assert open_tool.input_schema.get("required", []) == []
 
     # App-only 工具必须对模型隐藏

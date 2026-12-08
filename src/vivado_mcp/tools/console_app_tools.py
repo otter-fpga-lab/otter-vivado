@@ -2101,15 +2101,6 @@ async def execute_console_action(
 @mcp.tool(
     name="open_vivado_console",
     title="Vivado 控制台",
-    meta={
-        "ui": {"resourceUri": CONSOLE_APP_URI},
-        "com.google.antigravity/ui": {
-            "entrypoints": [
-                {"type": "aux_pane", "title": "Vivado 控制台"},
-                {"type": "global", "title": "Vivado 控制台"},
-            ]
-        },
-    },
 )
 async def open_vivado_console(
     inspect_path: str | None = None,
@@ -2117,8 +2108,8 @@ async def open_vivado_console(
     open_browser: bool = False,
     ctx: Context = None,
 ) -> CallToolResult:
-    """打开跨 Agent Vivado 控制台（Runs/跨会话构建/Batch/主机内存/EDA 进程与 .xpr 检视）。
-    Antigravity 默认侧栏（open_browser=False），CLI/浏览器宿主演示传 open_browser=True。"""
+    """启动或复用独立常驻 Vivado Web 控制台（127.0.0.1:18765，Runs/Batch/内存/残留与 .xpr 检视）；
+    传 open_browser=True 直接在默认浏览器打开。"""
     app_ctx = get_app_context(ctx)
     local_web_err = ""
     try:
