@@ -8,6 +8,8 @@ import copy
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 import webbrowser
 from importlib.resources import files
@@ -21,7 +23,12 @@ from mcp.types import CallToolResult, TextContent
 from vivado_mcp.batch_jobs import (
     _decode_utf8_or_fallback,
     _is_link_or_junction,
+    backfill_violating_paths_for_item,
+    classify_batch_job_role,
+    collect_project_context,
     enrich_batch_job_from_runs,
+    enrich_remote_run_from_runs,
+    infer_toolchain_meta,
 )
 from vivado_mcp.build_eta import compute_build_eta
 from vivado_mcp.build_pipeline import compute_build_pipeline
@@ -243,6 +250,14 @@ def _shrink_payload(
                 if "all_issues" in diag:
                     diag["all_issues"] = (diag.get("all_issues") or [])[:8]
                 diag["top_issues"] = (diag.get("top_issues") or [])[:5]
+                t_obj = item.get("timing")
+                if isinstance(t_obj, dict) and isinstance(t_obj.get("violating_paths"), list):
+                    t_obj["violating_paths"] = t_obj["violating_paths"][:3]
+    p_ctxs = trimmed.get("project_contexts")
+    if isinstance(p_ctxs, dict):
+        for pctx in p_ctxs.values():
+            if isinstance(pctx, dict) and isinstance(pctx.get("artifacts"), list):
+                pctx["artifacts"] = pctx["artifacts"][:6]
     for mon in trimmed.get("run_monitors") or []:
         if isinstance(mon, dict):
             run = mon.get("run")
@@ -266,6 +281,10 @@ def _shrink_payload(
                     if "all_issues" in diag:
                         diag["all_issues"] = []
                     diag["top_issues"] = (diag.get("top_issues") or [])[:2]
+                t_obj = item.get("timing")
+                if isinstance(t_obj, dict):
+                    t_obj.pop("violating_paths", None)
+    trimmed.pop("project_contexts", None)
     for mon in trimmed.get("run_monitors") or []:
         if isinstance(mon, dict):
             run = mon.get("run")
@@ -472,17 +491,47 @@ def _backfill_inferred_clients(
                 rr["owner_pid"] = hit[1]
 
 
+def _norm_proj_key(path_str: str) -> str:
+    return str(path_str or "").strip().replace("\\", "/").rstrip("/").lower()
+
+
 def _enrich_etas_sync(
     batch_jobs: list[dict[str, Any]],
     remote_runs: list[dict[str, Any]],
     run_monitors: list[dict[str, Any]],
     inspected_targets: list[dict[str, Any]],
-) -> None:
+) -> dict[str, dict[str, Any]]:
+    project_contexts: dict[str, dict[str, Any]] = {}
+    scanned_roots: set[str] = set()
+
+    def _remember_project_context(xpr_path: Any, runs_dir: Any) -> None:
+        raw_xpr = str(xpr_path or "").strip()
+        raw_rd = str(runs_dir or "").strip()
+        if not raw_xpr and not raw_rd:
+            return
+        hint_root = ""
+        if raw_xpr:
+            hint_root = str(Path(raw_xpr).parent)
+        elif raw_rd and Path(raw_rd).name.lower().endswith(".runs"):
+            hint_root = str(Path(raw_rd).parent)
+        hkey = _norm_proj_key(hint_root)
+        if hkey and hkey in scanned_roots:
+            return
+        if hkey:
+            scanned_roots.add(hkey)
+        ctx_info = collect_project_context(xpr_path=raw_xpr or None, runs_dir=raw_rd or None)
+        if ctx_info and ctx_info.get("project_root"):
+            pkey = _norm_proj_key(ctx_info["project_root"])
+            scanned_roots.add(pkey)
+            project_contexts[pkey] = ctx_info
+
     for job in batch_jobs:
         if not isinstance(job, dict):
             continue
         with contextlib.suppress(Exception):
             enrich_batch_job_from_runs(job)
+        with contextlib.suppress(Exception):
+            backfill_violating_paths_for_item(job)
         with contextlib.suppress(Exception):
             eta = compute_build_eta(
                 status=str(job.get("status") or ""),
@@ -505,10 +554,26 @@ def _enrich_etas_sync(
             pipe = compute_build_pipeline(job, source="batch_job")
             if pipe is not None:
                 job["pipeline"] = pipe
+        with contextlib.suppress(Exception):
+            role, script_label = classify_batch_job_role(job)
+            job["job_role"] = role
+            job["script_label"] = script_label
+        with contextlib.suppress(Exception):
+            job["tool_meta"] = infer_toolchain_meta(
+                part=str(job.get("part") or ""),
+                version=str(job.get("vivado_version") or ""),
+                profile=str(job.get("profile") or ""),
+            )
+        with contextlib.suppress(Exception):
+            _remember_project_context(job.get("xpr_path"), job.get("runs_dir"))
 
     for rr in remote_runs:
         if not isinstance(rr, dict):
             continue
+        with contextlib.suppress(Exception):
+            enrich_remote_run_from_runs(rr)
+        with contextlib.suppress(Exception):
+            backfill_violating_paths_for_item(rr)
         with contextlib.suppress(Exception):
             eta = compute_build_eta(
                 status=str(rr.get("status") or rr.get("state") or ""),
@@ -528,6 +593,18 @@ def _enrich_etas_sync(
             pipe = compute_build_pipeline(rr, source="remote_run")
             if pipe is not None:
                 rr["pipeline"] = pipe
+                if pipe.get("build_elapsed_sec") is not None:
+                    if rr.get("elapsed_sec") is not None and "session_uptime_sec" not in rr:
+                        rr["session_uptime_sec"] = rr["elapsed_sec"]
+                    rr["build_elapsed_sec"] = pipe["build_elapsed_sec"]
+        with contextlib.suppress(Exception):
+            rr["tool_meta"] = infer_toolchain_meta(
+                part=str(rr.get("part") or ""),
+                version=str(rr.get("vivado_version") or ""),
+                profile=str(rr.get("profile") or ""),
+            )
+        with contextlib.suppress(Exception):
+            _remember_project_context(rr.get("xpr_path"), rr.get("runs_dir") or rr.get("run_dir"))
 
     for mon in run_monitors:
         if not isinstance(mon, dict):
@@ -566,10 +643,19 @@ def _enrich_etas_sync(
             pipe = compute_build_pipeline(mon_view, source="run_monitor")
             if pipe is not None:
                 mon["pipeline"] = pipe
+        with contextlib.suppress(Exception):
+            mon["tool_meta"] = infer_toolchain_meta(
+                part=str(run.get("part") or ""),
+                version=str(run.get("version") or ""),
+            )
+        with contextlib.suppress(Exception):
+            _remember_project_context(run.get("project_file"), run.get("directory"))
 
     for insp in inspected_targets:
         if not isinstance(insp, dict):
             continue
+        with contextlib.suppress(Exception):
+            backfill_violating_paths_for_item(insp)
         with contextlib.suppress(Exception):
             eta = compute_build_eta(
                 status=str(insp.get("status") or ""),
@@ -588,6 +674,15 @@ def _enrich_etas_sync(
             pipe = compute_build_pipeline(insp, source="inspected")
             if pipe is not None:
                 insp["pipeline"] = pipe
+        with contextlib.suppress(Exception):
+            insp["tool_meta"] = infer_toolchain_meta(
+                part=str(insp.get("part") or ""),
+                version=str(insp.get("vivado_version") or ""),
+            )
+        with contextlib.suppress(Exception):
+            _remember_project_context(insp.get("xpr_path"), insp.get("output_dir"))
+
+    return project_contexts
 
 
 async def collect_console_state(
@@ -676,7 +771,7 @@ async def collect_console_state(
     known_pids, has_attached_gui = _build_known_eda_pids(
         sessions, batch_jobs, remote_runs, local_client
     )
-    system, _ = await asyncio.gather(
+    system, project_contexts = await asyncio.gather(
         asyncio.to_thread(
             collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
         ),
@@ -706,6 +801,7 @@ async def collect_console_state(
         "remote_runs": remote_runs,
         "debug_sessions": debug_sessions,
         "inspected_targets": inspected_targets,
+        "project_contexts": project_contexts,
         "vivado_installs": vivado_installs,
         "local_web": local_web,
         "backend_status": backend_status,
@@ -840,6 +936,77 @@ def _read_guarded_report(
     return result
 
 
+def _allowed_folder_roots(app_ctx: AppContext) -> list[Path]:
+    """收集允许在系统文件管理器中打开的白名单根目录（已知任务/工程根，拒绝链接逃逸）。"""
+    monitor_snaps = app_ctx.run_monitors.snapshots()
+    roots = list(app_ctx.batch_jobs.allowed_report_roots(monitor_snaps))
+    shared_reg = getattr(app_ctx, "shared_registry", None)
+    if shared_reg is not None:
+        roots.extend(shared_reg.allowed_report_roots())
+
+    expanded: list[Path] = []
+    seen: set[str] = set()
+
+    def _push(p: Path) -> None:
+        if _is_link_or_junction(p) or not p.is_dir():
+            return
+        try:
+            r = p.resolve(strict=True)
+        except OSError:
+            return
+        if _is_link_or_junction(r) or not r.is_dir():
+            return
+        key = os.path.normcase(str(r))
+        if key not in seen:
+            seen.add(key)
+            expanded.append(r)
+
+    for root in roots:
+        _push(root)
+        # Allow opening project root (containing .xpr / Download / Vitis) when root is <PRJ>.runs
+        if root.name.lower().endswith(".runs"):
+            proj_stem = root.name[:-5]
+            if (root.parent / f"{proj_stem}.xpr").is_file():
+                _push(root.parent)
+    return expanded
+
+
+def _open_guarded_folder(app_ctx: AppContext, target_path: str) -> dict[str, Any]:
+    """白名单校验后在系统文件管理器中打开目录或定位交付文件。"""
+    if not target_path or not isinstance(target_path, str) or "\x00" in target_path:
+        raise ValueError("无效的目录路径")
+    raw = Path(target_path.strip()).expanduser()
+    if _is_link_or_junction(raw):
+        raise ValueError("安全策略拒绝打开符号链接或联接路径")
+    resolved = raw.resolve(strict=True)
+    if _is_link_or_junction(resolved):
+        raise ValueError("安全策略拒绝打开符号链接目标")
+
+    allowed = _allowed_folder_roots(app_ctx)
+    matching = next((r for r in allowed if resolved.is_relative_to(r)), None)
+    if matching is None:
+        raise ValueError("访问被拒绝：路径不在已知构建任务或工程目录内")
+    cur = matching
+    for part in resolved.relative_to(matching).parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            raise ValueError("安全策略拒绝经由符号链接目录打开路径")
+
+    is_file = resolved.is_file()
+    if sys.platform == "win32":
+        if is_file:
+            subprocess.Popen(["explorer", f"/select,{resolved}"])
+        else:
+            os.startfile(str(resolved))
+    elif sys.platform == "darwin":
+        cmd = ["open", "-R", str(resolved)] if is_file else ["open", str(resolved)]
+        subprocess.Popen(cmd)
+    else:
+        open_dir = resolved.parent if is_file else resolved
+        subprocess.Popen(["xdg-open", str(open_dir)])
+    return {"opened": str(resolved), "is_file": is_file}
+
+
 async def execute_console_action(
     app_ctx: AppContext,
     *,
@@ -877,6 +1044,12 @@ async def execute_console_action(
             _read_guarded_report, app_ctx, report_path.strip(), max_lines
         )
         return f"read {preview['name']}", {"action": act, "report": preview}
+
+    if act == "open_folder":
+        if not path or not path.strip():
+            raise ValueError("open_folder 操作需要传入 path")
+        opened = await asyncio.to_thread(_open_guarded_folder, app_ctx, path.strip())
+        return f"opened {opened['opened']}", {"action": act, **opened}
 
     if act == "cancel_job":
         if not job_id or not job_id.strip():

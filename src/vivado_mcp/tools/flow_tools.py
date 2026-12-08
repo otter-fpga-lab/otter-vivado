@@ -882,6 +882,13 @@ async def wait_run(
         if timeout_seconds is None
         else int(timeout_seconds)
     )
+    from vivado_mcp.tools.batch_tools import get_max_mcp_wait_seconds
+
+    mcp_cap = get_max_mcp_wait_seconds()
+    wait_clamped_to: int | None = None
+    if mcp_cap > 0 and eff_timeout > mcp_cap:
+        eff_timeout = mcp_cap
+        wait_clamped_to = mcp_cap
     eff_stall = profile.stall_seconds if stall_seconds is None else int(stall_seconds)
 
     started = time.monotonic()
@@ -1040,9 +1047,14 @@ async def wait_run(
         f"等待 {waited} 秒，查询 {polls} 次（间隔 {poll_seconds} 秒）；最后状态: {status}",
     ]
     if outcome == "timeout":
+        clamp_note = (
+            f"；已按单次安全上限 {wait_clamped_to}s 截断防宿主 -32001 超时"
+            if wait_clamped_to
+            else ""
+        )
         header.append(
             f"run 仍在执行且未被取消（阈值 {profile.tier}: stall={eff_stall}s, "
-            f"timeout={eff_timeout}s; {profile.basis}）。"
+            f"timeout={eff_timeout}s{clamp_note}; {profile.basis}）。"
             f"可再次 wait_run(run_name='{run_name}', until='{until}', "
             f"session_id='{session.session_id}')；不要 sleep 后反复查询。"
         )

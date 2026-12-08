@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 from typing import Any
 
 from mcp.server.mcpserver import Context
@@ -21,6 +22,40 @@ from vivado_mcp.system_telemetry import (
     format_memory_guard_warning,
     get_host_commit_memory,
 )
+
+DEFAULT_MAX_MCP_WAIT_SECONDS = 45
+ENV_MAX_MCP_WAIT_SEC = "OTTER_VIVADO_MAX_MCP_WAIT_SEC"
+
+
+def get_max_mcp_wait_seconds() -> int:
+    """返回单次 MCP 工具调用的安全阻塞等待上限（默认 45s，防止宿主 60s -32001 超时）。
+
+    设为 ``0`` / ``off`` / ``none`` 可显式关闭截断（仍受 1800s 总上限约束）。
+    """
+    raw = os.environ.get(ENV_MAX_MCP_WAIT_SEC, "").strip().lower()
+    if raw in {"0", "off", "none", "false"}:
+        return 0
+    if raw:
+        try:
+            val = int(raw)
+            if val <= 0:
+                return 0
+            return max(5, min(val, 1800))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_MCP_WAIT_SECONDS
+
+
+def _clamp_mcp_wait_slice(requested: int | None) -> tuple[int | None, bool]:
+    """将单次阻塞等待截断至安全 MCP 分片；返回 ``(effective_seconds, was_clamped)``。"""
+    cap = get_max_mcp_wait_seconds()
+    if cap <= 0:
+        return requested, False
+    if requested is None:
+        return cap, True
+    if requested > cap:
+        return cap, True
+    return requested, False
 
 
 def _registry(ctx: Context | None) -> BatchJobRegistry:
@@ -108,11 +143,12 @@ async def run_batch_tcl(
     ``get_batch_job``（单次 <=45s）。"""
     try:
         cw_limit = max(0, min(int(max_cw_items), 50))
-        wait_limit = (
+        requested_wait = (
             None
             if timeout_seconds is None
             else max(1, min(int(timeout_seconds), 1800))
         )
+        wait_limit, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
         registry = _registry(ctx)
         job = await registry.start_batch_tcl(
             tcl_file=tcl_file,
@@ -143,6 +179,16 @@ async def run_batch_tcl(
         _apply_watch_info(summary, watch_info)
         if summary.get("status") == "running":
             summary["console_hint"] = _console_hint(ctx)
+            if timed_out:
+                summary["still_running"] = True
+                slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+                if wait_clamped:
+                    summary["wait_clamped_to"] = slice_sec
+                summary["next_poll_hint"] = (
+                    f"任务仍在后台运行（未取消）；单次等待上限 {slice_sec}s 防宿主 60s "
+                    f"MCP -32001 超时，请调用 get_batch_job(job_id='{job.job_id}', "
+                    f"wait_seconds={slice_sec}) 续等。"
+                )
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -174,11 +220,12 @@ async def run_ooc_synth(
 ) -> str:
     """独立 Out-of-Context 综合（无需 .xpr），支持命名 profile 与自适应心跳早醒，返回紧凑摘要。"""
     try:
-        wait_limit = (
+        requested_wait = (
             None
             if timeout_seconds is None
             else max(1, min(int(timeout_seconds), 1800))
         )
+        wait_limit, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
         registry = _registry(ctx)
         job = await registry.start_ooc_synth(
             top=top,
@@ -212,6 +259,16 @@ async def run_ooc_synth(
         _apply_watch_info(summary, watch_info)
         if summary.get("status") == "running":
             summary["console_hint"] = _console_hint(ctx)
+            if timed_out:
+                summary["still_running"] = True
+                slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+                if wait_clamped:
+                    summary["wait_clamped_to"] = slice_sec
+                summary["next_poll_hint"] = (
+                    f"OOC 综合仍在后台运行（未取消）；单次等待上限 {slice_sec}s 防宿主 60s "
+                    f"MCP -32001 超时，请调用 get_batch_job(job_id='{job.job_id}', "
+                    f"wait_seconds={slice_sec}) 续等。"
+                )
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -261,11 +318,15 @@ async def get_batch_job(
         jid = str(job_id).strip()
         timed_out = False
         wait_limit = 0
+        wait_clamped = False
         watch_info: dict[str, Any] | None = None
         if cancel:
             job = await registry.cancel_job(jid)
         else:
-            wait_limit = max(0, min(int(wait_seconds), 1800))
+            requested_wait = max(0, min(int(wait_seconds), 1800))
+            if requested_wait > 0:
+                clamped_val, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
+                wait_limit = clamped_val if clamped_val is not None else requested_wait
             if wait_limit > 0:
                 job, timed_out, watch_info = await registry.wait_job_ex(
                     jid,
@@ -292,6 +353,15 @@ async def get_batch_job(
             include_log_tail=tail_limit > 0,
         )
         _apply_watch_info(summary, watch_info, always_include_profile=wait_limit > 0)
+        if timed_out and summary.get("status") == "running":
+            summary["still_running"] = True
+            slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+            if wait_clamped:
+                summary["wait_clamped_to"] = slice_sec
+            summary["next_poll_hint"] = (
+                f"任务仍在后台运行（未取消）；请继续调用 get_batch_job("
+                f"job_id='{jid}', wait_seconds={slice_sec}) 分段续等。"
+            )
         if tail_limit == 0:
             summary.pop("log_tail", None)
         elif "log_tail" not in summary:

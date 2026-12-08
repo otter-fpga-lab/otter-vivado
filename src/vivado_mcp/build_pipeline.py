@@ -780,7 +780,8 @@ def compute_build_pipeline(
             synth_detail = "未运行"
 
         impl_el = (impl_info or {}).get("elapsed_sec")
-        wns = (item.get("timing") or {}).get("wns_ns")
+        t_obj = item.get("timing") or {}
+        wns = t_obj.get("wns") if t_obj.get("wns") is not None else t_obj.get("wns_ns")
         if impl_disp == "active":
             i_lbl = dict(_IMPL_SUBSTEP_LABELS).get(impl_active_step, "实现中")
             i_done_n = len(impl_done_steps)
@@ -844,6 +845,7 @@ def compute_build_pipeline(
                     "state": impl_disp,
                     "detail": impl_detail,
                     "elapsed_sec": impl_el,
+                    "wns": wns,
                     "wns_ns": wns,
                     "errors": int((impl_info or {}).get("errors") or 0),
                     "cw": int((impl_info or {}).get("cw") or 0),
@@ -1067,6 +1069,17 @@ def compute_build_pipeline(
             failed_log_path=failed_log_path,
         )
 
+        # Compute true build elapsed from synth_1 + impl_1 when available
+        # (prevents 9-hour GUI session uptime from masquerading as build duration!)
+        build_el_parts = [
+            float(v)
+            for v in (synth_el, impl_el)
+            if isinstance(v, (int, float)) and v >= 0
+        ]
+        build_elapsed_sec: float | None = (
+            round(sum(build_el_parts), 1) if build_el_parts else None
+        )
+
         return {
             "scope": "project",
             "status": norm_status,
@@ -1075,6 +1088,7 @@ def compute_build_pipeline(
             "active_stage_id": active_stage_id,
             "progress_pct": progress_pct,
             "synth_only_intent": synth_only,
+            "build_elapsed_sec": build_elapsed_sec,
             "stages": stages,
             "active_substeps": active_substeps,
             "active_subphase": active_subphase,

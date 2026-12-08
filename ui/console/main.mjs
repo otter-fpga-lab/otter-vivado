@@ -1,4 +1,135 @@
-import { App } from "@modelcontextprotocol/ext-apps";
+class McpAppBridge {
+  constructor(appInfo, appCapabilities = {}) {
+    this._appInfo = appInfo;
+    this._appCapabilities = appCapabilities;
+    this._hostCapabilities = {};
+    this._hostContext = null;
+    this._nextId = 1;
+    this._pending = new Map();
+    this._connected = false;
+    this._resizeObserver = null;
+    this.ontoolinput = null;
+    this.ontoolresult = null;
+    this.ontoolcancelled = null;
+    this.onhostcontextchanged = null;
+    this._onMessage = (ev) => this._handleMessage(ev);
+  }
+
+  _handleMessage(ev) {
+    if (ev.source !== window.parent) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id !== undefined && msg.method) {
+      if (msg.method === "ping") {
+        window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      }
+      return;
+    }
+
+    if (msg.id !== undefined) {
+      const slot = this._pending.get(msg.id);
+      if (!slot) return;
+      this._pending.delete(msg.id);
+      if (msg.error) {
+        slot.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      } else {
+        slot.resolve(msg.result);
+      }
+      return;
+    }
+
+    const params = msg.params || {};
+    if (msg.method === "ui/notifications/tool-input") {
+      this.ontoolinput?.(params);
+    } else if (msg.method === "ui/notifications/tool-result") {
+      this.ontoolresult?.(params);
+    } else if (msg.method === "ui/notifications/tool-cancelled") {
+      this.ontoolcancelled?.(params);
+    } else if (msg.method === "ui/notifications/host-context-changed") {
+      this._hostContext = { ...(this._hostContext || {}), ...params };
+      this.onhostcontextchanged?.(params);
+    }
+  }
+
+  _request(method, params) {
+    const id = this._nextId++;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    });
+  }
+
+  _notify(method, params = {}) {
+    window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+  }
+
+  async connect() {
+    if (this._connected) return;
+    window.addEventListener("message", this._onMessage);
+    try {
+      const res = await this._request("ui/initialize", {
+        appInfo: this._appInfo,
+        appCapabilities: this._appCapabilities,
+        protocolVersion: "2026-01-26",
+      });
+      this._hostCapabilities = res?.hostCapabilities || {};
+      this._hostContext = res?.hostContext || null;
+      this._notify("ui/notifications/initialized", {});
+      this._connected = true;
+      if (typeof ResizeObserver === "function") {
+        let queued = false;
+        let lastW = 0;
+        let lastH = 0;
+        const sendSize = () => {
+          if (queued) return;
+          queued = true;
+          requestAnimationFrame(() => {
+            queued = false;
+            const w = Math.ceil(window.innerWidth);
+            const h = Math.ceil(document.documentElement.scrollHeight);
+            if (w !== lastW || h !== lastH) {
+              lastW = w;
+              lastH = h;
+              this._notify("ui/notifications/size-changed", { width: w, height: h });
+            }
+          });
+        };
+        sendSize();
+        this._resizeObserver = new ResizeObserver(sendSize);
+        this._resizeObserver.observe(document.documentElement);
+        if (document.body) this._resizeObserver.observe(document.body);
+      }
+    } catch (err) {
+      window.removeEventListener("message", this._onMessage);
+      throw err;
+    }
+  }
+
+  getHostCapabilities() {
+    return this._hostCapabilities;
+  }
+
+  getHostContext() {
+    return this._hostContext;
+  }
+
+  callServerTool(params) {
+    return this._request("tools/call", params);
+  }
+
+  openLink(params) {
+    return this._request("ui/open-link", params);
+  }
+
+  updateModelContext(params) {
+    return this._request("ui/update-model-context", params);
+  }
+
+  sendMessage(params) {
+    return this._request("ui/message", params);
+  }
+}
 
 const THEMES = [
   { id: "macos", name: "macOS 深色", source: "Apple HIG 系统色" },
@@ -52,7 +183,7 @@ const WATCH_ALERT_TONES = {
   silent_exit: "crit",
 };
 
-const app = new App({ name: "Vivado Console", version: "2.0.0" }, {});
+const app = new McpAppBridge({ name: "Vivado Console", version: "2.1.0" }, {});
 
 const ui = {
   state: null,
@@ -62,6 +193,7 @@ const ui = {
   manualTheme: false,
   themeMenuOpen: false,
   selectedUid: "",
+  selectedRunByProj: {}, // projCardUid -> member item uid
   pendingScrollSelection: false,
   lastSelectionSeq: 0,
   activeTab: "overview", // overview | diagnostics | reports | sessions
@@ -553,6 +685,17 @@ function buildItems(state) {
       project: run.project || "",
       version: run.version || "",
       elapsedText: run.elapsed || "—",
+      buildElapsedSec:
+        typeof mon.pipeline?.build_elapsed_sec === "number" ? mon.pipeline.build_elapsed_sec : null,
+      buildElapsedText:
+        typeof mon.pipeline?.build_elapsed_sec === "number"
+          ? fmtEtaDur(mon.pipeline.build_elapsed_sec)
+          : run.elapsed || "—",
+      sessionUptimeSec: null,
+      toolMeta: mon.tool_meta || null,
+      jobRole: "full_build",
+      scriptLabel: mon.run_name || "run",
+      startedAt: Date.now() / 1000,
       progressPct: typeof run.progress_percent === "number" ? run.progress_percent : null,
       eta: mon.eta || run.eta || null,
       pipeline: mon.pipeline || null,
@@ -574,6 +717,7 @@ function buildItems(state) {
       currentPhase: run.current_phase || "",
       logTail: normalizeLogLines(run.tail),
       outputDir: run.directory || "",
+      runsDir: run.directory || "",
       logPath: run.log_path || "",
       xprPath: run.project_file || "",
       monitorUrl: mon.url || mon.local_url || mon.view_url || "",
@@ -634,6 +778,23 @@ function buildItems(state) {
         ? rr.phases.map((p) => ({ line: p.lineno ?? p.line ?? 0, text: p.text || "" }))
         : inferPhasesFromTail(logTail, rr.phase || "");
 
+    const buildElSec =
+      typeof rr.build_elapsed_sec === "number" && Number.isFinite(rr.build_elapsed_sec)
+        ? rr.build_elapsed_sec
+        : typeof rr.pipeline?.build_elapsed_sec === "number" && Number.isFinite(rr.pipeline.build_elapsed_sec)
+          ? rr.pipeline.build_elapsed_sec
+          : null;
+    const sessUpSec =
+      typeof rr.session_uptime_sec === "number" && Number.isFinite(rr.session_uptime_sec)
+        ? rr.session_uptime_sec
+        : null;
+    const realElapsedText =
+      buildElSec !== null
+        ? fmtEtaDur(buildElSec)
+        : typeof rr.elapsed_sec === "number" && Number.isFinite(rr.elapsed_sec)
+          ? fmtDuration(rr.elapsed_sec)
+          : "—";
+
     items.push({
       uid,
       category: "run_monitor",
@@ -655,18 +816,22 @@ function buildItems(state) {
       part: rr.part || "",
       project: rr.project_name || "",
       version: rr.vivado_version || "",
-      elapsedText:
-        typeof rr.elapsed_sec === "number" && Number.isFinite(rr.elapsed_sec)
-          ? fmtDuration(rr.elapsed_sec)
-          : rr.updated_at
-            ? fmtTime(rr.updated_at)
-            : "—",
+      toolMeta: rr.tool_meta || null,
+      jobRole: "session",
+      scriptLabel: `${rr.mode || "GUI"} 会话`,
+      elapsedText: realElapsedText,
+      buildElapsedSec: buildElSec,
+      buildElapsedText: buildElSec !== null ? fmtEtaDur(buildElSec) : realElapsedText,
+      sessionUptimeSec: sessUpSec,
+      startedAt: rr.updated_at || rr.started_at || 0,
       progressPct:
         typeof rr.progress === "number" && Number.isFinite(rr.progress) ? rr.progress : null,
       eta: rr.eta || null,
       pipeline: rr.pipeline || null,
       timing,
       utilization,
+      pblockUtilization: rr.pblock_utilization || null,
+      pblockUtilizationSource: rr.pblock_utilization_source || "",
       diagnostics,
       reports: (rr.reports || []).map((r) => ({
         name: r.name || basename(r.path),
@@ -679,7 +844,8 @@ function buildItems(state) {
       phases,
       currentPhase: rr.phase || "",
       logTail,
-      outputDir: rr.run_dir || "",
+      outputDir: rr.run_dir || rr.runs_dir || "",
+      runsDir: rr.runs_dir || rr.run_dir || "",
       logPath: rr.log_path || "",
       xprPath: rr.xpr_path || "",
       monitorUrl: rr.monitor_url || "",
@@ -692,12 +858,17 @@ function buildItems(state) {
   for (const job of state.batch_jobs || []) {
     const isOoc = job.kind === "ooc_synth";
     const isLocalOwner = job.is_local_owner !== false;
+    const role = job.job_role || (isOoc ? "ooc_synth" : "full_build");
+    const scriptLabel = job.script_label || basename(job.tcl_path) || (isOoc ? "OOC 综合" : "Batch Tcl");
+    const pipeBuildEl =
+      typeof job.pipeline?.build_elapsed_sec === "number" ? job.pipeline.build_elapsed_sec : null;
+    const bestEl = typeof job.elapsed_sec === "number" ? job.elapsed_sec : pipeBuildEl;
     items.push({
       uid: `job:${job.job_id}`,
       jobId: job.job_id,
       category: "batch_job",
       categoryLabel: "Batch / OOC",
-      kindBadge: isOoc ? "OOC 综合" : "Batch Tcl",
+      kindBadge: isOoc ? "OOC 综合" : role === "aux_script" ? "辅助脚本" : "工程构建",
       clientSource: job.client || (isLocalOwner ? localClient : "外部"),
       isLocalOwner,
       isRemote: !isLocalOwner,
@@ -710,7 +881,14 @@ function buildItems(state) {
       part: job.part || "",
       project: job.project || "",
       version: job.vivado_version || "",
+      toolMeta: job.tool_meta || null,
+      jobRole: role,
+      scriptLabel,
       elapsedText: fmtDuration(job.elapsed_sec),
+      buildElapsedSec: bestEl,
+      buildElapsedText: bestEl !== null ? fmtDuration(bestEl) : fmtDuration(job.elapsed_sec),
+      sessionUptimeSec: null,
+      startedAt: job.started_at || job.finished_at || 0,
       progressPct: null,
       eta: job.eta || null,
       pipeline: job.pipeline || null,
@@ -738,6 +916,8 @@ function buildItems(state) {
 
   for (const insp of state.inspected_targets || []) {
     const kindLabel = insp.kind === "xpr_project" ? "离线 .xpr" : insp.kind === "runs_dir" ? "离线 .runs" : "离线目录";
+    const pipeBuildEl =
+      typeof insp.pipeline?.build_elapsed_sec === "number" ? insp.pipeline.build_elapsed_sec : null;
     items.push({
       uid: `inspected:${insp.target_path}`,
       targetPath: insp.target_path,
@@ -752,7 +932,14 @@ function buildItems(state) {
       part: insp.part || "",
       project: insp.project || "",
       version: insp.vivado_version || "",
-      elapsedText: insp.inspected_at ? fmtTime(insp.inspected_at) : "—",
+      toolMeta: insp.tool_meta || null,
+      jobRole: "inspected",
+      scriptLabel: kindLabel,
+      elapsedText: pipeBuildEl !== null ? fmtEtaDur(pipeBuildEl) : insp.inspected_at ? fmtTime(insp.inspected_at) : "—",
+      buildElapsedSec: pipeBuildEl,
+      buildElapsedText: pipeBuildEl !== null ? fmtEtaDur(pipeBuildEl) : "—",
+      sessionUptimeSec: null,
+      startedAt: insp.inspected_at || 0,
       progressPct: null,
       eta: insp.eta || null,
       pipeline: insp.pipeline || null,
@@ -766,6 +953,7 @@ function buildItems(state) {
       currentPhase: insp.current_phase || "",
       logTail: normalizeLogLines(insp.log_tail),
       outputDir: insp.output_dir || "",
+      runsDir: insp.output_dir || "",
       logPath: insp.log_path || "",
       xprPath: insp.xpr_path || "",
       runs: insp.runs || [],
@@ -815,17 +1003,248 @@ function buildItems(state) {
   return items;
 }
 
-function updateSummaryAndStatus(items) {
+function parentDirOf(pathStr) {
+  if (!pathStr) return "";
+  const clean = String(pathStr).replace(/\\/g, "/").replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx > 0 ? clean.slice(0, idx) : "";
+}
+
+function deriveProjectKey(item) {
+  if (!item || item.category === "debug_session") return "";
+  if (item.category === "batch_job" && item.raw?.kind === "ooc_synth" && !item.xprPath && !item.runsDir) {
+    return "";
+  }
+  if (item.xprPath) return `xpr:${normPathKey(item.xprPath)}`;
+  if (item.runsDir) {
+    const rdNorm = normPathKey(item.runsDir);
+    const m = rdNorm.match(/^(.+)\.runs(?:\/[^/]+)?$/);
+    if (m) return `xpr:${m[1]}.xpr`;
+  }
+  if (item.project) return `name:${String(item.project).trim().toLowerCase()}`;
+  return "";
+}
+
+function findProjectContext(xprPath, runsDir, state) {
+  const map = state?.project_contexts;
+  if (!map || typeof map !== "object") return null;
+  if (xprPath) {
+    const k = normPathKey(parentDirOf(xprPath));
+    if (k && map[k]) return map[k];
+  }
+  if (runsDir) {
+    const clean = String(runsDir).replace(/\\/g, "/").replace(/\/+$/, "");
+    const idx = clean.toLowerCase().indexOf(".runs");
+    const runsBase = idx > 0 ? clean.slice(0, idx + 5) : clean;
+    const k = normPathKey(parentDirOf(runsBase));
+    if (k && map[k]) return map[k];
+  }
+  return null;
+}
+
+function hasAnyUtil(u) {
+  return Boolean(u && (u.lut || u.ff || u.bram || u.dsp || u.uram));
+}
+
+function buildWorkbenchCards(rawItems, state) {
+  const projMap = new Map();
+  const standaloneCards = [];
+
+  for (const item of rawItems) {
+    if (item.category === "debug_session") {
+      standaloneCards.push({
+        uid: item.uid,
+        cardGroup: "debug",
+        title: item.title,
+        subtitle: item.subtitle,
+        status: item.status,
+        clientSource: item.clientSource,
+        part: item.part,
+        top: item.top,
+        project: item.project,
+        version: item.version,
+        toolMeta: item.toolMeta || null,
+        timing: item.timing,
+        eta: item.eta,
+        pipeline: item.pipeline,
+        elapsedText: item.elapsedText,
+        badgeText: "",
+        guiLive: false,
+        members: [item],
+        primaryItem: item,
+        projectGroup: null,
+      });
+      continue;
+    }
+
+    const pkey = deriveProjectKey(item);
+    if (!pkey) {
+      const isOoc = item.category === "batch_job" && item.raw?.kind === "ooc_synth";
+      standaloneCards.push({
+        uid: item.uid,
+        cardGroup: isOoc ? "ooc" : item.category === "inspected" ? "inspected" : "ooc",
+        title: item.title,
+        subtitle: `${item.toolMeta?.display || (item.version ? `Vivado ${item.version}` : "")}${item.part ? ` · ${item.part}` : ""}`.replace(/^ · /, "") || item.subtitle,
+        status: item.status,
+        clientSource: item.clientSource,
+        part: item.part,
+        top: item.top,
+        project: item.project,
+        version: item.version,
+        toolMeta: item.toolMeta || null,
+        timing: item.timing,
+        eta: item.eta,
+        pipeline: item.pipeline,
+        elapsedText: item.buildElapsedText || item.elapsedText,
+        badgeText: isOoc ? "OOC" : item.kindBadge || "",
+        guiLive: false,
+        members: [item],
+        primaryItem: item,
+        projectGroup: null,
+      });
+      continue;
+    }
+
+    if (!projMap.has(pkey)) {
+      projMap.set(pkey, []);
+    }
+    projMap.get(pkey).push(item);
+  }
+
+  const projectCards = [];
+  for (const [pkey, members] of projMap.entries()) {
+    const sorted = [...members].sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+    const fullBuilds = sorted.filter((m) => m.category === "batch_job" && m.jobRole !== "aux_script");
+    const auxScripts = sorted.filter((m) => m.category === "batch_job" && m.jobRole === "aux_script");
+    const liveSessions = sorted.filter((m) => m.category === "run_monitor");
+    const liveSession = liveSessions.find((m) => m.alive) || liveSessions[0] || null;
+    const inspectedItem = sorted.find((m) => m.category === "inspected") || null;
+
+    // Effective Primary View: running > latest full_build > liveSession > inspected > latest aux
+    const runningItem = sorted.find((m) => statusBucket(m.status) === "running") || null;
+    const primaryItem =
+      runningItem ||
+      fullBuilds[0] ||
+      liveSession ||
+      inspectedItem ||
+      auxScripts[0] ||
+      sorted[0];
+
+    // Merge best project-level metadata across all members
+    const bestProj =
+      sorted.find((m) => m.project)?.project ||
+      basename(sorted.find((m) => m.xprPath)?.xprPath).replace(/\.xpr$/i, "") ||
+      primaryItem.title;
+    const bestTop = primaryItem.top || sorted.find((m) => m.top)?.top || "";
+    const bestPart = primaryItem.part || sorted.find((m) => m.part)?.part || "";
+    const bestVer = primaryItem.version || sorted.find((m) => m.version)?.version || "";
+    const bestToolMeta =
+      sorted.find((m) => m.toolMeta?.version && m.toolMeta?.family)?.toolMeta ||
+      sorted.find((m) => m.toolMeta?.version)?.toolMeta ||
+      primaryItem.toolMeta ||
+      sorted.find((m) => m.toolMeta)?.toolMeta ||
+      null;
+    const bestXpr = sorted.find((m) => m.xprPath)?.xprPath || "";
+    const bestRuns = sorted.find((m) => m.runsDir)?.runsDir || "";
+    const bestClient = primaryItem.clientSource || sorted.find((m) => m.clientSource)?.clientSource || "";
+    const projectContext = findProjectContext(bestXpr, bestRuns, state);
+
+    const toolDisp = bestToolMeta?.display || (bestVer ? `Vivado ${bestVer}` : "Vivado");
+    const subParts = [toolDisp, bestPart || bestTop].filter(Boolean);
+    const guiLive = Boolean(liveSession && liveSession.alive);
+    const badgeParts = [];
+    if (guiLive) badgeParts.push("GUI");
+    if (fullBuilds.length > 0) badgeParts.push(`${fullBuilds.length}构建`);
+    else if (auxScripts.length > 0) badgeParts.push(`${auxScripts.length}脚本`);
+
+    const projUid = `proj:${pkey}`;
+    projectCards.push({
+      uid: projUid,
+      cardGroup: "project",
+      title: bestProj,
+      subtitle: subParts.join(" · ") || primaryItem.subtitle,
+      status: primaryItem.status,
+      clientSource: bestClient,
+      part: bestPart,
+      top: bestTop,
+      project: bestProj,
+      version: bestVer,
+      toolMeta: bestToolMeta,
+      xprPath: bestXpr,
+      runsDir: bestRuns,
+      timing: primaryItem.timing,
+      eta: primaryItem.eta,
+      pipeline: primaryItem.pipeline,
+      elapsedText: primaryItem.buildElapsedText || primaryItem.elapsedText || "—",
+      badgeText: badgeParts.join(" · "),
+      guiLive,
+      members: sorted,
+      primaryItem,
+      projectGroup: {
+        projUid,
+        projectName: bestProj,
+        top: bestTop,
+        part: bestPart,
+        version: bestVer,
+        toolMeta: bestToolMeta,
+        xprPath: bestXpr,
+        runsDir: bestRuns,
+        fullBuilds,
+        auxScripts,
+        liveSession,
+        inspectedItem,
+        projectContext,
+        primaryRunUid: primaryItem.uid,
+      },
+    });
+  }
+
+  return [...projectCards, ...standaloneCards];
+}
+
+function resolveCardItem(card) {
+  if (!card) return null;
+  const pg = card.projectGroup;
+  if (!pg) {
+    return {
+      ...card.primaryItem,
+      _cardUid: card.uid,
+      _projectGroup: null,
+    };
+  }
+  const chosenUid = ui.selectedRunByProj[card.uid];
+  const base =
+    (chosenUid && card.members.find((m) => m.uid === chosenUid)) || card.primaryItem;
+  const sessionUptimeSec =
+    base.sessionUptimeSec ?? (pg.liveSession?.alive ? pg.liveSession.sessionUptimeSec : null);
+  return {
+    ...base,
+    title: pg.projectName || base.title,
+    project: base.project || pg.projectName,
+    top: base.top || pg.top,
+    part: base.part || pg.part,
+    version: base.version || pg.version,
+    toolMeta: (base.toolMeta?.version ? base.toolMeta : pg.toolMeta) || base.toolMeta,
+    xprPath: base.xprPath || pg.xprPath,
+    runsDir: base.runsDir || pg.runsDir,
+    sessionUptimeSec,
+    _cardUid: card.uid,
+    _activeRunUid: base.uid,
+    _projectGroup: pg,
+  };
+}
+
+function updateSummaryAndStatus(cards) {
   let running = 0;
   let completed = 0;
   let failed = 0;
-  for (const item of items) {
-    const b = statusBucket(item.status);
+  for (const card of cards) {
+    const b = statusBucket(card.status);
     if (b === "running") running += 1;
     else if (b === "completed") completed += 1;
     else if (b === "failed") failed += 1;
   }
-  byId("cnt-all").textContent = String(items.length);
+  byId("cnt-all").textContent = String(cards.length);
   byId("cnt-running").textContent = String(running);
   byId("cnt-completed").textContent = String(completed);
   byId("cnt-failed").textContent = String(failed);
@@ -834,7 +1253,7 @@ function updateSummaryAndStatus(items) {
     chip.dataset.active = ui.statusFilter === chip.dataset.filter ? "true" : "false";
   }
 
-  renderClientFilters(items);
+  renderClientFilters(cards);
 
   const finishedBatchCount = (ui.state?.batch_jobs || []).filter((j) => j.status !== "running").length;
   const footerActs = byId("sidebar-footer-actions");
@@ -846,7 +1265,7 @@ function updateSummaryAndStatus(items) {
 
   renderLocalWebStatus();
   renderBackendReloadPill();
-  updateDynamicIsland(items, { running, completed, failed, installsCount });
+  updateDynamicIsland(cards, { running, completed, failed, installsCount });
 }
 
 function renderBackendReloadPill() {
@@ -1268,15 +1687,15 @@ function renderRail(items) {
   }
 
   const groupOrder = [
-    ["run_monitor", "工程构建"],
-    ["batch_job", "Batch / OOC"],
-    ["inspected", "离线目录"],
-    ["debug_session", "硬件调试 / ILA"],
+    ["project", "我的工程"],
+    ["ooc", "单模块评估 (OOC)"],
+    ["inspected", "离线检视"],
+    ["debug", "硬件调试 / ILA"],
   ];
 
   const html = [];
-  for (const [cat, label] of groupOrder) {
-    const groupItems = filtered.filter((i) => i.category === cat);
+  for (const [grp, label] of groupOrder) {
+    const groupItems = filtered.filter((i) => i.cardGroup === grp);
     if (!groupItems.length) continue;
     html.push(`<div class="rail-group">`);
     html.push(`<div class="rail-group-title"><span>${escapeHtml(label)}</span><span>${groupItems.length}</span></div>`);
@@ -1324,6 +1743,9 @@ function renderRail(items) {
           ? `${STATUS_LABELS[sLower]} · ${item.subtitle}`
           : item.subtitle;
       const clientPill = renderClientPill(item.clientSource);
+      const countBadge = item.badgeText
+        ? `<span class="nav-card-badge"${item.guiLive ? ' data-live="true"' : ""}>${escapeHtml(item.badgeText)}</span>`
+        : "";
       const barPct =
         isRunning && typeof pipe?.progress_pct === "number"
           ? pipe.progress_pct
@@ -1345,6 +1767,7 @@ function renderRail(items) {
           </div>
           <div class="nav-card-meta">
             ${clientPill}
+            ${countBadge}
             <span class="nav-card-sub">${escapeHtml(subText)}</span>
             <span>${escapeHtml(item.elapsedText)}</span>
           </div>
@@ -1487,14 +1910,20 @@ function renderPaneBar(item) {
     }
   }
   if (metaEl) {
-    const parts = [item.kindBadge];
-    if (item.version) parts.push(`Vivado ${item.version}`);
+    const tm = item.toolMeta;
+    const toolLabel = tm?.display || (item.version ? `Vivado ${item.version}` : "");
+    const parts = [toolLabel, tm?.family || "", item.part || ""];
     if (item.timing?.stage && item.timing.stage !== "unknown") parts.push(item.timing.stage);
-    metaEl.textContent = parts.filter(Boolean).join(" · ");
+    metaEl.textContent = parts.filter(Boolean).join(" · ") || item.kindBadge || "";
   }
 
   const canCancel = item.category === "batch_job" && item.status === "running";
   const canRemove = item.category === "inspected";
+  const openDirTarget =
+    item._projectGroup?.projectContext?.project_root ||
+    (item.xprPath ? parentDirOf(item.xprPath) : "") ||
+    item.outputDir ||
+    "";
   const copyTarget = item.xprPath || item.outputDir || item.logPath || item.targetPath || "";
   const isMcp = ui.transportMode === "mcp";
   const canSendMsg = isMcp && Boolean(ui.hostCaps?.message);
@@ -1504,6 +1933,7 @@ function renderPaneBar(item) {
     actsEl.innerHTML = `
       ${canCancel ? `<button type="button" class="btn destructive" id="hero-cancel-btn">取消任务</button>` : ""}
       ${canRemove ? `<button type="button" class="btn" id="hero-remove-btn">移除</button>` : ""}
+      ${openDirTarget ? `<button type="button" class="btn" id="hero-open-dir-btn">打开目录</button>` : ""}
       ${copyTarget ? `<button type="button" class="btn" id="hero-copy-btn">复制路径</button>` : ""}
       ${canUpdateCtx ? `<button type="button" class="btn" id="hero-ctx-btn" title="附加上下文给下次对话">附加上下文</button>` : ""}
       ${canSendMsg ? `<button type="button" class="btn primary" id="hero-ask-btn">发到对话</button>` : ""}
@@ -1515,6 +1945,9 @@ function renderPaneBar(item) {
   }
   if (canRemove) {
     byId("hero-remove-btn")?.addEventListener("click", () => handleRemoveInspected(item.targetPath));
+  }
+  if (openDirTarget) {
+    byId("hero-open-dir-btn")?.addEventListener("click", () => handleOpenFolder(openDirTarget));
   }
   if (copyTarget) {
     byId("hero-copy-btn")?.addEventListener("click", () => copyText(copyTarget));
@@ -1836,7 +2269,7 @@ function renderPipelineSection(item) {
             </div>
             <div class="pipe-head-right mono">
               ${pctBadge}
-              <span>耗时 ${escapeHtml(item.elapsedText || "—")}</span>
+              <span>构建耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>
             </div>
           </div>
           ${stepperHtml}
@@ -1844,6 +2277,230 @@ function renderPipelineSection(item) {
           ${probHtml}
           ${runsHtml}
         </div>
+      </div>
+    </div>`;
+}
+
+function renderNameplate(item) {
+  const tm = item.toolMeta || {};
+  const isFmsh = tm.vendor === "Fudan Micro";
+  const vendorKey = isFmsh ? "fmsh" : "amd";
+  const toolText = tm.display || (item.version ? `Vivado ${item.version}` : "Vivado");
+  const vendorPrefix = isFmsh ? "复旦微 · " : "";
+  const chips = [
+    `<span class="np-pill" data-vendor="${vendorKey}">${escapeHtml(vendorPrefix + toolText)}</span>`,
+  ];
+  if (tm.family) chips.push(`<span class="np-pill">${escapeHtml(tm.family)}</span>`);
+  if (item.part) chips.push(`<span class="np-pill mono">${escapeHtml(item.part)}</span>`);
+  if (item.top) chips.push(`<span class="np-pill mono">顶层 ${escapeHtml(item.top)}</span>`);
+  if (item.buildElapsedText && item.buildElapsedText !== "—") {
+    chips.push(`<span class="np-pill mono">构建 ${escapeHtml(item.buildElapsedText)}</span>`);
+  }
+  if (typeof item.sessionUptimeSec === "number" && item.sessionUptimeSec > 0) {
+    chips.push(
+      `<span class="np-pill mono" data-tone="subtle" title="Vivado GUI 窗口持续打开时长（非单次编译耗时）">GUI 会话 ${escapeHtml(fmtUptime(item.sessionUptimeSec))}</span>`
+    );
+  }
+
+  const pctx = item._projectGroup?.projectContext || null;
+  const vitis = pctx?.sibling_vitis || null;
+  let linksHtml = "";
+  if (vitis) {
+    const styleTag =
+      vitis.style === "unified"
+        ? "Unified"
+        : vitis.style === "classic"
+          ? "Classic"
+          : vitis.style === "standalone_cmake"
+            ? "独立 CMake"
+            : "目录";
+    linksHtml = `
+      <div class="nameplate-links">
+        <button type="button" class="vitis-pill" data-open-vitis="${escapeHtml(vitis.console_url || "http://127.0.0.1:18766/")}" title="打开 Otter Vitis 控制台 (${escapeHtml(vitis.path)})">Vitis (${escapeHtml(styleTag)}) ↗</button>
+        <button type="button" class="btn sm" data-open-folder="${escapeHtml(vitis.path)}" title="打开 Vitis 目录">Vitis 目录</button>
+      </div>`;
+  }
+
+  return `<div class="nameplate"><div class="nameplate-chips">${chips.join("")}</div>${linksHtml}</div>`;
+}
+
+function renderProjectHistorySection(item) {
+  const pg = item._projectGroup;
+  if (!pg) return "";
+  const fullBuilds = pg.fullBuilds || [];
+  const auxScripts = pg.auxScripts || [];
+  const liveSess = pg.liveSession || null;
+  const totalEntries = fullBuilds.length + auxScripts.length + (liveSess ? 1 : 0);
+  if (totalEntries <= 1) return "";
+
+  // WNS convergence trend (chronological oldest -> newest across fullBuilds with valid WNS)
+  const timedBuilds = [...fullBuilds]
+    .filter((b) => b.timing?.parse_status === "ok" && typeof b.timing.wns === "number")
+    .reverse()
+    .slice(-8);
+
+  let trendHtml = "";
+  if (timedBuilds.length >= 2) {
+    const chainHtml = timedBuilds
+      .map((b, idx) => {
+        const active = b.uid === item._activeRunUid ? "true" : "false";
+        const met = b.timing.met ? "true" : "false";
+        const arrow = idx > 0 ? `<span class="trend-arrow">→</span>` : "";
+        return `${arrow}<button type="button" class="trend-pt" data-select-run="${escapeHtml(b.uid)}" data-met="${met}" data-active="${active}" title="${escapeHtml(`${b.scriptLabel} · ${fmtTime(b.startedAt)} · ${b.elapsedText}`)}">${escapeHtml(fmtSlack(b.timing.wns))} ns</button>`;
+      })
+      .join("");
+
+    // Delta vs previous timed build relative to current (or latest)
+    const curIdx = timedBuilds.findIndex((b) => b.uid === item._activeRunUid);
+    const refIdx = curIdx >= 1 ? curIdx : timedBuilds.length - 1;
+    const curB = timedBuilds[refIdx];
+    const prevB = refIdx >= 1 ? timedBuilds[refIdx - 1] : null;
+    const deltas = [];
+    if (curB && prevB) {
+      const dw = curB.timing.wns - prevB.timing.wns;
+      const wTone = dw > 0.0005 ? "good" : dw < -0.0005 ? "bad" : "";
+      deltas.push(
+        `<span class="delta-chip"${wTone ? ` data-tone="${wTone}"` : ""}>ΔWNS ${dw >= 0 ? "+" : ""}${dw.toFixed(3)} ns</span>`
+      );
+      for (const [k, lbl] of [
+        ["lut", "LUT"],
+        ["bram", "BRAM"],
+        ["dsp", "DSP"],
+      ]) {
+        const a = curB.utilization?.[k];
+        const p = prevB.utilization?.[k];
+        if (a && p && typeof a.used === "number" && typeof p.used === "number") {
+          const d = a.used - p.used;
+          if (d !== 0) {
+            deltas.push(`<span class="delta-chip">Δ${lbl} ${d > 0 ? "+" : ""}${d}</span>`);
+          }
+        }
+      }
+    }
+    trendHtml = `
+      <div class="trend-row">
+        <div class="trend-chain" aria-label="时序收敛轨迹"><span class="muted">收敛轨迹</span>${chainHtml}</div>
+        ${deltas.length ? `<div class="delta-strip">${deltas.join("")}</div>` : ""}
+      </div>`;
+  }
+
+  const runBtns = fullBuilds.slice(0, 8).map((b) => {
+    const active = b.uid === item._activeRunUid ? "true" : "false";
+    const led = ledClass(b.status, b.timing);
+    const hasWns = b.timing?.parse_status === "ok" && typeof b.timing.wns === "number";
+    const wnsSpan = hasWns
+      ? `<span class="run-pill-wns" data-met="${b.timing.met ? "true" : "false"}">${escapeHtml(fmtSlack(b.timing.wns))}</span>`
+      : `<span class="muted">${escapeHtml(STATUS_LABELS[b.status] || b.status)}</span>`;
+    return `<button type="button" class="run-pill" data-select-run="${escapeHtml(b.uid)}" data-active="${active}" title="${escapeHtml(`${b.scriptLabel} · ${b.jobId || ""}`)}"><span class="led ${led}"></span><span class="mono">${escapeHtml(fmtTime(b.startedAt))}</span>${wnsSpan}<span class="muted mono">${escapeHtml(b.elapsedText)}</span></button>`;
+  });
+
+  if (liveSess) {
+    const active = liveSess.uid === item._activeRunUid ? "true" : "false";
+    runBtns.push(
+      `<button type="button" class="run-pill" data-select-run="${escapeHtml(liveSess.uid)}" data-active="${active}"><span class="led ${liveSess.alive ? "led-ok" : ""}"></span><span>GUI 实时视图${liveSess.alive ? "" : " (离线)"}</span></button>`
+    );
+  }
+
+  let auxHtml = "";
+  if (auxScripts.length) {
+    const activeInAux = auxScripts.some((a) => a.uid === item._activeRunUid);
+    const auxBtns = auxScripts.slice(0, 12).map((a) => {
+      const active = a.uid === item._activeRunUid ? "true" : "false";
+      const led = ledClass(a.status, a.timing);
+      return `<button type="button" class="run-pill" data-select-run="${escapeHtml(a.uid)}" data-active="${active}" title="${escapeHtml(`${a.scriptLabel} · ${a.status}`)}"><span class="led ${led}"></span><span class="mono">${escapeHtml(a.scriptLabel)}</span><span class="muted mono">${escapeHtml(a.elapsedText)}</span></button>`;
+    });
+    auxHtml = `
+      <details class="aux-det"${activeInAux ? " open" : ""}>
+        <summary>辅助脚本记录 (${auxScripts.length} 条 · IP/BD/VIO 维护脚本，不计入主异常)</summary>
+        <div class="run-pills">${auxBtns.join("")}</div>
+      </details>`;
+  }
+
+  return `
+    <div>
+      <div class="group-head">
+        <span>构建历史与收敛趋势</span>
+        <span class="group-head-sub">完整构建 ${fullBuilds.length} 次${auxScripts.length ? ` · 辅助脚本 ${auxScripts.length} 次` : ""}</span>
+      </div>
+      <div class="group">
+        <div class="hist-card">
+          ${trendHtml}
+          <div class="run-pills">${runBtns.join("")}</div>
+          ${auxHtml}
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderViolatingPathsSection(timing) {
+  const paths = Array.isArray(timing?.violating_paths) ? timing.violating_paths : [];
+  if (!paths.length) return "";
+  const rows = paths
+    .map((p) => {
+      const clk =
+        p.start_clock && p.end_clock
+          ? p.start_clock === p.end_clock
+            ? p.start_clock
+            : `${p.start_clock} → ${p.end_clock}`
+          : p.start_clock || p.end_clock || "—";
+      const delayTxt = `L${p.levels ?? 0} · logic ${Number(p.logic_delay || 0).toFixed(2)} / route ${Number(p.route_delay || 0).toFixed(2)} ns`;
+      return `
+        <tr>
+          <td class="mono"><span class="run-pill-wns" data-met="false">${escapeHtml(fmtSlack(p.slack))}</span></td>
+          <td>
+            <div class="vpath-endpoints">${escapeHtml(p.startpoint || "—")} → ${escapeHtml(p.endpoint || "—")}</div>
+            ${p.advice ? `<div class="vpath-advice">${escapeHtml(p.advice)}</div>` : ""}
+          </td>
+          <td class="mono">${escapeHtml(clk)}</td>
+          <td class="mono">${escapeHtml(delayTxt)}</td>
+          <td><span class="vpath-tag" data-pat="${escapeHtml(p.pattern || "UNKNOWN")}">${escapeHtml(p.pattern || "UNKNOWN")}</span></td>
+        </tr>`;
+    })
+    .join("");
+  return `
+    <div class="group">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Slack (ns)</th><th>最差违例路径（起点 → 终点）</th><th>时钟域</th><th>层级与延迟</th><th>诊断模式</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderArtifactsSection(item) {
+  const pctx = item._projectGroup?.projectContext;
+  const arts = Array.isArray(pctx?.artifacts) ? pctx.artifacts : [];
+  if (!arts.length) return "";
+
+  const rows = arts
+    .map((a) => {
+      const freshLabel = a.stale ? "早于最新 impl_1" : "与最新实现同步";
+      return `
+        <div class="art-row">
+          <div class="art-left">
+            <span class="art-kind" data-kind="${escapeHtml(a.kind)}">${escapeHtml(a.kind)}</span>
+            <span class="mono">${escapeHtml(a.name)}</span>
+            <span class="kind-chip">${escapeHtml(a.location)}</span>
+            <span class="muted mono">${escapeHtml(fmtBytes(a.size))} · ${escapeHtml(fmtTime(a.mtime))}</span>
+            <span class="art-fresh" data-stale="${a.stale ? "true" : "false"}">${escapeHtml(freshLabel)}</span>
+          </div>
+          <div class="art-acts">
+            <button type="button" class="btn sm" data-open-folder="${escapeHtml(a.path)}">定位</button>
+            <button type="button" class="btn sm" data-copy-path="${escapeHtml(a.path)}">复制路径</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  return `
+    <div>
+      <div class="group-head">
+        <span>交付产物 · Artifacts</span>
+        <span class="group-head-sub">${arts.length} 项 (.bit / .ltx / .xsa)</span>
+      </div>
+      <div class="group">
+        <div class="art-list">${rows}</div>
       </div>
     </div>`;
 }
@@ -2063,9 +2720,16 @@ function renderOverview(item) {
       ? `<div class="meta-row"><span class="meta-k">所属工程</span><span class="meta-v">${escapeHtml(item.project)}</span></div>`
       : "";
 
+  const nameplateHtml = renderNameplate(item);
+  const historySection = renderProjectHistorySection(item);
+  const vpathsHtml = renderViolatingPathsSection(t);
+  const artifactsSection = renderArtifactsSection(item);
+
   el.innerHTML = `
     <div class="stack">
       ${errNote}
+      ${nameplateHtml}
+      ${historySection}
       ${pipelineSection}
       ${!pipelineSection ? etaTopSection : ""}
 
@@ -2076,6 +2740,7 @@ function renderOverview(item) {
         </div>
         <div class="timing-strip">${timingHtml}</div>
         <p class="timing-caption">${escapeHtml(timingNote)}</p>
+        ${vpathsHtml}
       </div>
 
       <div>
@@ -2090,6 +2755,8 @@ function renderOverview(item) {
         </div>
       </div>
 
+      ${artifactsSection}
+
       <div>
         <div class="group-head"><span>元数据与路径</span></div>
         <div class="group">
@@ -2098,8 +2765,8 @@ function renderOverview(item) {
           ${projectMetaRow}
           <div class="meta-row"><span class="meta-k">Top 模块</span><span class="meta-v">${escapeHtml(item.top || "—")}</span></div>
           <div class="meta-row"><span class="meta-k">器件 Part</span><span class="meta-v">${escapeHtml(item.part || "—")}</span></div>
-          <div class="meta-row"><span class="meta-k">Vivado 版本</span><span class="meta-v">${escapeHtml(item.version || "—")}</span></div>
-          <div class="meta-row"><span class="meta-k">耗时 / 状态</span><span class="meta-v">${escapeHtml(item.elapsedText)}${typeof item.exitCode === "number" ? ` (rc=${item.exitCode})` : ""}</span></div>
+          <div class="meta-row"><span class="meta-k">工具链版本</span><span class="meta-v">${escapeHtml(item.toolMeta?.display || (item.version ? `Vivado ${item.version}` : "—"))}${item.toolMeta?.family ? ` · ${escapeHtml(item.toolMeta.family)}` : ""}</span></div>
+          <div class="meta-row"><span class="meta-k">构建耗时 / 状态</span><span class="meta-v">${escapeHtml(item.buildElapsedText || item.elapsedText)}${typeof item.exitCode === "number" ? ` (rc=${item.exitCode})` : ""}</span></div>
           <div class="meta-row"><span class="meta-k">输出目录</span><span class="meta-v">${escapeHtml(item.outputDir || "—")}</span></div>
           <div class="meta-row"><span class="meta-k">主日志路径</span><span class="meta-v">${escapeHtml(item.logPath || "—")}</span></div>
           <div class="meta-row"><span class="meta-k">${item.xprPath ? "工程 .xpr" : "Tcl 脚本"}</span><span class="meta-v">${escapeHtml(item.xprPath || item.tclPath || "—")}</span></div>
@@ -2123,6 +2790,33 @@ function renderOverview(item) {
 
   applyProgressWidths(el);
 
+  for (const btn of el.querySelectorAll("[data-select-run]")) {
+    btn.addEventListener("click", () => {
+      const runUid = btn.dataset.selectRun;
+      if (runUid && item._cardUid) {
+        ui.selectedRunByProj[item._cardUid] = runUid;
+        ui.reportPreview = null;
+        ui.reportReqId += 1;
+        ui.reportFilter = "";
+        renderAll();
+      }
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-open-folder]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.openFolder) void handleOpenFolder(btn.dataset.openFolder);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-copy-path]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.copyPath) void copyText(btn.dataset.copyPath);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-open-vitis]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.openVitis) void handleOpenLocalUrl(btn.dataset.openVitis, { isConsole: false });
+    });
+  }
   for (const btn of el.querySelectorAll("[data-open-diag]")) {
     btn.addEventListener("click", () => {
       ui.activeTab = "diagnostics";
@@ -2816,24 +3510,46 @@ function restoreViewportState(snap) {
   }
 }
 
+function selectCardForMemberUid(cards, memberUid) {
+  if (!memberUid) return false;
+  const direct = cards.find((c) => c.uid === memberUid);
+  if (direct) {
+    ui.selectedUid = direct.uid;
+    return true;
+  }
+  const owner = cards.find((c) => (c.members || []).some((m) => m.uid === memberUid));
+  if (owner) {
+    ui.selectedUid = owner.uid;
+    if (owner.projectGroup) {
+      ui.selectedRunByProj[owner.uid] = memberUid;
+    }
+    return true;
+  }
+  return false;
+}
+
 function renderAll() {
   const snap = captureViewportState();
-  const items = buildItems(ui.state);
+  const rawItems = buildItems(ui.state);
+  const cards = buildWorkbenchCards(rawItems, ui.state);
 
-  if (items.length && !items.some((i) => i.uid === ui.selectedUid)) {
-    ui.selectedUid = items[0].uid;
-    ui.reportPreview = null;
-    ui.reportReqId += 1;
-  } else if (!items.length) {
+  if (cards.length && !cards.some((c) => c.uid === ui.selectedUid)) {
+    if (!selectCardForMemberUid(cards, ui.selectedUid)) {
+      ui.selectedUid = cards[0].uid;
+      ui.reportPreview = null;
+      ui.reportReqId += 1;
+    }
+  } else if (!cards.length) {
     ui.selectedUid = "";
     ui.reportPreview = null;
     ui.reportReqId += 1;
   }
 
-  updateSummaryAndStatus(items);
-  renderRail(items);
+  updateSummaryAndStatus(cards);
+  renderRail(cards);
 
-  const activeItem = items.find((i) => i.uid === ui.selectedUid) || null;
+  const activeCard = cards.find((c) => c.uid === ui.selectedUid) || null;
+  const activeItem = resolveCardItem(activeCard);
   if (!activeItem && ui.activeTab !== "sessions") {
     renderEmptyState();
     restoreViewportState(snap);
@@ -2954,7 +3670,7 @@ async function refreshState({ silent = false, force = false } = {}) {
         showToast(`刷新失败: ${err?.message || String(err)}`, "error");
       }
       setConnState("error", "同步失败");
-      updateSummaryAndStatus(buildItems(ui.state));
+      updateSummaryAndStatus(buildWorkbenchCards(buildItems(ui.state), ui.state));
     } finally {
       ui.inFlightState = false;
       ui.inFlightPromise = null;
@@ -2995,6 +3711,15 @@ async function handleRemoveInspected(targetPath) {
     showToast("已从离线检视列表移除", "info");
   } catch (err) {
     showToast(`移除失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleOpenFolder(targetPath) {
+  try {
+    await transportRunAction({ action: "open_folder", path: targetPath });
+    showToast(`已在文件管理器打开: ${basename(targetPath)}`, "success");
+  } catch (err) {
+    showToast(`打开目录失败: ${err?.message || String(err)}`, "error");
   }
 }
 
@@ -3579,10 +4304,10 @@ function bindEvents() {
   });
 
   byId("dynamic-island")?.addEventListener("click", () => {
-    const items = buildItems(ui.state);
-    const runningItem = items.find((i) => statusBucket(i.status) === "running" && i.uid !== ui.selectedUid);
-    if (runningItem) {
-      ui.selectedUid = runningItem.uid;
+    const cards = buildWorkbenchCards(buildItems(ui.state), ui.state);
+    const runningCard = cards.find((i) => statusBucket(i.status) === "running" && i.uid !== ui.selectedUid);
+    if (runningCard) {
+      ui.selectedUid = runningCard.uid;
       if (ui.activeTab === "sessions") ui.activeTab = "overview";
       ui.pendingScrollSelection = true;
       ui.reportPreview = null;
@@ -3621,7 +4346,7 @@ function bindEvents() {
 
   byId("rail-search").addEventListener("input", (ev) => {
     ui.railSearch = ev.target.value;
-    renderRail(buildItems(ui.state));
+    renderRail(buildWorkbenchCards(buildItems(ui.state), ui.state));
   });
 
   for (const chip of document.querySelectorAll("#summary-chips .filter-chip")) {

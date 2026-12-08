@@ -586,3 +586,250 @@ def test_console_http_hot_reloads_html_on_every_get(monkeypatch, tmp_path: Path)
         assert csp1 != csp2  # fresh per-request CSP nonce
     finally:
         srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. MCP wait clamp, toolchain meta, remote_runs backfill, violating paths,
+#    project context & open_folder guard
+# ---------------------------------------------------------------------------
+
+def test_mcp_wait_slice_clamp_and_env_override(monkeypatch):
+    from vivado_mcp.tools.batch_tools import (
+        DEFAULT_MAX_MCP_WAIT_SECONDS,
+        ENV_MAX_MCP_WAIT_SEC,
+        _clamp_mcp_wait_slice,
+        get_max_mcp_wait_seconds,
+    )
+
+    monkeypatch.delenv(ENV_MAX_MCP_WAIT_SEC, raising=False)
+    assert get_max_mcp_wait_seconds() == DEFAULT_MAX_MCP_WAIT_SECONDS == 45
+    assert _clamp_mcp_wait_slice(1800) == (45, True)
+    assert _clamp_mcp_wait_slice(None) == (45, True)
+    assert _clamp_mcp_wait_slice(30) == (30, False)
+
+    monkeypatch.setenv(ENV_MAX_MCP_WAIT_SEC, "25")
+    assert get_max_mcp_wait_seconds() == 25
+    assert _clamp_mcp_wait_slice(60) == (25, True)
+
+    monkeypatch.setenv(ENV_MAX_MCP_WAIT_SEC, "0")
+    assert get_max_mcp_wait_seconds() == 0
+    assert _clamp_mcp_wait_slice(1800) == (1800, False)
+
+
+def test_infer_toolchain_meta_amd_and_fudan_micro():
+    amd_k7 = batch_jobs.infer_toolchain_meta(
+        part="xc7k325tifbg676-2L", version="2024.2"
+    )
+    assert amd_k7["vendor"] == "AMD"
+    assert amd_k7["family"] == "Kintex-7"
+    assert amd_k7["display"] == "Vivado 2024.2"
+
+    amd_k7_short = batch_jobs.infer_toolchain_meta(
+        part="7k325ti-fbg676", version="2024.2"
+    )
+    assert amd_k7_short["family"] == "Kintex-7"
+
+    amd_zu = batch_jobs.infer_toolchain_meta(
+        part="xczu7ev-ffvc1156-2-i", version="2024.2"
+    )
+    assert amd_zu["family"] == "Zynq UltraScale+"
+
+    fmsh = batch_jobs.infer_toolchain_meta(
+        part="fmql45t900", version="2024.1", profile="fmsh_procise"
+    )
+    assert fmsh["vendor"] == "Fudan Micro"
+    assert fmsh["vendor_zh"] == "复旦微"
+    assert fmsh["tool"] == "Procise"
+    assert fmsh["family"] == "FMQL SoC"
+
+
+def test_extract_violating_paths_and_remote_run_backfill_and_project_context(tmp_path: Path):
+    from vivado_mcp.analysis.violating_path_detector import (
+        extract_violating_paths_from_timing_report,
+    )
+
+    proj_dir = tmp_path / "PRJ_TEST"
+    runs_dir = proj_dir / "PRJ_TEST.runs"
+    synth_dir = runs_dir / "synth_1"
+    impl_dir = runs_dir / "impl_1"
+    dl_dir = proj_dir / "Download"
+    vitis_dir = proj_dir / "Vitis" / "APP_MAIN"
+    for d in (synth_dir, impl_dir, dl_dir, vitis_dir):
+        d.mkdir(parents=True)
+
+    xpr = proj_dir / "PRJ_TEST.xpr"
+    xpr.write_text(
+        '<Project Version="7" Minor="68" Path="PRJ_TEST.xpr">'
+        '<Configuration><Option Name="Part" Val="xc7k325tifbg676-2L"/></Configuration>'
+        '<FileSets><FileSet Name="sources_1" Type="DesignSrcs">'
+        '<Config><Option Name="TopModule" Val="TOP_TEST"/></Config>'
+        '</FileSet></FileSets></Project>',
+        encoding="utf-8",
+    )
+    (vitis_dir / "vitis-comp.json").write_text('{"type": "HOST"}', encoding="utf-8")
+
+    # Synth & impl logs with elapsed timings
+    (synth_dir / ".vivado.begin.rst").write_text("ok", encoding="utf-8")
+    (synth_dir / ".vivado.end.rst").write_text("ok", encoding="utf-8")
+    (synth_dir / "runme.log").write_text(
+        "Vivado v2024.2 (64-bit)\n"
+        "synth_design: Time (s): cpu = 00:00:50 ; elapsed = 00:01:05 .\n"
+        "synth_design completed successfully\n",
+        encoding="utf-8",
+    )
+    (impl_dir / ".vivado.begin.rst").write_text("ok", encoding="utf-8")
+    (impl_dir / ".vivado.end.rst").write_text("ok", encoding="utf-8")
+    (impl_dir / "runme.log").write_text(
+        "Vivado v2024.2 (64-bit)\n"
+        "opt_design: Time (s): cpu = 00:00:10 ; elapsed = 00:00:20 .\n"
+        "place_design: Time (s): cpu = 00:00:30 ; elapsed = 00:00:40 .\n"
+        "route_design: Time (s): cpu = 00:00:20 ; elapsed = 00:00:30 .\n"
+        "write_bitstream: Time (s): cpu = 00:00:05 ; elapsed = 00:00:10 .\n"
+        "write_bitstream completed successfully\n",
+        encoding="utf-8",
+    )
+    (impl_dir / "TOP_TEST.bit").write_bytes(b"BIT")
+    (impl_dir / "TOP_TEST.ltx").write_text("{}", encoding="utf-8")
+    stale_dl_bit = dl_dir / "TOP_TEST.bit"
+    stale_dl_bit.write_bytes(b"OLD_BIT")
+    old_ts = time.time() - 3600.0
+    os.utime(stale_dl_bit, (old_ts, old_ts))
+
+    timing_rpt = impl_dir / "TOP_TEST_timing_summary_routed.rpt"
+    timing_text = "\n".join(
+        [
+            "| Design       : TOP_TEST",
+            "| Device       : 7k325ti-fbg676",
+            "| Design State : Routed",
+            "-" * 80,
+            "| Design Timing Summary",
+            "-" * 80,
+            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints"
+            "      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints"
+            "     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints",
+            "    -------      -------  ---------------------  -------------------"
+            "      -------      -------  ---------------------  -------------------"
+            "     --------     --------  ----------------------  --------------------",
+            "     -2.814      -14.200                      5                12000"
+            "        0.062        0.000                      0                12000"
+            "        1.200        0.000                       0                  4000",
+            "",
+            "Max Delay Paths",
+            "-" * 80,
+            "Slack (VIOLATED) :        -2.814ns  (required time - arrival time)",
+            "  Source:                 u_tx/reg_a/C",
+            "                            (rising edge-triggered cell FDRE clocked by clk_a"
+            "  {rise@0.000ns fall@5.000ns period=10.000ns})",
+            "  Destination:            u_rx/reg_b/D",
+            "                            (rising edge-triggered cell FDRE clocked by clk_b"
+            "  {rise@0.000ns fall@2.500ns period=5.000ns})",
+            "  Data Path Delay:        5.100ns  (logic 1.000ns (19.6%)  route 4.100ns (80.4%))",
+            "  Logic Levels:           4  (LUT4=4)",
+            "  Clock Path Skew:        -0.020ns (DCD - SCD + CPR)",
+        ]
+    )
+    timing_rpt.write_text(timing_text, encoding="utf-8")
+
+    util_rpt = impl_dir / "TOP_TEST_utilization_placed.rpt"
+    util_rpt.write_text(
+        "| Site Type | Used | Fixed | Prohibited | Available | Util% |\n"
+        "| Slice LUTs* | 40760 | 0 | 0 | 203800 | 20.00 |\n"
+        "| Slice Registers | 50950 | 0 | 0 | 407600 | 12.50 |\n"
+        "| Block RAM Tile | 44.5 | 0 | 0 | 445 | 10.00 |\n"
+        "| DSPs | 42 | 0 | 0 | 840 | 5.00 |\n",
+        encoding="utf-8",
+    )
+
+    vpaths = extract_violating_paths_from_timing_report(timing_text, max_paths=5)
+    assert len(vpaths) == 1
+    assert vpaths[0]["slack"] == -2.814
+    assert vpaths[0]["pattern"] == "CDC"
+    assert vpaths[0]["start_clock"] == "clk_a" and vpaths[0]["end_clock"] == "clk_b"
+
+    # Remote run (GUI session with empty timing/util/part & 9h uptime) gets full backfill
+    rr = {
+        "entry_id": "gui_1",
+        "session_id": "default",
+        "mode": "gui",
+        "status": "idle",
+        "alive": False,
+        "xpr_path": str(xpr),
+        "elapsed_sec": 32562.0,
+        "timing": {"wns": None, "parse_status": "missing"},
+        "utilization": {"lut": None, "ff": None, "bram": None, "dsp": None},
+    }
+    batch_jobs.enrich_remote_run_from_runs(rr)
+    assert rr["part"] == "xc7k325tifbg676-2L"
+    assert rr["top"] == "TOP_TEST"
+    assert rr["timing"]["wns"] == -2.814
+    assert len(rr["timing"]["violating_paths"]) == 1
+    assert rr["utilization"]["lut"]["used"] == 40760
+
+    pipe = compute_build_pipeline(rr, source="remote_run")
+    assert pipe is not None
+    assert pipe["build_elapsed_sec"] == 165.0  # 65s synth + 100s impl
+    impl_stage = next(s for s in pipe["stages"] if s["id"] == "impl")
+    assert impl_stage["wns"] == -2.814
+    assert "-2.814 ns" in impl_stage["detail"]
+
+    # Job role classification
+    role_build, _ = batch_jobs.classify_batch_job_role(
+        {"kind": "batch_tcl", "tcl_path": "build_debug.tcl", "timing": {"wns": 0.9}}
+    )
+    role_aux, _ = batch_jobs.classify_batch_job_role(
+        {"kind": "batch_tcl", "tcl_path": "probe_vio.tcl", "elapsed_sec": 11.2}
+    )
+    role_ooc, _ = batch_jobs.classify_batch_job_role({"kind": "ooc_synth"})
+    assert (role_build, role_aux, role_ooc) == ("full_build", "aux_script", "ooc_synth")
+
+    # Project context collects deliverables, flags stale Download/.bit, detects sibling Vitis
+    pctx = batch_jobs.collect_project_context(xpr_path=xpr)
+    assert pctx is not None
+    assert pctx["sibling_vitis"]["style"] == "unified"
+    dl_art = next(a for a in pctx["artifacts"] if a["location"] == "Download")
+    impl_art = next(
+        a for a in pctx["artifacts"] if a["location"] == "impl_1" and a["kind"] == "bit"
+    )
+    assert dl_art["stale"] is True
+    assert impl_art["stale"] is False
+
+
+def test_built_console_html_includes_project_workbench_features():
+    html = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "vivado_mcp"
+        / "web"
+        / "console.html"
+    ).read_text(encoding="utf-8")
+    for token in (
+        "我的工程",
+        "单模块评估 (OOC)",
+        "构建历史与收敛趋势",
+        "最差违例路径",
+        "交付产物 · Artifacts",
+        "open_folder",
+    ):
+        assert token in html, f"missing workbench token {token!r} in console.html"
+
+
+async def test_console_open_folder_enforces_whitelist_guard(tmp_path: Path):
+    from vivado_mcp.tools.console_app_tools import execute_console_action
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    try:
+        # Outside path must be rejected
+        import pytest
+
+        with pytest.raises(ValueError, match="访问被拒绝"):
+            await execute_console_action(app_ctx, action="open_folder", path=str(outside_dir))
+    finally:
+        await app_ctx.batch_jobs.close()

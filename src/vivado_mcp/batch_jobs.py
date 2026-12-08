@@ -29,6 +29,9 @@ from typing import Any
 from vivado_mcp.analysis.report_summary import timing_snapshots
 from vivado_mcp.analysis.timing_parser import parse_timing_summary
 from vivado_mcp.analysis.util_parser import parse_utilization
+from vivado_mcp.analysis.violating_path_detector import (
+    extract_violating_paths_from_timing_report,
+)
 from vivado_mcp.analysis.warning_parser import (
     CriticalWarning,
     WarningGroup,
@@ -722,12 +725,33 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
             )
         cur_timing = job.get("timing") or {}
         new_timing = parsed.get("timing") or {}
-        if cur_timing.get("wns_ns") is None and new_timing.get("wns_ns") is not None:
+        cur_wns = (
+            cur_timing.get("wns")
+            if cur_timing.get("wns") is not None
+            else cur_timing.get("wns_ns")
+        )
+        new_wns = (
+            new_timing.get("wns")
+            if new_timing.get("wns") is not None
+            else new_timing.get("wns_ns")
+        )
+        if cur_wns is None and new_wns is not None:
             job["timing"] = new_timing
+        elif (
+            cur_wns is not None
+            and cur_wns < 0
+            and not cur_timing.get("violating_paths")
+            and new_timing.get("violating_paths")
+        ):
+            cur_timing = dict(cur_timing)
+            cur_timing["violating_paths"] = new_timing["violating_paths"]
+            job["timing"] = cur_timing
         if not job.get("top") and parsed.get("inferred_top"):
             job["top"] = parsed["inferred_top"]
         if not job.get("part") and parsed.get("inferred_part"):
             job["part"] = parsed["inferred_part"]
+        if not job.get("vivado_version") and parsed.get("inferred_version"):
+            job["vivado_version"] = parsed["inferred_version"]
 
         for rep in parsed.get("reports") or []:
             if not isinstance(rep, dict):
@@ -747,6 +771,474 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
 
     job["reports"] = existing_reports
     return job
+
+
+_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("xc7k", "xq7k", "7k"), "Kintex-7"),
+    (("xc7a", "xa7a", "7a"), "Artix-7"),
+    (("xc7v", "xq7v", "7v"), "Virtex-7"),
+    (("xc7s", "xa7s", "7s"), "Spartan-7"),
+    (("xc7z", "xa7z", "xq7z", "7z"), "Zynq-7000"),
+    (("xczu", "xazu", "xqzu", "zu"), "Zynq UltraScale+"),
+    (("xcau", "au"), "Artix UltraScale+"),
+    (("xcvm", "xcvc", "xcvp", "xcve", "xcvh", "xcvr"), "Versal"),
+    (("fmql",), "FMQL SoC"),
+    (("jfm7k", "jfm"), "JFM7K"),
+    (("fmk", "fms"), "复旦微 FPGA"),
+)
+
+
+def infer_toolchain_meta(
+    *,
+    part: str = "",
+    version: str = "",
+    profile: str = "",
+    tool_name: str = "",
+) -> dict[str, str]:
+    """推断工具链厂商、工具名、版本与器件系列（兼容 AMD Vivado 与复旦微 Procise）。"""
+    p_low = str(part or "").strip().lower()
+    prof_low = str(profile or "").strip().lower()
+    t_low = str(tool_name or "").strip().lower()
+    ver = str(version or "").strip()
+
+    is_fmsh = (
+        any(tok in prof_low or tok in t_low for tok in ("fmsh", "procise", "fudan"))
+        or p_low.startswith(("fmql", "fmk", "fms", "jfm"))
+    )
+
+    family = ""
+    if p_low.startswith(("xcku", "xqku", "ku")):
+        family = (
+            "Kintex UltraScale+"
+            if re.match(r"^(?:x[cq])?ku\d+p", p_low)
+            else "Kintex UltraScale"
+        )
+    elif p_low.startswith(("xcvu", "xqvu", "vu")):
+        family = (
+            "Virtex UltraScale+"
+            if re.match(r"^(?:x[cq])?vu\d+p", p_low)
+            else "Virtex UltraScale"
+        )
+    else:
+        for prefixes, fam_name in _FAMILY_PREFIXES:
+            if p_low.startswith(prefixes):
+                family = fam_name
+                break
+
+    if is_fmsh:
+        vendor = "Fudan Micro"
+        vendor_zh = "复旦微"
+        if "procise" in prof_low or "procise" in t_low:
+            tool = "Procise"
+        elif "vivado" in t_low or ver.startswith("20"):
+            tool = "Vivado (FMSH)"
+        else:
+            tool = "Procise"
+        if not family:
+            family = "复旦微 FPGA"
+    else:
+        vendor = "AMD"
+        vendor_zh = "AMD / Xilinx"
+        tool = "Vivado"
+
+    display = f"{tool} {ver}".strip() if ver else tool
+    return {
+        "vendor": vendor,
+        "vendor_zh": vendor_zh,
+        "tool": tool,
+        "version": ver,
+        "family": family,
+        "display": display,
+    }
+
+
+_RE_FULL_BUILD_SCRIPT = re.compile(
+    r"(?:^|[_\-/\\])(build|synth|impl|bitstream|compile|run_all|full_build|gen_bit)",
+    re.IGNORECASE,
+)
+
+
+def classify_batch_job_role(job: dict[str, Any]) -> tuple[str, str]:
+    """区分批处理任务角色：``ooc_synth`` | ``full_build`` | ``aux_script`` 及脚本短标签。"""
+    tcl_raw = str(job.get("tcl_path") or "")
+    script_label = Path(tcl_raw).name if tcl_raw else ""
+    if str(job.get("kind") or "") == "ooc_synth":
+        return "ooc_synth", script_label or "OOC 综合"
+
+    pipe = job.get("pipeline")
+    if isinstance(pipe, dict):
+        for st in pipe.get("stages") or []:
+            if not isinstance(st, dict):
+                continue
+            if st.get("id") in {"synth", "impl", "bitstream"} and st.get("state") in {
+                "done",
+                "active",
+                "failed",
+            }:
+                return "full_build", script_label or "完整构建"
+
+    timing = job.get("timing")
+    if isinstance(timing, dict) and (
+        timing.get("wns") is not None or timing.get("wns_ns") is not None
+    ):
+        return "full_build", script_label or "完整构建"
+    if _has_populated_util(job.get("utilization")):
+        return "full_build", script_label or "完整构建"
+
+    if script_label and _RE_FULL_BUILD_SCRIPT.search(script_label):
+        return "full_build", script_label
+
+    elapsed = job.get("elapsed_sec")
+    if isinstance(elapsed, (int, float)) and elapsed >= 90 and job.get("runs_dir"):
+        return "full_build", script_label or "工程构建"
+
+    return "aux_script", script_label or "辅助脚本"
+
+
+def backfill_violating_paths_for_item(item: dict[str, Any], *, max_paths: int = 5) -> None:
+    """对 WNS < 0 且尚未提取违例路径的条目，只读按需从已记录 timing 报告补齐 Worst-5。"""
+    timing = item.get("timing")
+    if not isinstance(timing, dict):
+        return
+    wns = timing.get("wns") if timing.get("wns") is not None else timing.get("wns_ns")
+    if not isinstance(wns, (int, float)) or wns >= 0:
+        return
+    if timing.get("violating_paths"):
+        return
+
+    src_name = str(timing.get("source_report") or "").lower()
+    candidates: list[Path] = []
+    for rep in item.get("reports") or []:
+        if not isinstance(rep, dict):
+            continue
+        p_str = str(rep.get("path") or "")
+        if not p_str or not p_str.lower().endswith(".rpt"):
+            continue
+        p = Path(p_str)
+        name_low = p.name.lower()
+        if src_name and (name_low == Path(src_name).name or src_name.endswith(name_low)):
+            candidates.insert(0, p)
+        elif "timing" in name_low:
+            candidates.append(p)
+
+    for cand in candidates[:3]:
+        if _is_link_or_junction(cand) or not cand.is_file():
+            continue
+        try:
+            text, _ = _read_text_bounded(cand, _MAX_RPT_BYTES)
+        except OSError:
+            continue
+        vpaths = extract_violating_paths_from_timing_report(text, max_paths=max_paths)
+        if vpaths:
+            timing["violating_paths"] = vpaths
+            return
+
+
+def enrich_remote_run_from_runs(rr: dict[str, Any]) -> dict[str, Any]:
+    """为远程/GUI 工程构建条目从关联 ``.xpr`` 与 ``.runs/{impl_1,synth_1}`` 回填完整指标。
+
+    解决 GUI 会话注册条目的 ``timing``/``utilization``/``part``/``top`` 空白问题，并将
+    ``session_uptime_sec`` 与真实构建耗时区分开。
+    """
+    if not isinstance(rr, dict):
+        return rr
+
+    xpr_raw = str(rr.get("xpr_path") or "").strip()
+    runs_dir: Path | None = None
+    for cand_raw in (rr.get("runs_dir"), rr.get("run_dir")):
+        if not cand_raw:
+            continue
+        p = Path(str(cand_raw))
+        if _is_link_or_junction(p):
+            continue
+        if p.name.lower().endswith(".runs") and p.is_dir():
+            runs_dir = p
+            break
+        if p.parent.name.lower().endswith(".runs") and p.parent.is_dir():
+            runs_dir = p.parent
+            break
+
+    xpr_path: Path | None = None
+    if xpr_raw:
+        xp = Path(xpr_raw)
+        if xp.is_file() and not _is_link_or_junction(xp):
+            xpr_path = xp
+            if runs_dir is None:
+                cand_runs = xp.parent / f"{xp.stem}.runs"
+                if cand_runs.is_dir() and not _is_link_or_junction(cand_runs):
+                    runs_dir = cand_runs
+    elif runs_dir is not None and runs_dir.name.lower().endswith(".runs"):
+        proj_stem = runs_dir.name[:-5]
+        cand_xpr = runs_dir.parent / f"{proj_stem}.xpr"
+        if cand_xpr.is_file() and not _is_link_or_junction(cand_xpr):
+            xpr_path = cand_xpr
+            rr.setdefault("xpr_path", str(cand_xpr))
+
+    if xpr_path is not None:
+        with contextlib.suppress(Exception):
+            xpr_info = parse_xpr(str(xpr_path))
+            if not rr.get("part") and xpr_info.part:
+                rr["part"] = xpr_info.part
+            if not rr.get("top") and xpr_info.top:
+                rr["top"] = xpr_info.top
+            if not rr.get("project_name"):
+                rr["project_name"] = xpr_path.stem
+            if not rr.get("vivado_version") and xpr_info.product_version:
+                rr["vivado_version"] = xpr_info.product_version
+
+    if runs_dir is None or not runs_dir.is_dir():
+        return rr
+
+    rr["runs_dir"] = str(runs_dir)
+    main_runs = [
+        runs_dir / name
+        for name in ("impl_1", "synth_1")
+        if (runs_dir / name).is_dir() and not _is_link_or_junction(runs_dir / name)
+    ]
+    if not main_runs:
+        return rr
+
+    existing_reports = list(rr.get("reports") or [])
+    seen_rep_paths = {
+        os.path.normcase(str(r.get("path", "")))
+        for r in existing_reports
+        if isinstance(r, dict) and r.get("path")
+    }
+    status_low = str(rr.get("status") or rr.get("state") or "").lower()
+    is_failed = status_low in {"failed", "error", "early_error", "silent_exit"}
+
+    for run_dir in main_runs:
+        parsed = parse_directory_reports(
+            run_dir,
+            is_failed=is_failed,
+            max_issues=20,
+            log_tail_lines=0,
+        )
+        if not _has_populated_util(rr.get("utilization")) and _has_populated_util(
+            parsed.get("utilization")
+        ):
+            rr["utilization"] = parsed["utilization"]
+            src_name = str(parsed.get("utilization_source") or "")
+            rr["utilization_source"] = (
+                f"{run_dir.name}/{src_name}"
+                if src_name and "/" not in src_name
+                else (src_name or run_dir.name)
+            )
+        if not rr.get("pblock_utilization") and _has_populated_util(
+            parsed.get("pblock_utilization")
+        ):
+            rr["pblock_utilization"] = parsed["pblock_utilization"]
+            pb_src = str(parsed.get("pblock_utilization_source") or "")
+            rr["pblock_utilization_source"] = (
+                f"{run_dir.name}/{pb_src}"
+                if pb_src and "/" not in pb_src
+                else (pb_src or run_dir.name)
+            )
+        cur_timing = rr.get("timing") or {}
+        new_timing = parsed.get("timing") or {}
+        cur_wns = (
+            cur_timing.get("wns")
+            if cur_timing.get("wns") is not None
+            else cur_timing.get("wns_ns")
+        )
+        new_wns = (
+            new_timing.get("wns")
+            if new_timing.get("wns") is not None
+            else new_timing.get("wns_ns")
+        )
+        if cur_wns is None and new_wns is not None:
+            rr["timing"] = new_timing
+        if not rr.get("top") and parsed.get("inferred_top"):
+            rr["top"] = parsed["inferred_top"]
+        if not rr.get("part") and parsed.get("inferred_part"):
+            rr["part"] = parsed["inferred_part"]
+        if not rr.get("vivado_version") and parsed.get("inferred_version"):
+            rr["vivado_version"] = parsed["inferred_version"]
+
+        # Backfill diagnostics counts if remote_run had empty diagnostics
+        cur_diag = rr.get("diagnostics") or {}
+        new_diag = parsed.get("diagnostics") or {}
+        if (
+            not cur_diag.get("all_issues")
+            and not cur_diag.get("top_issues")
+            and (
+                new_diag.get("errors")
+                or new_diag.get("critical_warnings")
+                or new_diag.get("top_issues")
+            )
+        ):
+            rr["diagnostics"] = {
+                "errors": new_diag.get("errors", 0),
+                "critical_warnings": new_diag.get("critical_warnings", 0),
+                "warnings": new_diag.get("warnings", 0),
+                "top_issues": (new_diag.get("top_issues") or [])[:8],
+                "all_issues": (new_diag.get("top_issues") or [])[:20],
+                "warning_items": (new_diag.get("warning_items") or [])[:15],
+                "scope": f"{run_dir.name}",
+            }
+
+        for rep in parsed.get("reports") or []:
+            if not isinstance(rep, dict):
+                continue
+            rpath = str(rep.get("path") or "")
+            if not rpath:
+                continue
+            rkey = os.path.normcase(rpath)
+            if rkey in seen_rep_paths:
+                continue
+            seen_rep_paths.add(rkey)
+            item = dict(rep)
+            rname = str(item.get("name") or "")
+            if rname and "/" not in rname and "\\" not in rname:
+                item["name"] = f"{run_dir.name}/{rname}"
+            existing_reports.append(item)
+
+    rr["reports"] = existing_reports
+    return rr
+
+
+_DELIVERABLE_EXTS: dict[str, str] = {
+    ".bit": "bit",
+    ".ltx": "ltx",
+    ".xsa": "xsa",
+    ".pdi": "pdi",
+    ".bin": "bin",
+}
+
+
+def collect_project_context(
+    *,
+    xpr_path: str | Path | None = None,
+    runs_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """只读采集工程交付产物（.bit/.ltx/.xsa/Download/）与同级 Vitis 工作区线索。"""
+    proj_root: Path | None = None
+    rd: Path | None = None
+    if xpr_path:
+        xp = Path(str(xpr_path))
+        if not _is_link_or_junction(xp) and xp.parent.is_dir():
+            proj_root = xp.parent
+            cand_rd = xp.parent / f"{xp.stem}.runs"
+            if cand_rd.is_dir() and not _is_link_or_junction(cand_rd):
+                rd = cand_rd
+    if runs_dir:
+        rp = Path(str(runs_dir))
+        if rp.is_dir() and not _is_link_or_junction(rp):
+            rd = rp
+            if proj_root is None and rp.name.lower().endswith(".runs"):
+                proj_root = rp.parent
+
+    if proj_root is None or not proj_root.is_dir() or _is_link_or_junction(proj_root):
+        return None
+    try:
+        proj_root = proj_root.resolve(strict=True)
+    except OSError:
+        return None
+
+    impl_dir = (rd / "impl_1") if (rd and (rd / "impl_1").is_dir()) else None
+    impl_mtime = _run_dir_latest_mtime(impl_dir) if impl_dir else 0.0
+
+    # Collect deliverable artifacts across Download/, project root, and impl_1/
+    scan_dirs: list[tuple[Path, str, int]] = []
+    dl_dir = proj_root / "Download"
+    if dl_dir.is_dir() and not _is_link_or_junction(dl_dir):
+        scan_dirs.append((dl_dir, "Download", 0))
+    scan_dirs.append((proj_root, "工程根", 1))
+    if impl_dir is not None and not _is_link_or_junction(impl_dir):
+        scan_dirs.append((impl_dir, "impl_1", 2))
+
+    artifacts: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for directory, loc_label, prio in scan_dirs:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            ep = Path(entry.path)
+            if _is_link_or_junction(ep):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                kind = _DELIVERABLE_EXTS.get(ep.suffix.lower())
+                if not kind:
+                    continue
+                real = ep.resolve(strict=True)
+                key = os.path.normcase(str(real))
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                st = entry.stat(follow_symlinks=False)
+                mt = float(st.st_mtime)
+                try:
+                    rel = real.relative_to(proj_root).as_posix()
+                except ValueError:
+                    rel = ep.name
+                artifacts.append(
+                    {
+                        "name": ep.name,
+                        "rel_path": rel,
+                        "path": str(real),
+                        "kind": kind,
+                        "location": loc_label,
+                        "size": int(st.st_size),
+                        "mtime": round(mt, 1),
+                        "stale": bool(impl_mtime > 0 and mt + 5.0 < impl_mtime),
+                        "_prio": prio,
+                    }
+                )
+            except OSError:
+                continue
+
+    artifacts.sort(key=lambda a: (a["_prio"], -a["mtime"], a["name"].lower()))
+    clean_artifacts = [{k: v for k, v in a.items() if k != "_prio"} for a in artifacts[:12]]
+
+    # Detect sibling Vitis workspace (read-only)
+    sibling_vitis: dict[str, Any] | None = None
+    for v_cand in (proj_root / "Vitis", proj_root.parent / "Vitis"):
+        if not v_cand.is_dir() or _is_link_or_junction(v_cand):
+            continue
+        try:
+            v_real = v_cand.resolve(strict=True)
+        except OSError:
+            continue
+        style = "empty"
+        has_unified = (v_real / "_ide").is_dir() or (v_real / ".vitisWorkspace.json").is_file()
+        has_classic = False
+        has_cmake = False
+        with contextlib.suppress(OSError):
+            for child in v_real.iterdir():
+                if not child.is_dir() or _is_link_or_junction(child):
+                    continue
+                if (child / "vitis-comp.json").is_file():
+                    has_unified = True
+                elif (child / ".project").is_file():
+                    has_classic = True
+                elif (child / "CMakeLists.txt").is_file():
+                    has_cmake = True
+        if has_unified:
+            style = "unified"
+        elif has_classic:
+            style = "classic"
+        elif has_cmake:
+            style = "standalone_cmake"
+        sibling_vitis = {
+            "path": str(v_real),
+            "style": style,
+            "console_url": "http://127.0.0.1:18766/",
+        }
+        break
+
+    return {
+        "project_root": str(proj_root),
+        "download_dir": str(dl_dir) if dl_dir.is_dir() else "",
+        "impl_mtime": round(impl_mtime, 1) if impl_mtime > 0 else None,
+        "artifacts": clean_artifacts,
+        "sibling_vitis": sibling_vitis,
+    }
 
 
 def _extract_slice_usage(text: str) -> dict[str, Any] | None:
@@ -960,6 +1452,10 @@ def parse_directory_reports(
                     "parse_status": "ok",
                     "source_report": rel_name,
                 }
+                if tr.summary.wns is not None and tr.summary.wns < 0:
+                    vpaths = extract_violating_paths_from_timing_report(text, max_paths=5)
+                    if vpaths:
+                        candidate["violating_paths"] = vpaths
                 if best_timing is None or rank > best_timing[0]:
                     best_timing = (rank, candidate)
             elif tr.summary.parse_status == "no_timing_data":
@@ -2539,12 +3035,34 @@ class BatchJobRegistry:
                     job.pblock_utilization_source = str(
                         enriched.get("pblock_utilization_source") or ""
                     )
-                if (
-                    job.timing.get("wns_ns") is None
-                    and isinstance(enriched.get("timing"), dict)
-                    and enriched["timing"].get("wns_ns") is not None
+                cur_wns = (
+                    job.timing.get("wns")
+                    if job.timing.get("wns") is not None
+                    else job.timing.get("wns_ns")
+                )
+                enr_timing = enriched.get("timing")
+                enr_wns = (
+                    (
+                        enr_timing.get("wns")
+                        if enr_timing.get("wns") is not None
+                        else enr_timing.get("wns_ns")
+                    )
+                    if isinstance(enr_timing, dict)
+                    else None
+                )
+                if cur_wns is None and enr_wns is not None and isinstance(enr_timing, dict):
+                    job.timing = dict(enr_timing)
+                elif (
+                    cur_wns is not None
+                    and cur_wns < 0
+                    and not job.timing.get("violating_paths")
+                    and isinstance(enr_timing, dict)
+                    and enr_timing.get("violating_paths")
                 ):
-                    job.timing = dict(enriched["timing"])
+                    job.timing = {
+                        **job.timing,
+                        "violating_paths": enr_timing["violating_paths"],
+                    }
                 if isinstance(enriched.get("reports"), list) and len(enriched["reports"]) > len(
                     job.reports
                 ):

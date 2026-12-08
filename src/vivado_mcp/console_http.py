@@ -26,6 +26,7 @@ _ALLOWED_ACTIONS = frozenset(
         "inspect_path",
         "remove_inspected",
         "read_report",
+        "open_folder",
         "cancel_job",
         "clear_finished",
         "ensure_local_web",

@@ -1,11 +1,30 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-07 完成四批维护：Batch 1 `67ec0ab` + Batch 2 `6cf9d18` + `create_project -force` 硬护栏 `bd2afa3` + 免重启薄壳热重载代理与 Vivado 控制台流水线可视化重构）
+Status: READY_FOR_REAL_USE（2026-12-08 完成工程分组工作台重构、MCP 45s 防 `-32001` 等待截断、GUI/远程 `.runs` 回填与 `wns` 键名修复、工具链/器件铭牌、收敛轨迹与 Worst-5 违例路径、交付产物新鲜度与 Vitis 联动，以及单文件控制台瘦身至 179.3 KB）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）完成工程规范、安全护栏、免重启薄壳代理与控制台实时阶段/问题/资源可视化升级
-Next: 在客户端执行一次 `otter-vivado` / `otter-vitis` MCP 刷新切换到新薄壳代理；此后 Python 后端与控制台 UI 更新无需再重启 Antigravity
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）完成工程规范、安全护栏、免重启薄壳代理与工程级工作台升级
+Next: 在控制台点击顶栏「后端已更新 · 重载」并刷新浏览器即可免重启体验新工作台（纯前端改动按 F5 即刻生效）
 
-## 本轮维护收口（2026-12-07）
+## 本轮维护收口（2026-12-08）
+
+### MCP 45s 防 `-32001` 等待截断、远程 `.runs` 回填与工程级工作台升级
+
+- **MCP 单次阻塞等待安全上限（`tools/batch_tools.py` / `tools/flow_tools.py`）**：
+  - 为 `run_batch_tcl`、`run_ooc_synth`、`get_batch_job` 与 `wait_run` 增加默认 `45s` 单次阻塞等待硬截断（可通过 `OTTER_VIVADO_MAX_MCP_WAIT_SEC` 调整，`0` 关闭），防止 CodeBuddy / VS Code 等 60s RPC 宿主触发 `-32001: Request timed out`；截断后返回 `still_running=true`、`wait_clamped_to` 与清晰的 `next_poll_hint` 续等指引，绝不取消后台任务。
+- **后端回填修复、多工具链铭牌、Worst-5 违例路径与工程上下文（`batch_jobs.py` / `build_pipeline.py` / `analysis/violating_path_detector.py` / `tools/console_app_tools.py` / `console_http.py`）**：
+  - 修复 `batch_jobs.py` 与 `build_pipeline.py` 中误查 `timing["wns_ns"]`（实际键名为 `wns`）导致 `.runs/` 时序未回填及流水线 `impl_1` 节点未显示 WNS 的缺陷。
+  - 新增 `enrich_remote_run_from_runs`，为 `remote_runs`（GUI 会话工程条目）从 `.xpr` 与 `.runs/{impl_1,synth_1}` 完整回填 `part`/`top`/`vivado_version`/`timing`/`utilization`/`reports`，并将真实构建耗时（`synth_1 + impl_1`，`build_elapsed_sec`）与 GUI 会话持续时长（`session_uptime_sec`）彻底解耦。
+  - 新增 `infer_toolchain_meta`（支持 AMD Vivado 全系列器件族识别含 `.rpt` 简写如 `7k325ti`，并原生预留复旦微 `Fudan Micro / Procise / FMQL / FMK / JFM` 铭牌）、`classify_batch_job_role`（区分 `full_build` / `aux_script` / `ooc_synth`）、离线 `extract_violating_paths_from_timing_report`（`WNS < 0` 时提取最差 5 条违例路径与 CDC/IO/高扇出/长组合模式建议）、`collect_project_context`（扫描 `Download/` / 工程根 / `impl_1` 的 `.bit/.ltx/.xsa/.pdi/.bin` 新鲜度与同级 `Vitis/` 工作区）以及白名单受控 `open_folder` 动作。
+- **Vivado 控制台工程级工作台重构与 64% 体积瘦身（`ui/console/*` / `scripts/build_console_app.mjs` / `web/console.html`）**：
+  - 侧栏改为按 `.xpr` 工程聚合的「我的工程 / 单模块评估 (OOC) / 离线检视 / 硬件调试 / ILA」，同工程的 GUI 会话与历次构建合并为 1 张工程卡，顶栏动态岛仅按各工程最新有效状态计数，消除已修复辅助脚本触发虚假「3 异常」的问题。
+  - 工程详情页新增：工具链与器件铭牌（含同级 Vitis `18766` 一键联动）、WNS 收敛轨迹与 `ΔWNS / ΔLUT / ΔBRAM / ΔDSP` 对比条、完整构建/辅助脚本历史切换、Worst-5 违例路径表与交付产物新鲜度条（`定位` / `复制路径`）。
+  - 以约 90 行原生标准 `McpAppBridge` 替代 370 KB 的 `@modelcontextprotocol/ext-apps` + Zod 依赖，保持完全一致的 MCP App `ui/initialize` / `tools/call` 协议并将单文件 `web/console.html` 从 **505.3 KB 瘦身至 179.3 KB**（严格 `< 500 KB`、CSP 安全、`vm.Script` 通过）。
+- **验证**：
+  - **PASS（宿主隔离回归）**：`node scripts/build_console_app.mjs`（179.3 KB）、修改文件 `ruff check` 零告警、`git diff --check` 通过、全量 `pytest tests -q -p no:cacheprovider` **1922 passed, 180 skipped, 11 subtests passed**（0 failed）。
+  - **PASS（只读实机数据抽检）**：基于本机真实 `%LOCALAPPDATA%\otter-vivado\jobs` 与只读 `PRJ_DEBUG_XC7K325` 实测 `collect_console_state`：12 条任务准确分为 5 条 `full_build`（收敛轨迹 `-32.956 → -3.199 → -2.814 → +0.905 ns`）与 7 条 `aux_script`，`remote_runs[0]` 成功回填 `part=xc7k325tifbg676-2L` / `top=XC7K325_DBG_TOP` / `WNS=+0.905` / `LUT=15.08%` / `build_elapsed_sec=226.0s` / `Vivado 2024.2 · Kintex-7`，`project_contexts` 识别 6 项交付产物与 `standalone_cmake` 同级 Vitis，整体状态体仅 `110.4 KB`（远低于 `240 KB` 预算）。未修改任何业务工程。
+  - **NOT_RUN**：浏览器点击「后端已更新 · 重载」后人工界面巡检与实板烧录。
+
+## 上轮维护收口（2026-12-07）
 
 ### 运行时免重启薄壳代理、来源归属修复、资源解析与 Vivado 流程可视化重构
 

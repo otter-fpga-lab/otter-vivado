@@ -22,15 +22,12 @@ function resolveNodeModules() {
   candidates.push(path.join(rootDir, "node_modules"));
   candidates.push(defaultNodeModules);
   for (const dir of candidates) {
-    if (
-      fs.existsSync(path.join(dir, "esbuild")) &&
-      fs.existsSync(path.join(dir, "@modelcontextprotocol", "ext-apps"))
-    ) {
+    if (fs.existsSync(path.join(dir, "esbuild"))) {
       return dir;
     }
   }
   throw new Error(
-    `Cannot locate esbuild and @modelcontextprotocol/ext-apps. Searched: ${candidates.join(", ")}`,
+    `Cannot locate esbuild. Searched: ${candidates.join(", ")}`,
   );
 }
 
@@ -38,28 +35,6 @@ const nodeModulesDir = resolveNodeModules();
 const { default: esbuild } = await import(
   `file:///${path.join(nodeModulesDir, "esbuild", "lib", "main.js").replace(/\\/g, "/")}`
 );
-
-const enLocale = path.join(nodeModulesDir, "zod", "v4", "locales", "en.js");
-const slimZodLocales = {
-  name: "slim-zod-locales",
-  setup(build) {
-    build.onResolve({ filter: /^\.\/.*\.js$/ }, (args) => {
-      if (
-        args.importer &&
-        args.importer.replace(/\\/g, "/").endsWith("/zod/v4/locales/index.js")
-      ) {
-        if (
-          args.path !== "./en.js" &&
-          args.path !== "./zh-CN.js" &&
-          args.path !== "./index.js"
-        ) {
-          return { path: enLocale };
-        }
-      }
-      return undefined;
-    });
-  },
-};
 
 async function buildConsoleHtml() {
   const uiDir = path.join(rootDir, "ui", "console");
@@ -76,7 +51,6 @@ async function buildConsoleHtml() {
   const jsResult = await esbuild.build({
     entryPoints: [path.join(uiDir, "main.mjs")],
     nodePaths: [nodeModulesDir],
-    plugins: [slimZodLocales],
     bundle: true,
     write: false,
     format: "iife",

@@ -303,3 +303,77 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         "再决定是加寄存器、约束时钟还是调综合策略。"
     )
     return (tag, advice)
+
+
+_RE_RPT_MAX_DELAY_HDR = re.compile(r"^\s*Max\s+Delay\s+Paths\b", re.IGNORECASE)
+_RE_RPT_MIN_DELAY_HDR = re.compile(r"^\s*Min\s+Delay\s+Paths\b", re.IGNORECASE)
+_RE_RPT_VIOLATED_SLACK = re.compile(r"Slack\s+\(VIOLATED\)\s*:\s*([-\d.]+)\s*ns")
+
+
+def extract_violating_paths_from_timing_report(
+    text: str, *, max_paths: int = 5
+) -> list[dict[str, object]]:
+    """直接从离线 Vivado timing_summary / timing .rpt 正文提取最差违例路径（纯离线，零 Tcl）。
+
+    仅在报告包含 ``Slack (VIOLATED)`` 时扫描；每个路径块最多前瞻 40 行，保证对 2 MiB
+    报告也能毫秒级完成。按 slack 升序（最负在前）去重返回最多 ``max_paths`` 条。
+    """
+    if not text or "VIOLATED" not in text:
+        return []
+    limit = max(1, min(int(max_paths), 20))
+    lines = text.splitlines()
+    current_type = "setup"
+    found: list[ViolatingPath] = []
+    seen: set[tuple[str, str, str]] = set()
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        if _RE_RPT_MAX_DELAY_HDR.match(ln):
+            current_type = "setup"
+            i += 1
+            continue
+        if _RE_RPT_MIN_DELAY_HDR.match(ln):
+            current_type = "hold"
+            i += 1
+            continue
+        if _RE_RPT_VIOLATED_SLACK.search(ln):
+            end = min(n, i + 40)
+            for j in range(i + 1, end):
+                if _SLACK_RE.search(lines[j]) or _RE_RPT_MAX_DELAY_HDR.match(
+                    lines[j]
+                ) or _RE_RPT_MIN_DELAY_HDR.match(lines[j]):
+                    end = j
+                    break
+            vp = _parse_one_path_block(lines[i:end], current_type)
+            if vp is not None and vp.slack < 0:
+                key = (vp.startpoint, vp.endpoint, vp.type)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(vp)
+                    if len(found) >= limit * 4:
+                        break
+            i = end
+            continue
+        i += 1
+
+    found.sort(key=lambda p: p.slack)
+    results: list[dict[str, object]] = []
+    for vp in found[:limit]:
+        tag, advice = analyze_path_pattern(vp)
+        results.append(
+            {
+                "slack": round(vp.slack, 3),
+                "type": vp.type,
+                "startpoint": vp.startpoint[:160],
+                "endpoint": vp.endpoint[:160],
+                "start_clock": vp.start_clock[:64],
+                "end_clock": vp.end_clock[:64],
+                "logic_delay": round(vp.logic_delay, 3),
+                "route_delay": round(vp.route_delay, 3),
+                "levels": vp.levels,
+                "pattern": tag,
+                "advice": advice[:220],
+            }
+        )
+    return results
