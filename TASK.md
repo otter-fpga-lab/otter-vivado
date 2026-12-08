@@ -1,11 +1,25 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-08 完成 IP 无关安全发现/配置能力 `discover_ip_params` / `configure_ip` 与 `otter_ipcfg.tcl`，并完成工程分组工作台重构、MCP 45s 等待截断与单文件控制台瘦身至 179.3 KB）
+Status: READY_FOR_REAL_USE（2026-12-08 新增零 Vivado 离线 `.bd` 解析 `parse_bd`、`.xpr` 重复源/`BD_wrapper` 冲突预检与一等 `.xsa` 导出 `export_hardware`；全量 65 工具 schema `42.8 KB` 仍严格低于 `42 KiB` 预算）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）并按 MIT 许可吸收 AMD Ross `vivado-ip-configurator/lib/ipcfg.tcl` 核心模式，升级 IP 配置、安全护栏、免重启薄壳代理与工程级工作台
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd` / `baf17d93`）并按 MIT 许可吸收 AMD Ross `vivado-ip-configurator/lib/ipcfg.tcl` 核心模式，持续消除反复冷启 batch、BD_wrapper 阴影冲突与手工 XSA 导出摩擦
 Next: 在控制台点击顶栏「后端已更新 · 重载」即可免重启生效新工具与工作台（纯前端改动按 F5 即刻生效）
 
 ## 本轮维护收口（2026-12-08）
+
+### 离线 `.bd` 检视、`BD_wrapper` 冲突预检与一等 `.xsa` 导出（`parse_bd` / `parse_xpr` / `export_hardware`）
+
+- **纯 Python 离线 `.bd` 解析器（`src/vivado_mcp/analysis/bd_parser.py` / `tools/introspect_tools.py`）**：
+  - 新增 `parse_bd(file_path, section="summary"|"params"|"nets"|"address"|"all", cell="", filter_keyword="", max_params=60)`，零 Vivado 启动毫秒级解析 Vivado 2018.3+ JSON 格式 `.bd`（递归支持子层级 `hier`、IP、`module_ref`、外部端口/接口端口、标量/接口网线与完整地址映射），并明确拦截旧版 XML `.bd`；消除此前只为查 PS 时钟/EMIO/SmartConnect 配置而连开 7 次冷 `vivado -mode batch`（耗时约 12 分钟）的低效路径。
+- **`.xpr` 重复 HDL 与 `BD_wrapper` 双路径冲突预检（`src/vivado_mcp/analysis/xpr_parser.py`）**：
+  - 新增 `_detect_duplicate_design_srcs` 与 `XprConfig.duplicate_design_srcs`：同时检出 `.xpr` `DesignSrcs` 内同名 HDL 重复登记（`duplicate_in_xpr`）以及仅登记一份 `*_wrapper.{v,sv,vhd}` 时磁盘另一标准位置（`bd/<BD>/hdl/` vs `imports/hdl/`）并存的影子副本（`wrapper_shadow_on_disk`），并在 `format_xpr` 中醒目提示。
+- **一等硬件平台导出工具（`src/vivado_mcp/tools/flow_tools.py`）**：
+  - 新增 `export_hardware(output_path, include_bit=True, fixed=True, force=True, session_id="default")`，安全封装 `write_hw_platform`，校验 `.xsa` 绝对路径与 `force=False` 防覆盖，落盘后验证存在性并返回路径、字节数与 SHA256；若目标目录是未初始化的 Vitis 2024.2 `Vitis/` 根目录，主动附带 `WORKSPACE_DIR_NOT_EMPTY_RISK` 预警（与 `otter-vitis` 对齐）。
+  - 全量 65 个 MCP 工具 schema 总长 `42,836 B`（严格 `<= 43,008 B` / `42 KiB` 预算）。
+- **验证**：
+  - **PASS（只读真实工程抽检）**：对 `PRJ_GMAX3405_XCZU7EV` 的真实 168 KB `BD.bd` 仅 **1.1 ms** 完成全量解析并精准提取 `zynq_ultra_ps_e_0` 的 10 项 `FPGA_PL`/`EMIO` 参数；对真实 `PRJ_GMAX3405_XCZU7EV.xpr` 当场检出 `BD_wrapper.v` 的 `wrapper_shadow_on_disk`（`bd/BD/hdl` 与 `imports/hdl` 并存），未改动任何业务文件。
+  - **PASS（宿主单测与静态检查）**：`ruff check` 零告警、`git diff --check` 通过、新增 `tests/test_bd_and_xsa_tools.py` 及全量回归通过。
+  - **NOT_RUN**：活 Vivado 会话实机执行 `export_hardware` 落盘真实 `.xsa`。
 
 ### IP 无关安全发现与配置（`discover_ip_params` / `configure_ip` / `otter_ipcfg.tcl`）
 

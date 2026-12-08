@@ -113,6 +113,9 @@ class XprConfig:
     runs: list[XprRun] = field(default_factory=list)
     macros: dict[str, str] = field(default_factory=dict)  # 宏 → 展开值（标注约定）
     mig_checks: list[dict[str, object]] = field(default_factory=list)  # UX-08 MIG .prj 一致性预检
+    duplicate_design_srcs: list[dict[str, object]] = field(
+        default_factory=list
+    )  # 重复 DesignSrcs / BD_wrapper 冲突预检
 
     @property
     def design_srcs(self) -> list[XprFile]:
@@ -157,6 +160,7 @@ class XprConfig:
             "runs": [asdict(r) for r in self.runs],
             "macros": self.macros,
             "mig_checks": self.mig_checks,
+            "duplicate_design_srcs": self.duplicate_design_srcs,
         }
 
 
@@ -475,6 +479,103 @@ def _inspect_mig_prj_consistency(
     return checks
 
 
+_HDL_EXTS = (".v", ".sv", ".vhd", ".vhdl", ".vh", ".svh")
+_WRAPPER_NAME_RE = re.compile(r"^.+_wrapper\.(?:v|sv|vhd|vhdl)$", re.IGNORECASE)
+
+
+def _expand_all_macros(raw: str, macros: dict[str, str]) -> str:
+    path = raw.replace("\\", "/")
+    for macro, expanded in macros.items():
+        if path == macro or path.startswith(macro + "/"):
+            return posixpath.normpath(expanded + path[len(macro):]).replace("\\", "/")
+    return path
+
+
+def _detect_duplicate_design_srcs(
+    files: list[XprFile],
+    macros: dict[str, str],
+) -> list[dict[str, object]]:
+    """离线检测 DesignSrcs 同名 HDL 冲突与 BD_wrapper 双路径残影（bd/*/hdl vs imports/hdl）。"""
+    design_hdl = [
+        f
+        for f in files
+        if f.fileset_type == "DesignSrcs"
+        and not f.is_ip
+        and f.path_raw.replace("\\", "/").lower().endswith(_HDL_EXTS)
+    ]
+    by_name: dict[str, list[XprFile]] = {}
+    for item in design_hdl:
+        base = posixpath.basename(item.path_raw.replace("\\", "/")).lower()
+        by_name.setdefault(base, []).append(item)
+
+    issues: list[dict[str, object]] = []
+    seen_wrapper_names: set[str] = set()
+    for base_low, group in sorted(by_name.items()):
+        if len(group) > 1:
+            disp_name = posixpath.basename(group[0].path_raw.replace("\\", "/"))
+            is_wrap = bool(_WRAPPER_NAME_RE.match(disp_name))
+            if is_wrap:
+                seen_wrapper_names.add(base_low)
+            hint = (
+                f".xpr DesignSrcs 同时收录了多份 {disp_name}（典型为 make_wrapper 生成的 "
+                "imports/hdl 与旧 bd/*/hdl 并存），会导致综合/更新 BD 时端口不匹配；"
+                "请 remove_files 移除过期副本并仅保留单一权威路径。"
+                if is_wrap
+                else f".xpr DesignSrcs 存在同名 HDL 文件 {disp_name}（{len(group)} 份），"
+                "综合时可能触发模块重定义或误编旧副本。"
+            )
+            issues.append({
+                "kind": "duplicate_in_xpr",
+                "filename": disp_name,
+                "is_bd_wrapper": is_wrap,
+                "paths": [g.path_raw for g in group],
+                "hint": hint,
+            })
+
+    # 额外检查仅登记了一份 *_wrapper.{v,sv,vhd} 时，磁盘另一标准位置是否存在影子副本
+    psrc = macros.get("$PSRCDIR", "")
+    if psrc:
+        for base_low, group in sorted(by_name.items()):
+            if base_low in seen_wrapper_names or len(group) != 1:
+                continue
+            item = group[0]
+            disp_name = posixpath.basename(item.path_raw.replace("\\", "/"))
+            if not _WRAPPER_NAME_RE.match(disp_name):
+                continue
+            norm_raw = item.path_raw.replace("\\", "/")
+            expanded = _expand_all_macros(norm_raw, macros)
+            shadow_candidates: list[str] = []
+            if "/imports/hdl/" in norm_raw.lower():
+                bd_stem = re.sub(
+                    r"_wrapper\.(?:v|sv|vhd|vhdl)$", "", disp_name, flags=re.IGNORECASE
+                )
+                shadow_candidates.append(
+                    posixpath.join(psrc, "sources_1", "bd", bd_stem, "hdl", disp_name)
+                )
+            elif "/bd/" in norm_raw.lower() and "/hdl/" in norm_raw.lower():
+                shadow_candidates.append(
+                    posixpath.join(psrc, "sources_1", "imports", "hdl", disp_name)
+                )
+            existing_shadows = [
+                cand
+                for cand in shadow_candidates
+                if _norm_fs(cand) != _norm_fs(expanded)
+                and os.path.isfile(cand.replace("/", os.sep))
+            ]
+            if existing_shadows:
+                issues.append({
+                    "kind": "wrapper_shadow_on_disk",
+                    "filename": disp_name,
+                    "is_bd_wrapper": True,
+                    "paths": [item.path_raw, *existing_shadows],
+                    "hint": (
+                        f".xpr 引用 {item.path_raw}，但磁盘另一位置同时存在 {disp_name}"
+                        f"（{existing_shadows[0]}）；更新 BD 后请确认实际生效路径并清理过期副本。"
+                    ),
+                })
+    return issues
+
+
 def parse_xpr(file_path: str) -> XprConfig:
     """离线解析 Vivado 工程文件 .xpr，提取工程摘要。
 
@@ -555,6 +656,7 @@ def parse_xpr(file_path: str) -> XprConfig:
         cfg.runs.append(_parse_run(run_el, project_dir=project_dir, macros=macros))
 
     cfg.mig_checks = _inspect_mig_prj_consistency(project_dir, cfg.part, cfg.files)
+    cfg.duplicate_design_srcs = _detect_duplicate_design_srcs(cfg.files, macros)
 
     return cfg
 
@@ -646,6 +748,17 @@ def format_xpr(cfg: XprConfig) -> str:
                     f"        {hook.step_id} [{hook.hook_type.upper()}] "
                     f"[{hook.category}] {hook.path_raw}{resolved_note}"
                 )
+
+    if cfg.duplicate_design_srcs:
+        lines.append("")
+        lines.append(f"重复源文件 / BD_wrapper 冲突预检({len(cfg.duplicate_design_srcs)} 项):")
+        for dup in cfg.duplicate_design_srcs:
+            tag = "BD_WRAPPER" if dup.get("is_bd_wrapper") else "DUP_HDL"
+            lines.append(f"  [{tag}/{dup['kind']}] {dup['filename']}")
+            for p in dup.get("paths", []):
+                lines.append(f"      - {p}")
+            if dup.get("hint"):
+                lines.append(f"      提示: {dup['hint']}")
 
     if cfg.mig_checks:
         lines.append("")

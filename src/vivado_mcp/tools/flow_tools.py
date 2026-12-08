@@ -11,6 +11,8 @@ GUI 模式下 Vivado 界面保持响应。
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import sys
 import time
@@ -1168,3 +1170,143 @@ async def program_device(
     )
 
     return await _safe_execute(session, tcl, 60.0, "编程设备失败")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _uninitialized_vitis_root_warning(out_dir: Path) -> str:
+    """若目标目录像是未初始化的 Vitis 2024.2 根目录，提前提醒防 WORKSPACE_DIR_NOT_EMPTY。"""
+    if out_dir.name.lower() != "vitis" or not out_dir.is_dir():
+        return ""
+    if (out_dir / "_ide").is_dir() or (out_dir / ".vitisWorkspace.json").is_file():
+        return ""
+    try:
+        for child in out_dir.iterdir():
+            if child.is_dir() and (child / "vitis-comp.json").is_file():
+                return ""
+    except OSError:
+        return ""
+    return (
+        "WORKSPACE_DIR_NOT_EMPTY_RISK: 正在将 .xsa 导出到尚未初始化的 Vitis 根目录，"
+        "可能导致 Vitis 2024.2 创建平台时报工作区版本不识别；建议改导出至同级 Download/<TOP>.xsa。"
+    )
+
+
+@mcp.tool()
+async def export_hardware(
+    output_path: str,
+    include_bit: bool = True,
+    fixed: bool = True,
+    force: bool = True,
+    session_id: str = "default",
+    ctx: Context = None,
+) -> str:
+    """导出硬件平台 .xsa（封装 write_hw_platform），返回路径、字节数与 SHA256。"""
+    raw_out = (output_path or "").strip()
+    if not raw_out or any(c in "\r\n;$[]{}" for c in raw_out):
+        return json.dumps(
+            {"status": "error", "error": f"output_path 为空或含非法 Tcl 字符: {output_path!r}"},
+            ensure_ascii=False,
+        )
+    if not raw_out.lower().endswith(".xsa"):
+        return json.dumps(
+            {"status": "error", "error": f"output_path 必须以 .xsa 结尾: {raw_out}"},
+            ensure_ascii=False,
+        )
+
+    out_path = Path(raw_out).expanduser()
+    if not out_path.is_absolute():
+        return json.dumps(
+            {"status": "error", "error": f"output_path 必须是绝对路径: {raw_out}"},
+            ensure_ascii=False,
+        )
+    if out_path.exists() and not force:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"目标 .xsa 已存在且 force=False: {out_path}",
+            },
+            ensure_ascii=False,
+        )
+
+    session = await _require_session(ctx, session_id)
+    if not session:
+        return json.dumps(
+            {"status": "error", "error": _NO_SESSION.format(sid=session_id)},
+            ensure_ascii=False,
+        )
+
+    warnings: list[str] = []
+    vitis_warn = _uninitialized_vitis_root_warning(out_path.parent)
+    if vitis_warn:
+        warnings.append(vitis_warn)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return json.dumps(
+            {"status": "error", "error": f"无法创建输出目录 {out_path.parent}: {exc}"},
+            ensure_ascii=False,
+        )
+
+    flags: list[str] = []
+    if fixed:
+        flags.append("-fixed")
+    if include_bit:
+        flags.append("-include_bit")
+    if force:
+        flags.append("-force")
+    xsa_tcl = to_tcl_path(str(out_path))
+    flag_str = " ".join(flags)
+    tcl = f"write_hw_platform {flag_str} {xsa_tcl}" if flag_str else f"write_hw_platform {xsa_tcl}"
+
+    try:
+        res = await session.execute(tcl, timeout=180.0)
+    except Exception as exc:
+        return json.dumps(
+            {"status": "error", "error": f"导出硬件平台失败: {exc}", "tcl": tcl},
+            ensure_ascii=False,
+        )
+    if res.is_error:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"write_hw_platform 执行失败 (rc={res.return_code})",
+                "tcl": tcl,
+                "output_tail": res.output[-2000:],
+            },
+            ensure_ascii=False,
+        )
+    if not out_path.is_file():
+        return json.dumps(
+            {
+                "status": "error",
+                "error": f"write_hw_platform 返回成功但磁盘未生成文件: {out_path}",
+                "tcl": tcl,
+                "output_tail": res.output[-2000:],
+            },
+            ensure_ascii=False,
+        )
+
+    resolved = out_path.resolve()
+    size_bytes = resolved.stat().st_size
+    sha256 = await asyncio.to_thread(_sha256_file, resolved)
+    payload: dict[str, object] = {
+        "status": "ok",
+        "path": str(resolved),
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "include_bit": include_bit,
+        "fixed": fixed,
+        "tcl": tcl,
+    }
+    if warnings:
+        payload["warnings"] = warnings
+    if res.output.strip():
+        payload["output_tail"] = res.output.strip()[-1000:]
+    return json.dumps(payload, ensure_ascii=False)

@@ -24,7 +24,7 @@
 
    上面名称仅为示例；替换为第 1–4 步核对的对象。返回 job ID 表示已提交，成功结论来自后续状态与产物。
 
-6. 使用下一节核对终态。生成 bitstream 是单独的构建目标，长时间生成用 `generate_bitstream(wait=False)` 后接 `wait_run(until="write_bitstream")`；生成文件与 `program_device` 写入硬件是不同操作，设备操作需明确授权。需要保留的版本复制到 `download_dir` 并写说明，Vivado 原生输出继续覆盖。
+6. 使用下一节核对终态。生成 bitstream 是单独的构建目标，长时间生成用 `generate_bitstream(wait=False)` 后接 `wait_run(until="write_bitstream")`；需要交付给 Vitis 的 `.xsa` 直接调用 `export_hardware(output_path=..., include_bit=True)`（自动返回路径、字节数与 SHA256，并在指向未初始化 `Vitis/` 根目录时预警）。生成文件与 `program_device` 写入硬件是不同操作，设备操作需明确授权。需要保留的版本复制到 `download_dir` 并写说明，Vivado 原生输出继续覆盖。
 
 同一 Vivado Tcl 会话顺序执行命令。长任务期间让已有运行继续，观察超时后保留 session/run，继续读状态；无需为取得结果重新 launch。
 
@@ -76,7 +76,7 @@ GUI 使用已有 `start_session` 的 `gui`/`attach` 模式和 Vivado 工程命�
 | XDC 引脚、IOSTANDARD、时钟问题 | `xdc_lint(xdc_paths=[...])` 可离线检查。`xdc_auto_fix(dry_run=True)` 可生成候选补丁；依据实际板卡、电压和时钟核对后再按已授权修改范围应用，默认值不是板卡事实。 |
 | 创建、发现或安全配置任意 IP / BD cell | 先用 `discover_ip_params(vlnv=..., filter_keyword=...)` 核对当前器件支持与真实 `CONFIG.*`（沙盒探针自动清理，不污染工程）；再用 `configure_ip(name=..., vlnv=..., config={...})` 统一创建或修改独立 `.xci` 与 `.bd` 节点，自动检查拼写、合法区间、回读值（`EXACT`/`NEAREST`/`REVERTED`）、静默忽略与使能开关漏开，并返回可复现 `tcl_snippet`（支持 `dry_run=True` 离线预览）。 |
 | IP 参数差异或修改未生效 | 活会话用 `inspect_ip_params`（支持 `.xci` 与 BD cell）或 `discover_ip_params(instance_name=...)` 读回实际配置；两个 `.xci` 文件用 `compare_xci` 离线对照。写入成功还需核对读回值与使能开关，必要时在已授权范围生成/验证 IP。 |
-| 无 Vivado 的工程摸底 | `parse_xpr`、`compare_xci`、显式路径的 `xdc_lint` 读取已有文件；`parse_bit_header` 和 `parse_ltx` 可核对已有产物。它们不证明综合、实现或硬件通过。 |
+| 无 Vivado 的工程摸底 | `parse_xpr`（含 `BD_wrapper` 双路径/重复 HDL 冲突预检）、`parse_bd`（零 Vivado 离线查 `.bd` 的 IP/参数/端口/网线/地址映射，避免为探测连开多次冷 batch）、`compare_xci`、显式路径的 `xdc_lint` 读取已有文件；`parse_bit_header` 和 `parse_ltx` 可核对已有产物。它们不证明综合、实现或硬件通过。 |
 | 已授权修改 RTL 的快速语法检查 | `verilog_compile_check` 使用已安装的 iverilog/verilator；SKIP 记录为未执行。结果不能代替 Vivado 综合与功能验证。 |
 
 遇到版本相关 Tcl/报告格式、工具崩溃或许可/库问题，按官方文档路径核对具体版本和错误签名。修复结果用同一输入与受影响阶段复测，记录消除、保留和新增问题。没有 EDA 时继续文件分析及可执行步骤准备，将必须现场验证的命令、前提和通过条件具体列出。

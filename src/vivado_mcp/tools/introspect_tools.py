@@ -16,6 +16,8 @@ import json
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp.analysis.bd_parser import format_bd as _format_bd
+from vivado_mcp.analysis.bd_parser import parse_bd as _parse_bd
 from vivado_mcp.analysis.bit_header_parser import format_bit as _format_bit
 from vivado_mcp.analysis.bit_header_parser import parse_bit as _parse_bit
 from vivado_mcp.analysis.ltx_parser import format_ltx as _format_ltx
@@ -33,6 +35,29 @@ async def parse_xpr(file_path: str, ctx: Context = None) -> str:
     except (OSError, ValueError) as e:
         return f"[ERROR] .xpr 解析失败: {e}"
     return _format_xpr(cfg)
+
+
+@mcp.tool()
+async def parse_bd(
+    file_path: str,
+    section: str = "summary",
+    cell: str = "",
+    filter_keyword: str = "",
+    max_params: int = 60,
+    ctx: Context = None,
+) -> str:
+    """离线解析 Vivado .bd(JSON) 的 IP/参数/端口/网线/地址映射，无需 Vivado。"""
+    try:
+        summary = await asyncio.to_thread(_parse_bd, file_path)
+        return _format_bd(
+            summary,
+            section=section,
+            cell=cell,
+            filter_keyword=filter_keyword,
+            max_params=max_params,
+        )
+    except (OSError, ValueError) as e:
+        return f"[ERROR] .bd 解析失败: {e}"
 
 
 @mcp.tool()
