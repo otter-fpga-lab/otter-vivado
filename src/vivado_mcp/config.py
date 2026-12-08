@@ -46,8 +46,47 @@ def _selected_path(path: str, source: str) -> str:
     return normalize_path(os.path.abspath(expanded))
 
 
+_VIVADO_DIR_VER_RE = re.compile(r"^(20\d{2}\.\d+(?:\.\d+)?)(?:[_-](.+))?$")
+_FMSH_VARIANT_TOKENS = (
+    "fmsh",
+    "fmk",
+    "jfmp",
+    "fmp",
+    "jfm",
+    "fmql",
+    "procise",
+    "fudan",
+)
+_FMSH_COMPAT_TAG_RE = re.compile(
+    r"^(?:7a\d+t?|7k\d+t?|(?:325t|410t|690t)(?:_(?:325t|410t|690t))*)$",
+    re.IGNORECASE,
+)
+
+
+def get_vivado_variant_info(vivado_path: str) -> tuple[str, str, str]:
+    """从 Vivado 安装路径提取 ``(version, variant_tag, vendor)``（不启动 EDA）。"""
+    parts = normalize_path(vivado_path).split("/")
+    for i, part in enumerate(parts):
+        if part.lower() == "vivado" and i + 1 < len(parts):
+            candidate = parts[i + 1]
+            m = _VIVADO_DIR_VER_RE.fullmatch(candidate)
+            if m:
+                ver = m.group(1)
+                variant = (m.group(2) or "").strip()
+                v_low = variant.lower()
+                is_fmsh = bool(
+                    v_low
+                    and (
+                        any(tok in v_low for tok in _FMSH_VARIANT_TOKENS)
+                        or _FMSH_COMPAT_TAG_RE.fullmatch(v_low)
+                    )
+                )
+                return ver, variant, ("Fudan Micro" if is_fmsh else "AMD")
+    return "unknown", "", "AMD"
+
+
 def _default_candidates() -> list[str]:
-    """全局排序默认安装，避免旧版 D 盘安装压过新版 C 盘安装。"""
+    """全局排序默认安装，避免旧版或定制补丁版压过标准新版安装。"""
     paths = {
         normalize_path(os.path.abspath(path))
         for pattern in _default_install_globs()
@@ -56,9 +95,10 @@ def _default_candidates() -> list[str]:
     }
 
     def order(path):
-        version = get_vivado_version(path)
+        version, variant, _vendor = get_vivado_variant_info(path)
         numbers = tuple(map(int, version.split("."))) if version != "unknown" else ()
-        return numbers, path
+        is_standard = 1 if (version != "unknown" and not variant) else 0
+        return numbers, is_standard, path
 
     return sorted(paths, key=order, reverse=True)
 
@@ -102,13 +142,8 @@ def find_vivado(vivado_path: str | None = None) -> str:
 
 def get_vivado_version(vivado_path: str) -> str:
     """从路径推断版本号，不执行 Vivado，也不构成实际版本验证。"""
-    parts = normalize_path(vivado_path).split("/")
-    for i, part in enumerate(parts):
-        if part.lower() == "vivado" and i + 1 < len(parts):
-            candidate = parts[i + 1]
-            if re.fullmatch(r"20\d{2}\.\d+(?:\.\d+)?", candidate):
-                return candidate
-    return "unknown"
+    version, _variant, _vendor = get_vivado_variant_info(vivado_path)
+    return version
 
 
 def list_vivado_installations() -> dict:
@@ -123,9 +158,24 @@ def list_vivado_installations() -> dict:
             return
         path = normalize_path(os.path.abspath(path))
         key = os.path.normcase(path)
-        item = found.setdefault(key, {
-            "path": path, "version_from_path": get_vivado_version(path), "sources": [],
-        })
+        ver, variant, vendor = get_vivado_variant_info(path)
+        if vendor == "Fudan Micro":
+            disp = f"复旦微 · Vivado {ver} ({variant})" if variant else f"复旦微 · Vivado {ver}"
+        elif variant:
+            disp = f"Vivado {ver} ({variant})"
+        else:
+            disp = f"Vivado {ver}" if ver != "unknown" else "Vivado"
+        item = found.setdefault(
+            key,
+            {
+                "path": path,
+                "version_from_path": ver,
+                "variant": variant,
+                "vendor": vendor,
+                "display_label": disp,
+                "sources": [],
+            },
+        )
         if source not in item["sources"]:
             item["sources"].append(source)
 

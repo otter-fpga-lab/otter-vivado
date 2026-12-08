@@ -833,3 +833,80 @@ async def test_console_open_folder_enforces_whitelist_guard(tmp_path: Path):
             await execute_console_action(app_ctx, action="open_folder", path=str(outside_dir))
     finally:
         await app_ctx.batch_jobs.close()
+
+
+def test_canonical_part_naming_and_fudan_micro_datasheet_alignment(tmp_path: Path):
+    assert (
+        batch_jobs.canonicalize_part_name("7k325ti-fbg676", speed_grade="-2L")
+        == "xc7k325tifbg676-2L"
+    )
+    assert (
+        batch_jobs.canonicalize_part_name("zu7ev-ffvc1156", speed_grade="-2-e")
+        == "xczu7ev-ffvc1156-2-e"
+    )
+    assert (
+        batch_jobs.canonicalize_part_name("xc7k325t_fmk230tffg676-2")
+        == "xc7k325t_fmk230tffg676-2"
+    )
+    assert batch_jobs.canonicalize_part_name("jfm7k325tffg900-2") == "jfm7k325tffg900-2"
+
+    k7 = batch_jobs.parse_part_datasheet_info("xc7k325tifbg676-2L")
+    assert (k7["chip"], k7["package"], k7["speed"]) == ("XC7K325TI", "FBG676", "-2L")
+
+    fmk = batch_jobs.infer_toolchain_meta(
+        part="xc7k325t_fmk230tffg676-2",
+        version="2022.1",
+        vivado_path="C:/Xilinx/Vivado/2022.1_fmk230t_fmk300t/bin/vivado.bat",
+    )
+    assert fmk["vendor"] == "Fudan Micro"
+    assert fmk["tool"] == "Vivado (FMSH)"
+    assert fmk["chip"] == "FMK230T (兼容 XC7K325T)"
+    assert fmk["package"] == "FFG676"
+
+    jfm = batch_jobs.parse_part_datasheet_info("jfm7k325tffg900-2")
+    assert (jfm["chip"], jfm["package"], jfm["speed"]) == ("JFM7K325T", "FFG900", "-2")
+
+    # Report header Device + Speed File must assemble canonical part
+    rpt_dir = tmp_path / "ooc_rpt"
+    rpt_dir.mkdir()
+    (rpt_dir / "util.rpt").write_text(
+        "| Tool Version : Vivado v.2024.2 (win64)\n"
+        "| Design       : TOP_DEMO\n"
+        "| Device       : 7k325ti-fbg676\n"
+        "| Speed File   : -2L  PRODUCTION 1.23\n",
+        encoding="utf-8",
+    )
+    parsed = batch_jobs.parse_directory_reports(rpt_dir)
+    assert parsed["inferred_part"] == "xc7k325tifbg676-2L"
+
+
+def test_vivado_proxy_state_dedup_and_console_html_upgrades(monkeypatch, tmp_path: Path):
+    from vivado_mcp import mcp_proxy
+
+    state_file = tmp_path / "proxy_state.json"
+    monkeypatch.setenv(mcp_proxy.ENV_PROXY_STATE_FILE, str(state_file))
+    monkeypatch.setenv(mcp_proxy.ENV_WORKER_GEN, "1")
+
+    writes: list[Path] = []
+    orig_write = mcp_proxy._atomic_write_json
+
+    def spy_write(path: Path, payload: dict) -> None:
+        writes.append(path)
+        orig_write(path, payload)
+
+    monkeypatch.setattr(mcp_proxy, "_atomic_write_json", spy_write)
+    mcp_proxy.write_worker_proxy_state(busy=False, console_port=18765, force=True)
+    mcp_proxy.write_worker_proxy_state(busy=False, console_port=18765)
+    assert len(writes) == 1
+    mcp_proxy.write_worker_proxy_state(busy=True, busy_reason="build", console_port=18765)
+    assert len(writes) == 2
+
+    html = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "vivado_mcp"
+        / "web"
+        / "console.html"
+    ).read_text(encoding="utf-8")
+    for tok in ("手册对照", "占整片", "仅看 ≥1%", "visibilitychange", "gui-live-banner"):
+        assert tok in html, f"missing expected UI token {tok!r}"

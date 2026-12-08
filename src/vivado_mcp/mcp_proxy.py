@@ -93,6 +93,8 @@ def _parse_fingerprint(raw: str) -> tuple[int, int] | None:
 
 
 _PROCESS_START_FP = compute_source_fingerprint(_DEFAULT_WATCH_ROOT)
+_LAST_PROXY_STATE_LOCK = threading.Lock()
+_LAST_PROXY_STATE_KEY: tuple[str, int, str, bool, str, int | None] | None = None
 
 
 def default_proxy_runtime_dir() -> Path:
@@ -135,22 +137,40 @@ def write_worker_proxy_state(
     busy: bool,
     busy_reason: str = "",
     console_port: int | None = None,
+    force: bool = False,
 ) -> None:
-    """Called by worker to publish active-session busy state & Console port to proxy."""
+    """Called by worker to publish active-session busy state & Console port to proxy.
+
+    Deduplicates unchanged writes so idle workers perform zero disk I/O.
+    """
+    global _LAST_PROXY_STATE_KEY
     state_raw = os.environ.get(ENV_PROXY_STATE_FILE, "").strip()
     if not state_raw:
         return
+    norm_port = (
+        int(console_port) if isinstance(console_port, int) and console_port > 0 else None
+    )
+    norm_busy = bool(busy)
+    norm_reason = str(busy_reason or "")
+    pid = os.getpid()
+    gen = os.environ.get(ENV_WORKER_GEN, "")
+    state_key = (state_raw, pid, gen, norm_busy, norm_reason, norm_port)
+    state_path = Path(state_raw)
+    if not force:
+        with _LAST_PROXY_STATE_LOCK:
+            if _LAST_PROXY_STATE_KEY == state_key and state_path.is_file():
+                return
     payload: dict[str, Any] = {
-        "pid": os.getpid(),
-        "gen": os.environ.get(ENV_WORKER_GEN, ""),
-        "busy": bool(busy),
-        "busy_reason": str(busy_reason or ""),
-        "console_port": (
-            int(console_port) if isinstance(console_port, int) and console_port > 0 else None
-        ),
+        "pid": pid,
+        "gen": gen,
+        "busy": norm_busy,
+        "busy_reason": norm_reason,
+        "console_port": norm_port,
         "updated_at": time.time(),
     }
-    _atomic_write_json(Path(state_raw), payload)
+    _atomic_write_json(state_path, payload)
+    with _LAST_PROXY_STATE_LOCK:
+        _LAST_PROXY_STATE_KEY = state_key
 
 
 def get_backend_reload_status(
@@ -291,7 +311,7 @@ class StdioMcpProxy:
         watch_root: Path | None = None,
         state_dir: Path | None = None,
         debounce_sec: float = 0.8,
-        poll_interval_sec: float = 0.4,
+        poll_interval_sec: float = 1.5,
         handshake_timeout_sec: float = 20.0,
         auto_reload: bool | None = None,
         stdin_stream: BinaryIO | None = None,
@@ -305,6 +325,11 @@ class StdioMcpProxy:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.debounce_sec = max(0.05, float(debounce_sec))
         self.poll_interval_sec = max(0.05, float(poll_interval_sec))
+        self._fp_scan_interval_sec = (
+            max(self.poll_interval_sec, 4.0)
+            if self.poll_interval_sec >= 1.0
+            else self.poll_interval_sec
+        )
         self.handshake_timeout_sec = max(1.0, float(handshake_timeout_sec))
         if auto_reload is None:
             env_auto = os.environ.get(ENV_AUTO_RELOAD, "1").strip().lower()
@@ -662,7 +687,7 @@ class StdioMcpProxy:
     def _check_source_change(self, *, now: float, immediate: bool = False) -> bool:
         if not self.auto_reload:
             return False
-        if not immediate and (now - self._last_fp_scan) < self.poll_interval_sec:
+        if not immediate and (now - self._last_fp_scan) < self._fp_scan_interval_sec:
             return False
         self._last_fp_scan = now
         cur = compute_source_fingerprint(self.watch_root)

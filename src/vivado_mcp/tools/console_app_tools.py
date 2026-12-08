@@ -78,6 +78,149 @@ _ALLOWED_REPORT_EXTS = frozenset({".rpt", ".log", ".txt"})
 
 _EXTERNAL_ROOTS_LOCK = threading.Lock()
 _EXTERNAL_ALLOWED_ROOTS: list[Path] = []
+_STATE_CACHE_LOCK = threading.Lock()
+_INSTALLS_CACHE: tuple[float, tuple[str, str], dict[str, Any]] | None = None
+_TELEMETRY_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
+_PROJECT_CTX_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+_ENRICH_ITEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_INSTALLS_TTL_SEC = 60.0
+_TELEMETRY_TTL_SEC = 1.5
+_PROJECT_CTX_TTL_SEC = 5.0
+_ORIG_LIST_VIVADO_INSTALLATIONS = list_vivado_installations
+_ORIG_COLLECT_SYSTEM_TELEMETRY = collect_system_telemetry
+_ORIG_COLLECT_PROJECT_CONTEXT = collect_project_context
+_ORIG_ENRICH_BATCH_JOB = enrich_batch_job_from_runs
+_ORIG_ENRICH_REMOTE_RUN = enrich_remote_run_from_runs
+_ORIG_COMPUTE_BUILD_ETA = compute_build_eta
+_ORIG_COMPUTE_BUILD_PIPELINE = compute_build_pipeline
+_ORIG_INFER_TOOLCHAIN_META = infer_toolchain_meta
+
+_ENRICH_CACHED_FIELDS = (
+    "runs_dir",
+    "xpr_path",
+    "project",
+    "project_name",
+    "part",
+    "top",
+    "vivado_version",
+    "utilization",
+    "utilization_source",
+    "pblock_utilization",
+    "pblock_utilization_source",
+    "timing",
+    "diagnostics",
+    "reports",
+    "eta",
+    "pipeline",
+    "job_role",
+    "script_label",
+    "tool_meta",
+    "hier_utilization_report",
+    "dcp_path",
+    "build_elapsed_sec",
+    "session_uptime_sec",
+)
+
+
+def invalidate_console_caches() -> None:
+    """清空控制台短期聚合缓存（任务变更、提取模块资源或进程清理后立即生效）。"""
+    global _TELEMETRY_CACHE
+    with _STATE_CACHE_LOCK:
+        _TELEMETRY_CACHE = None
+        _PROJECT_CTX_CACHE.clear()
+        _ENRICH_ITEM_CACHE.clear()
+
+
+def _cached_list_vivado_installations() -> dict[str, Any]:
+    global _INSTALLS_CACHE
+    if list_vivado_installations is not _ORIG_LIST_VIVADO_INSTALLATIONS:
+        return list_vivado_installations()
+    env_sig = (os.environ.get("VIVADO_PATH", ""), os.environ.get("PATH", ""))
+    now = time.monotonic()
+    with _STATE_CACHE_LOCK:
+        if (
+            _INSTALLS_CACHE is not None
+            and _INSTALLS_CACHE[1] == env_sig
+            and (now - _INSTALLS_CACHE[0]) < _INSTALLS_TTL_SEC
+        ):
+            return copy.deepcopy(_INSTALLS_CACHE[2])
+    data = list_vivado_installations()
+    with _STATE_CACHE_LOCK:
+        _INSTALLS_CACHE = (time.monotonic(), env_sig, copy.deepcopy(data))
+    return data
+
+
+def _cached_collect_system_telemetry(
+    known_pids: dict[int, dict[str, Any]], *, has_attached_gui: bool
+) -> dict[str, Any]:
+    global _TELEMETRY_CACHE
+    if collect_system_telemetry is not _ORIG_COLLECT_SYSTEM_TELEMETRY:
+        return collect_system_telemetry(known_pids, has_attached_gui=has_attached_gui)
+    key = (
+        tuple(
+            sorted(
+                (
+                    int(pid),
+                    str(info.get("owner_client") or ""),
+                    bool(info.get("is_attached_gui")),
+                    bool(info.get("owner_alive")),
+                )
+                for pid, info in known_pids.items()
+            )
+        ),
+        bool(has_attached_gui),
+    )
+    now = time.monotonic()
+    with _STATE_CACHE_LOCK:
+        if (
+            _TELEMETRY_CACHE is not None
+            and _TELEMETRY_CACHE[1] == key
+            and (now - _TELEMETRY_CACHE[0]) < _TELEMETRY_TTL_SEC
+        ):
+            return copy.deepcopy(_TELEMETRY_CACHE[2])
+    data = collect_system_telemetry(known_pids, has_attached_gui=has_attached_gui)
+    with _STATE_CACHE_LOCK:
+        _TELEMETRY_CACHE = (time.monotonic(), key, copy.deepcopy(data))
+    return data
+
+
+def _quick_path_mtime_sig(path_str: str) -> int:
+    if not path_str:
+        return 0
+    try:
+        return int(Path(path_str).stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
+def _quick_runs_sig(
+    xpr_path: str, runs_dir: str, output_dir: str, memo: dict[str, tuple[int, ...]]
+) -> tuple[int, ...]:
+    key = f"{xpr_path}|{runs_dir}|{output_dir}"
+    if key in memo:
+        return memo[key]
+    rd = runs_dir
+    if not rd and xpr_path:
+        xp = Path(xpr_path)
+        cand = xp.parent / f"{xp.stem}.runs"
+        if cand.is_dir():
+            rd = str(cand)
+    sig_parts: list[int] = [_quick_path_mtime_sig(xpr_path), _quick_path_mtime_sig(output_dir)]
+    if rd:
+        rd_p = Path(rd)
+        if rd_p.name.lower() in {"impl_1", "synth_1"} and rd_p.parent.name.lower().endswith(
+            ".runs"
+        ):
+            rd_p = rd_p.parent
+        sig_parts.append(_quick_path_mtime_sig(str(rd_p)))
+        for sub in ("impl_1", "synth_1"):
+            sp = rd_p / sub
+            sig_parts.append(_quick_path_mtime_sig(str(sp)))
+            sig_parts.append(_quick_path_mtime_sig(str(sp / "runme.log")))
+            sig_parts.append(_quick_path_mtime_sig(str(sp / ".vivado.end.rst")))
+    res = tuple(sig_parts)
+    memo[key] = res
+    return res
 _RE_EXT_PHASE = re.compile(
     r"^\s*(Phase\s+\d+(?:\.\d+)?\b[^|\r\n]*|Start(?:ing)?\s+[^:\r\n]+|"
     r"Command:\s+\S+|INFO:\s*\[(?:Synth|Opt|Place|Route|Vivado)\b[^\]\r\n]*\][^\r\n]{0,80})",
@@ -849,6 +992,15 @@ def _enrich_etas_sync(
 ) -> dict[str, dict[str, Any]]:
     project_contexts: dict[str, dict[str, Any]] = {}
     scanned_roots: set[str] = set()
+    runs_sig_memo: dict[str, tuple[int, ...]] = {}
+    hier_cache_sig = _quick_path_mtime_sig(str(_hier_cache_dir()))
+    can_cache_enrich = (
+        enrich_batch_job_from_runs is _ORIG_ENRICH_BATCH_JOB
+        and enrich_remote_run_from_runs is _ORIG_ENRICH_REMOTE_RUN
+        and compute_build_eta is _ORIG_COMPUTE_BUILD_ETA
+        and compute_build_pipeline is _ORIG_COMPUTE_BUILD_PIPELINE
+        and infer_toolchain_meta is _ORIG_INFER_TOOLCHAIN_META
+    )
 
     def _remember_project_context(xpr_path: Any, runs_dir: Any) -> None:
         raw_xpr = str(xpr_path or "").strip()
@@ -865,7 +1017,26 @@ def _enrich_etas_sync(
             return
         if hkey:
             scanned_roots.add(hkey)
+        ctx_key = (os.path.normcase(raw_xpr), os.path.normcase(raw_rd))
+        ctx_info: dict[str, Any] | None = None
+        use_ctx_cache = collect_project_context is _ORIG_COLLECT_PROJECT_CONTEXT
+        if use_ctx_cache:
+            now_c = time.monotonic()
+            with _STATE_CACHE_LOCK:
+                hit = _PROJECT_CTX_CACHE.get(ctx_key)
+                if hit is not None and (now_c - hit[0]) < _PROJECT_CTX_TTL_SEC:
+                    ctx_info = copy.deepcopy(hit[1])
+                    if ctx_info and ctx_info.get("project_root"):
+                        pkey = _norm_proj_key(ctx_info["project_root"])
+                        scanned_roots.add(pkey)
+                        project_contexts[pkey] = ctx_info
+                    return
         ctx_info = collect_project_context(xpr_path=raw_xpr or None, runs_dir=raw_rd or None)
+        if use_ctx_cache:
+            with _STATE_CACHE_LOCK:
+                if len(_PROJECT_CTX_CACHE) >= 32:
+                    _PROJECT_CTX_CACHE.clear()
+                _PROJECT_CTX_CACHE[ctx_key] = (time.monotonic(), copy.deepcopy(ctx_info))
         if ctx_info and ctx_info.get("project_root"):
             pkey = _norm_proj_key(ctx_info["project_root"])
             scanned_roots.add(pkey)
@@ -874,6 +1045,40 @@ def _enrich_etas_sync(
     for job in batch_jobs:
         if not isinstance(job, dict):
             continue
+        job_status = str(job.get("status") or "").lower()
+        cache_key: tuple[Any, ...] | None = None
+        if can_cache_enrich and job_status not in {"running", "queued"} and not job.get("external"):
+            rsig = _quick_runs_sig(
+                str(job.get("xpr_path") or ""),
+                str(job.get("runs_dir") or ""),
+                str(job.get("output_dir") or ""),
+                runs_sig_memo,
+            )
+            cache_key = (
+                "batch",
+                str(job.get("job_id") or ""),
+                job_status,
+                job.get("finished_at"),
+                job.get("elapsed_sec"),
+                str(job.get("part") or ""),
+                str(job.get("top") or ""),
+                str(job.get("vivado_version") or ""),
+                str(job.get("profile") or ""),
+                str(job.get("xpr_path") or ""),
+                str(job.get("runs_dir") or ""),
+                str(job.get("output_dir") or ""),
+                str(job.get("log_path") or ""),
+                rsig,
+                hier_cache_sig,
+            )
+            with _STATE_CACHE_LOCK:
+                cached = _ENRICH_ITEM_CACHE.get(cache_key)
+            if cached is not None:
+                for k, v in cached.items():
+                    job[k] = copy.deepcopy(v)
+                with contextlib.suppress(Exception):
+                    _remember_project_context(job.get("xpr_path"), job.get("runs_dir"))
+                continue
         with contextlib.suppress(Exception):
             enrich_batch_job_from_runs(job)
         with contextlib.suppress(Exception):
@@ -909,15 +1114,52 @@ def _enrich_etas_sync(
                 part=str(job.get("part") or ""),
                 version=str(job.get("vivado_version") or ""),
                 profile=str(job.get("profile") or ""),
+                vivado_path=str(job.get("vivado_path") or ""),
             )
         with contextlib.suppress(Exception):
             _enrich_hier_and_dcp_for_item(job)
+        if cache_key is not None:
+            snap = {k: copy.deepcopy(job[k]) for k in _ENRICH_CACHED_FIELDS if k in job}
+            with _STATE_CACHE_LOCK:
+                if len(_ENRICH_ITEM_CACHE) >= 128:
+                    _ENRICH_ITEM_CACHE.clear()
+                _ENRICH_ITEM_CACHE[cache_key] = snap
         with contextlib.suppress(Exception):
             _remember_project_context(job.get("xpr_path"), job.get("runs_dir"))
 
     for rr in remote_runs:
         if not isinstance(rr, dict):
             continue
+        rr_status = str(rr.get("status") or rr.get("state") or "").lower()
+        rr_cache_key: tuple[Any, ...] | None = None
+        if can_cache_enrich and not rr.get("alive") and rr_status not in {"running", "queued"}:
+            rsig = _quick_runs_sig(
+                str(rr.get("xpr_path") or ""),
+                str(rr.get("runs_dir") or rr.get("run_dir") or ""),
+                "",
+                runs_sig_memo,
+            )
+            rr_cache_key = (
+                "remote",
+                str(rr.get("entry_id") or rr.get("session_id") or ""),
+                rr_status,
+                rr.get("updated_at"),
+                str(rr.get("part") or ""),
+                str(rr.get("xpr_path") or ""),
+                str(rr.get("runs_dir") or rr.get("run_dir") or ""),
+                rsig,
+                hier_cache_sig,
+            )
+            with _STATE_CACHE_LOCK:
+                cached_rr = _ENRICH_ITEM_CACHE.get(rr_cache_key)
+            if cached_rr is not None:
+                for k, v in cached_rr.items():
+                    rr[k] = copy.deepcopy(v)
+                with contextlib.suppress(Exception):
+                    _remember_project_context(
+                        rr.get("xpr_path"), rr.get("runs_dir") or rr.get("run_dir")
+                    )
+                continue
         with contextlib.suppress(Exception):
             enrich_remote_run_from_runs(rr)
         with contextlib.suppress(Exception):
@@ -950,9 +1192,16 @@ def _enrich_etas_sync(
                 part=str(rr.get("part") or ""),
                 version=str(rr.get("vivado_version") or ""),
                 profile=str(rr.get("profile") or ""),
+                vivado_path=str(rr.get("vivado_path") or ""),
             )
         with contextlib.suppress(Exception):
             _enrich_hier_and_dcp_for_item(rr)
+        if rr_cache_key is not None:
+            snap_rr = {k: copy.deepcopy(rr[k]) for k in _ENRICH_CACHED_FIELDS if k in rr}
+            with _STATE_CACHE_LOCK:
+                if len(_ENRICH_ITEM_CACHE) >= 128:
+                    _ENRICH_ITEM_CACHE.clear()
+                _ENRICH_ITEM_CACHE[rr_cache_key] = snap_rr
         with contextlib.suppress(Exception):
             _remember_project_context(rr.get("xpr_path"), rr.get("runs_dir") or rr.get("run_dir"))
 
@@ -1004,6 +1253,33 @@ def _enrich_etas_sync(
     for insp in inspected_targets:
         if not isinstance(insp, dict):
             continue
+        insp_status = str(insp.get("status") or "").lower()
+        insp_cache_key: tuple[Any, ...] | None = None
+        if can_cache_enrich and insp_status not in {"running", "queued"}:
+            rsig = _quick_runs_sig(
+                str(insp.get("xpr_path") or ""),
+                str(insp.get("output_dir") or ""),
+                str(insp.get("output_dir") or ""),
+                runs_sig_memo,
+            )
+            insp_cache_key = (
+                "inspected",
+                str(insp.get("target_path") or ""),
+                insp_status,
+                insp.get("inspected_at"),
+                str(insp.get("part") or ""),
+                str(insp.get("vivado_version") or ""),
+                rsig,
+                hier_cache_sig,
+            )
+            with _STATE_CACHE_LOCK:
+                cached_insp = _ENRICH_ITEM_CACHE.get(insp_cache_key)
+            if cached_insp is not None:
+                for k, v in cached_insp.items():
+                    insp[k] = copy.deepcopy(v)
+                with contextlib.suppress(Exception):
+                    _remember_project_context(insp.get("xpr_path"), insp.get("output_dir"))
+                continue
         with contextlib.suppress(Exception):
             backfill_violating_paths_for_item(insp)
         with contextlib.suppress(Exception):
@@ -1031,6 +1307,12 @@ def _enrich_etas_sync(
             )
         with contextlib.suppress(Exception):
             _enrich_hier_and_dcp_for_item(insp)
+        if insp_cache_key is not None:
+            snap_insp = {k: copy.deepcopy(insp[k]) for k in _ENRICH_CACHED_FIELDS if k in insp}
+            with _STATE_CACHE_LOCK:
+                if len(_ENRICH_ITEM_CACHE) >= 128:
+                    _ENRICH_ITEM_CACHE.clear()
+                _ENRICH_ITEM_CACHE[insp_cache_key] = snap_insp
         with contextlib.suppress(Exception):
             _remember_project_context(insp.get("xpr_path"), insp.get("output_dir"))
 
@@ -1092,7 +1374,7 @@ async def collect_console_state(
 
     hub_task = asyncio.create_task(_recover_shared_hub())
     sessions_task = asyncio.create_task(_safe_sessions())
-    installs_task = asyncio.to_thread(list_vivado_installations)
+    installs_task = asyncio.to_thread(_cached_list_vivado_installations)
     inspected_task = asyncio.to_thread(app_ctx.batch_jobs.list_inspected)
     jobs_task = asyncio.to_thread(app_ctx.batch_jobs.list_jobs, limit=30)
     remote_task = asyncio.to_thread(_safe_remote_runs)
@@ -1124,7 +1406,7 @@ async def collect_console_state(
         sessions, batch_jobs, remote_runs, local_client
     )
     system = await asyncio.to_thread(
-        collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
+        _cached_collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
     )
     ext_jobs, ext_roots = await asyncio.to_thread(
         _synthesize_external_vivado_jobs, system, batch_jobs
@@ -1527,6 +1809,16 @@ async def execute_console_action(
 ) -> tuple[str, dict[str, Any]]:
     """执行控制台交互操作并返回 ``(text_summary, structured_payload)``。"""
     act = (action or "").strip()
+    if act in {
+        "inspect_path",
+        "remove_inspected",
+        "extract_hier_utilization",
+        "cancel_job",
+        "clear_finished",
+        "kill_process",
+        "cleanup_stale_registry",
+    }:
+        invalidate_console_caches()
     if act == "inspect_path":
         if not path or not path.strip():
             raise ValueError("inspect_path 操作需要传入 path")

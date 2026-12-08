@@ -237,7 +237,7 @@ async def _proxy_state_heartbeat(app_ctx: AppContext) -> None:
             busy_reason=reason,
             console_port=_active_console_port(app_ctx),
         )
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(2.5)
 
 
 @asynccontextmanager

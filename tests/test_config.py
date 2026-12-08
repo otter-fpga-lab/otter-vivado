@@ -166,3 +166,44 @@ def test_versions_expands_home_environment_path_before_listing(tmp_path, monkeyp
     item, = report["installations"]
     assert item["path"] == report["selected_path"] == exe.as_posix()
     assert item["sources"] == ["VIVADO_PATH"]
+
+
+def test_fudan_micro_variant_installs_parse_version_and_prefer_standard_default(
+    tmp_path, monkeypatch
+):
+    from vivado_mcp import config
+
+    monkeypatch.delenv("VIVADO_PATH", raising=False)
+    monkeypatch.setattr(config.shutil, "which", lambda *a, **kw: None)
+    root = tmp_path / "Vivado"
+    dirs = [
+        "2022.1_jfmp130_synth",
+        "2022.1_fmk230t_fmk300t",
+        "2022.1_325t_410t_690t",
+        "2022.1",
+        "2018.3_7a50t",
+    ]
+    for name in dirs:
+        exe = root / name / "bin" / "vivado.bat"
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+
+    monkeypatch.setattr(
+        config, "_default_install_globs", lambda: [str(root / "*" / "bin" / "vivado.bat")]
+    )
+    assert (
+        config.get_vivado_version(str(root / "2022.1_fmk230t_fmk300t/bin/vivado.bat")) == "2022.1"
+    )
+    assert config.get_vivado_variant_info(str(root / "2022.1_jfmp130_synth/bin/vivado.bat")) == (
+        "2022.1",
+        "jfmp130_synth",
+        "Fudan Micro",
+    )
+    # Standard 2022.1 must beat suffixed Fudan Micro 2022.1_* variants as default find_vivado()
+    assert config.find_vivado() == (root / "2022.1" / "bin" / "vivado.bat").as_posix()
+    report = list_vivado_installations()
+    by_ver_var = {(i["version_from_path"], i["variant"]): i for i in report["installations"]}
+    assert by_ver_var[("2022.1", "fmk230t_fmk300t")]["vendor"] == "Fudan Micro"
+    assert by_ver_var[("2022.1", "325t_410t_690t")]["vendor"] == "Fudan Micro"
+    assert by_ver_var[("2018.3", "7a50t")]["vendor"] == "Fudan Micro"
+    assert by_ver_var[("2022.1", "")]["vendor"] == "AMD"

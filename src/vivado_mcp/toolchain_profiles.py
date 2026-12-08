@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from vivado_mcp.config import get_vivado_version, normalize_path
+from vivado_mcp.config import get_vivado_variant_info, get_vivado_version, normalize_path
 from vivado_mcp.project_layout import user_cache_root
 
 if sys.version_info >= (3, 11):
@@ -113,7 +113,11 @@ def _discover_auto_profiles() -> dict[str, ToolchainProfile]:
             norm = normalize_path(os.path.abspath(raw))
             tag = Path(raw).parent.parent.name
             safe_tag = re.sub(r"[^A-Za-z0-9]+", "_", tag).strip("_").lower()
-            is_fmsh = "fmk" in safe_tag or "fmsh" in safe_tag
+            _ver, _variant, detected_vendor = get_vivado_variant_info(norm)
+            is_fmsh = (
+                detected_vendor == "Fudan Micro"
+                or any(tok in safe_tag for tok in ("fmk", "fmsh", "jfmp", "fmp", "jfm", "fmql"))
+            )
             prof_name = f"fmsh_{safe_tag}" if is_fmsh else f"xilinx_{safe_tag}"
             if prof_name in found:
                 continue
@@ -121,7 +125,7 @@ def _discover_auto_profiles() -> dict[str, ToolchainProfile]:
             if is_fmsh and sys.platform == "win32":
                 # 仅探测标准默认安装位置，存在时注入子进程隔离变量
                 for env_k, candidates in (
-                    ("JFM_PATH", ("C:/FDW/kits_5_4_0_2/JFM_Kits",)),
+                    ("JFM_PATH", ("C:/FDW/kits_5_4_0_2/JFM_Kits", "C:/FDW/JFM_Kits")),
                     ("FMSH_PROCISE_PATH", ("C:/FudanMicro/Procise",)),
                     ("FMSH_HWDT_PATH", ("C:/Program Files/FudanMicro/VultureHWDT",)),
                 ):

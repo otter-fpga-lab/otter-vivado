@@ -226,9 +226,11 @@ const ui = {
   hierCache: {}, // path or "dcp:<path>" -> { loading, error, path, name, hier }
   hierView: "tree", // "tree" | "flat"
   hierSort: "lut", // "lut" | "ff" | "bram" | "uram" | "dsp"
+  hierBasis: "design", // "design" | "chip"
   hierMaxDepth: 3,
   hierSearch: "",
   hierHideSelf: false,
+  hierHotspotOnly: false,
   hierCollapsed: new Set(),
 };
 
@@ -1158,10 +1160,22 @@ function buildWorkbenchCards(rawItems, state) {
       sorted.find((m) => m.project)?.project ||
       basename(sorted.find((m) => m.xprPath)?.xprPath).replace(/\.xpr$/i, "") ||
       primaryItem.title;
+    const isCanonicalPart = (p) => {
+      const s = String(p || "").trim();
+      if (!s) return false;
+      if (/^(?:jfm|fmql|fmk|fmp|fms)|_(?:fmk|fmp|jfm)/i.test(s)) return true;
+      return /^(?:xc|xq|xa)/i.test(s) && /-\d+[a-z0-9-]*$/i.test(s);
+    };
     const bestTop = primaryItem.top || sorted.find((m) => m.top)?.top || "";
-    const bestPart = primaryItem.part || sorted.find((m) => m.part)?.part || "";
+    const bestPart =
+      (isCanonicalPart(primaryItem.part) ? primaryItem.part : "") ||
+      sorted.find((m) => isCanonicalPart(m.part))?.part ||
+      primaryItem.part ||
+      sorted.find((m) => m.part)?.part ||
+      "";
     const bestVer = primaryItem.version || sorted.find((m) => m.version)?.version || "";
     const bestToolMeta =
+      sorted.find((m) => m.toolMeta?.version && m.toolMeta?.family && isCanonicalPart(m.toolMeta?.part_canonical || m.part))?.toolMeta ||
       sorted.find((m) => m.toolMeta?.version && m.toolMeta?.family)?.toolMeta ||
       sorted.find((m) => m.toolMeta?.version)?.toolMeta ||
       primaryItem.toolMeta ||
@@ -1240,14 +1254,33 @@ function resolveCardItem(card) {
     (chosenUid && card.members.find((m) => m.uid === chosenUid)) || card.primaryItem;
   const sessionUptimeSec =
     base.sessionUptimeSec ?? (pg.liveSession?.alive ? pg.liveSession.sessionUptimeSec : null);
+  const bestMemberPart =
+    base.part && /^(?:xc|xq|xa|jfm|fmql|fmk|fmp)/i.test(base.part) && /-\d/i.test(base.part)
+      ? base.part
+      : pg.part || base.part;
+  const bestMemberTm =
+    base.toolMeta?.version && base.toolMeta?.part_canonical === bestMemberPart
+      ? base.toolMeta
+      : pg.toolMeta || base.toolMeta;
+  const fallbackHier =
+    base.hierUtilReport ||
+    (base.jobRole === "session" ? pg.fullBuilds?.find((b) => b.hierUtilReport)?.hierUtilReport : "") ||
+    "";
+  const fallbackDcp =
+    base.dcpPath ||
+    pg.liveSession?.dcpPath ||
+    pg.fullBuilds?.find((b) => b.dcpPath)?.dcpPath ||
+    "";
   return {
     ...base,
     title: pg.projectName || base.title,
     project: base.project || pg.projectName,
     top: base.top || pg.top,
-    part: base.part || pg.part,
+    part: bestMemberPart,
     version: base.version || pg.version,
-    toolMeta: (base.toolMeta?.version ? base.toolMeta : pg.toolMeta) || base.toolMeta,
+    toolMeta: bestMemberTm,
+    hierUtilReport: fallbackHier,
+    dcpPath: fallbackDcp,
     xprPath: base.xprPath || pg.xprPath,
     runsDir: base.runsDir || pg.runsDir,
     sessionUptimeSec,
@@ -2018,6 +2051,12 @@ function applyProgressWidths(container) {
       hbar.style.width = `${Math.max(0, Math.min(100, p))}%`;
     }
   }
+  for (const dseg of container.querySelectorAll(".hier-dist-seg[data-pct]")) {
+    const p = Number(dseg.dataset.pct);
+    if (Number.isFinite(p) && p > 0) {
+      dseg.style.width = `${Math.max(0.8, Math.min(100, p))}%`;
+    }
+  }
 }
 
 function renderEtaCard(item) {
@@ -2323,11 +2362,20 @@ function renderNameplate(item) {
   const vendorKey = isFmsh ? "fmsh" : "amd";
   const toolText = tm.display || (item.version ? `Vivado ${item.version}` : "Vivado");
   const vendorPrefix = isFmsh ? "复旦微 · " : "";
+  const canonicalPart = tm.part_canonical || item.part || "";
+  const dsRef = tm.datasheet_ref || "";
+  const partTip = dsRef
+    ? `标准器件号（与 Vivado / 芯片手册对齐）：${dsRef}${tm.family ? ` · ${tm.family}` : ""} — 点击复制`
+    : "点击复制标准器件号";
   const chips = [
     `<span class="np-pill" data-vendor="${vendorKey}">${escapeHtml(vendorPrefix + toolText)}</span>`,
   ];
   if (tm.family) chips.push(`<span class="np-pill">${escapeHtml(tm.family)}</span>`);
-  if (item.part) chips.push(`<span class="np-pill mono">${escapeHtml(item.part)}</span>`);
+  if (canonicalPart) {
+    chips.push(
+      `<button type="button" class="np-pill np-pill-copy mono" data-copy-path="${escapeHtml(canonicalPart)}" title="${escapeHtml(partTip)}">${escapeHtml(canonicalPart)}</button>`
+    );
+  }
   if (item.top) chips.push(`<span class="np-pill mono">顶层 ${escapeHtml(item.top)}</span>`);
   if (item.buildElapsedText && item.buildElapsedText !== "—") {
     chips.push(`<span class="np-pill mono">构建 ${escapeHtml(item.buildElapsedText)}</span>`);
@@ -2432,8 +2480,16 @@ function renderProjectHistorySection(item) {
 
   if (liveSess) {
     const active = liveSess.uid === item._activeRunUid ? "true" : "false";
+    const hasWns =
+      liveSess.timing?.parse_status === "ok" && typeof liveSess.timing.wns === "number";
+    const wnsSpan = hasWns
+      ? `<span class="run-pill-wns" data-met="${liveSess.timing.met ? "true" : "false"}">${escapeHtml(fmtSlack(liveSess.timing.wns))}</span>`
+      : "";
+    const tip = liveSess.alive
+      ? "实时同步已挂载的 Vivado GUI 工程数据（时序、整片/按模块资源、告警与交付产物）"
+      : "上次 Vivado GUI 会话已关闭；点击可查看该工程 .runs 最新落盘时序、资源与检查点快照";
     runBtns.push(
-      `<button type="button" class="run-pill" data-select-run="${escapeHtml(liveSess.uid)}" data-active="${active}"><span class="led ${liveSess.alive ? "led-ok" : ""}"></span><span>GUI 实时视图${liveSess.alive ? "" : " (离线)"}</span></button>`
+      `<button type="button" class="run-pill" data-select-run="${escapeHtml(liveSess.uid)}" data-active="${active}" title="${escapeHtml(tip)}"><span class="led ${liveSess.alive ? "led-ok" : ""}"></span><span>GUI 实时视图${liveSess.alive ? "" : " (离线)"}</span>${wnsSpan}</button>`
     );
   }
 
@@ -2757,15 +2813,32 @@ function renderOverview(item) {
       : "";
 
   const nameplateHtml = renderNameplate(item);
+  const guiLiveBanner =
+    item.jobRole === "session"
+      ? `<div class="gui-live-banner" data-alive="${item.alive ? "true" : "false"}">
+           <span class="led ${item.alive ? "led-ok" : ""}"></span>
+           <span>${
+             item.alive
+               ? `已接入 Vivado GUI 会话${item.port ? ` (port ${escapeHtml(item.port)})` : ""} · 同步展示工程时序、整片与按模块资源、告警及交付产物（数据视图，非桌面投屏）。`
+               : "上次 Vivado GUI 会话已关闭 · 当前自动展示工程 .runs 最新落盘快照（时序、整片资源、检查点及按模块资源提取），重新挂载 GUI 后恢复实时同步。"
+           }</span>
+         </div>`
+      : "";
   const historySection = renderProjectHistorySection(item);
   const vpathsHtml = renderViolatingPathsSection(t);
   const hierSection = renderHierUtilSection(item);
   const artifactsSection = renderArtifactsSection(item);
+  const canonicalPartVal = item.toolMeta?.part_canonical || item.part || "—";
+  const datasheetRefVal = item.toolMeta?.datasheet_ref || "";
+  const datasheetMetaRow = datasheetRefVal
+    ? `<div class="meta-row"><span class="meta-k">手册对照</span><span class="meta-v">${escapeHtml(datasheetRefVal)}${item.toolMeta?.family ? ` · ${escapeHtml(item.toolMeta.family)}` : ""}</span></div>`
+    : "";
 
   el.innerHTML = `
     <div class="stack">
       ${errNote}
       ${nameplateHtml}
+      ${guiLiveBanner}
       ${historySection}
       ${pipelineSection}
       ${!pipelineSection ? etaTopSection : ""}
@@ -2803,8 +2876,9 @@ function renderOverview(item) {
           ${sessionMetaRow}
           ${projectMetaRow}
           <div class="meta-row"><span class="meta-k">Top 模块</span><span class="meta-v">${escapeHtml(item.top || "—")}</span></div>
-          <div class="meta-row"><span class="meta-k">器件 Part</span><span class="meta-v">${escapeHtml(item.part || "—")}</span></div>
-          <div class="meta-row"><span class="meta-k">工具链版本</span><span class="meta-v">${escapeHtml(item.toolMeta?.display || (item.version ? `Vivado ${item.version}` : "—"))}${item.toolMeta?.family ? ` · ${escapeHtml(item.toolMeta.family)}` : ""}</span></div>
+          <div class="meta-row"><span class="meta-k">标准器件 Part</span><span class="meta-v">${escapeHtml(canonicalPartVal)}</span></div>
+          ${datasheetMetaRow}
+          <div class="meta-row"><span class="meta-k">工具链版本</span><span class="meta-v">${escapeHtml(item.toolMeta?.display || (item.version ? `Vivado ${item.version}` : "—"))}${item.toolMeta?.vendor === "Fudan Micro" ? " · 复旦微" : ""}</span></div>
           <div class="meta-row"><span class="meta-k">构建耗时 / 状态</span><span class="meta-v">${escapeHtml(item.buildElapsedText || item.elapsedText)}${typeof item.exitCode === "number" ? ` (rc=${item.exitCode})` : ""}</span></div>
           <div class="meta-row"><span class="meta-k">输出目录</span><span class="meta-v">${escapeHtml(item.outputDir || "—")}</span></div>
           <div class="meta-row"><span class="meta-k">主日志路径</span><span class="meta-v">${escapeHtml(item.logPath || "—")}</span></div>
@@ -2916,7 +2990,7 @@ function renderHierUtilSection(item) {
     } else if (dcp) {
       bodyHtml = `
         <div class="hier-empty">
-          <span class="muted">Vivado 默认报告仅含整片汇总；检测到检查点 <code class="mono">${escapeHtml(basename(dcp))}</code>，可只读按需提取模块级资源（缓存到本地，不改动工程）。</span>
+          <span class="muted">Vivado 默认仅产出整片汇总；检测到检查点 <code class="mono">${escapeHtml(basename(dcp))}</code>，可一键只读提取按模块资源树与 Top 热点分布（本地缓存，下次秒开，不改动工程）。</span>
           <button type="button" class="btn sm primary" data-hier-extract="${escapeHtml(dcp)}">从 DCP 提取模块资源</button>
         </div>`;
     }
@@ -2926,7 +3000,10 @@ function renderHierUtilSection(item) {
     const hasUram = Boolean(h.has_uram);
     const sortKey = !hasUram && ui.hierSort === "uram" ? "lut" : ui.hierSort;
     const totals = h.totals || {};
-    const metricDenom =
+    const chipAvail = Number(item.utilization?.[sortKey]?.avail || 0);
+    const hasChipAvail = Number.isFinite(chipAvail) && chipAvail > 0;
+    const basis = hasChipAvail && ui.hierBasis === "chip" ? "chip" : "design";
+    const designDenom =
       sortKey === "ff"
         ? Number(totals.ff || 0)
         : sortKey === "bram"
@@ -2936,6 +3013,7 @@ function renderHierUtilSection(item) {
             : sortKey === "dsp"
               ? Number(totals.dsp || 0)
               : Number(totals.lut || 0);
+    const activeDenom = basis === "chip" ? chipAvail : designDenom;
     const metricVal = (r) =>
       sortKey === "ff"
         ? Number(r.ff || 0)
@@ -2947,6 +3025,84 @@ function renderHierUtilSection(item) {
               ? Number(r.dsp || 0)
               : Number(r.lut || 0);
 
+    // Summary strip (LUT breakdown + BRAM36/18 + FF + DSP)
+    const rootRow = rows[0] || {};
+    const sumPills = [];
+    if (typeof totals.lut === "number") {
+      const lutDet =
+        rootRow.logic_lut !== undefined
+          ? ` (Logic ${rootRow.logic_lut} · LUTRAM ${rootRow.lutram ?? 0} · SRL ${rootRow.srl ?? 0})`
+          : "";
+      sumPills.push(`<span class="hier-sum-chip mono">LUT <strong>${escapeHtml(totals.lut)}</strong><span class="muted">${escapeHtml(lutDet)}</span></span>`);
+    }
+    if (typeof totals.ff === "number") {
+      sumPills.push(`<span class="hier-sum-chip mono">FF <strong>${escapeHtml(totals.ff)}</strong></span>`);
+    }
+    if (typeof totals.bram === "number") {
+      const brDet =
+        rootRow.ramb36 !== undefined
+          ? ` (36K×${rootRow.ramb36} · 18K×${rootRow.ramb18 ?? 0})`
+          : "";
+      sumPills.push(`<span class="hier-sum-chip mono">BRAM <strong>${escapeHtml(totals.bram)}</strong><span class="muted">${escapeHtml(brDet)}</span></span>`);
+    }
+    if (hasUram && typeof totals.uram === "number") {
+      sumPills.push(`<span class="hier-sum-chip mono">URAM <strong>${escapeHtml(totals.uram)}</strong></span>`);
+    }
+    if (typeof totals.dsp === "number") {
+      sumPills.push(`<span class="hier-sum-chip mono">DSP <strong>${escapeHtml(totals.dsp)}</strong></span>`);
+    }
+    const summaryStripHtml = sumPills.length
+      ? `<div class="hier-summary-strip">${sumPills.join("")}</div>`
+      : "";
+
+    // Top-5 major consumers (L1 children of root for clean non-overlapping distribution)
+    const l1Rows = rows.filter((r) => Number(r.depth || 0) === 1 && metricVal(r) > 0);
+    const distPool = l1Rows.length
+      ? l1Rows
+      : rows.filter((r, idx) => idx > 0 && !r.is_self && metricVal(r) > 0);
+    const top5 = [...distPool]
+      .sort((a, b) => metricVal(b) - metricVal(a))
+      .slice(0, 5);
+    let distHtml = "";
+    if (top5.length && designDenom > 0) {
+      let coveredPct = 0;
+      const segs = [];
+      const chips = [];
+      top5.forEach((r, idx) => {
+        const mv = metricVal(r);
+        const dpct = Math.min(100, (mv / designDenom) * 100);
+        const cpct = hasChipAvail ? Math.min(100, (mv / chipAvail) * 100) : null;
+        coveredPct += dpct;
+        const isFiltered = ui.hierSearch.trim().toLowerCase() === String(r.instance || "").toLowerCase();
+        const chipTip = `${r.path || r.instance} (${r.module || "—"}) · ${sortKey.toUpperCase()} ${mv} · 占本设计 ${dpct.toFixed(1)}%${cpct !== null ? ` · 占整片 ${cpct.toFixed(2)}%` : ""} — 点击筛选该模块`;
+        segs.push(
+          `<div class="hier-dist-seg" data-slot="${idx}" data-pct="${dpct.toFixed(2)}" title="${escapeHtml(chipTip)}"></div>`
+        );
+        chips.push(
+          `<button type="button" class="hier-dist-chip${isFiltered ? " active" : ""}" data-hier-focus="${escapeHtml(r.instance)}" title="${escapeHtml(chipTip)}">
+             <span class="hier-dist-dot" data-slot="${idx}"></span>
+             <span class="mono hier-dist-name">${escapeHtml(r.instance)}</span>
+             <span class="mono hier-dist-val">${dpct.toFixed(1)}%${cpct !== null ? `<span class="muted"> (片${cpct.toFixed(1)}%)</span>` : ""}</span>
+           </button>`
+        );
+      });
+      const restPct = Math.max(0, 100 - coveredPct);
+      if (restPct >= 0.5) {
+        segs.push(
+          `<div class="hier-dist-seg" data-slot="other" data-pct="${restPct.toFixed(2)}" title="其余模块合计 ${restPct.toFixed(1)}%"></div>`
+        );
+      }
+      distHtml = `
+        <div class="hier-dist-wrap">
+          <div class="hier-dist-head">
+            <span>Top 模块 ${escapeHtml(sortKey.toUpperCase())} 分布（顶层子模块 · 点击可一键聚焦）</span>
+            <span class="mono muted">${escapeHtml(sortKey.toUpperCase())} 总计 ${escapeHtml(designDenom)}${hasChipAvail ? ` / 整片 ${escapeHtml(chipAvail)} (${((designDenom / chipAvail) * 100).toFixed(1)}%)` : ""}</span>
+          </div>
+          <div class="hier-dist-bar" aria-label="Top 模块资源分布">${segs.join("")}</div>
+          <div class="hier-dist-legend">${chips.join("")}</div>
+        </div>`;
+    }
+
     // Precompute which tree nodes have children
     const hasChild = new Set();
     for (let i = 0; i < rows.length - 1; i += 1) {
@@ -2956,12 +3112,17 @@ function renderHierUtilSection(item) {
     }
 
     const q = ui.hierSearch.trim().toLowerCase();
+    const isHotspot = (r) => {
+      if (!ui.hierHotspotOnly || Number(r.depth || 0) === 0 || activeDenom <= 0) return true;
+      return (metricVal(r) / activeDenom) * 100 >= 1.0;
+    };
     let displayRows = [];
     if (ui.hierView === "flat") {
       displayRows = rows
         .filter((r, idx) => {
           if (idx === 0 && !q) return false;
           if (ui.hierHideSelf && r.is_self) return false;
+          if (!isHotspot(r)) return false;
           if (!q) return true;
           return `${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q);
         })
@@ -2977,6 +3138,7 @@ function renderHierUtilSection(item) {
         }
         if (ui.hierHideSelf && r.is_self) continue;
         if (!q && d > ui.hierMaxDepth) continue;
+        if (!q && !isHotspot(r)) continue;
         if (q && !`${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q)) continue;
         displayRows.push(r);
         const pKey = r.path || r.instance;
@@ -2999,6 +3161,14 @@ function renderHierUtilSection(item) {
           `<button type="button" class="hier-pill${sortKey === k ? " active" : ""}" data-hier-sort="${k}">${lbl}</button>`
       )
       .join("");
+
+    const basisPills = hasChipAvail
+      ? `<div class="hier-ctrl-group">
+           <span class="hier-ctrl-lbl">基准</span>
+           <button type="button" class="hier-pill${basis === "design" ? " active" : ""}" data-hier-basis="design" title="以当前设计总用量为 100%">占设计</button>
+           <button type="button" class="hier-pill${basis === "chip" ? " active" : ""}" data-hier-basis="chip" title="以芯片整片总容量为 100%">占整片</button>
+         </div>`
+      : "";
 
     const depthPills =
       ui.hierView === "tree"
@@ -3025,7 +3195,13 @@ function renderHierUtilSection(item) {
             const collapsible = ui.hierView === "tree" && !q && !r.is_self && hasChild.has(pKey);
             const collapsed = collapsible && ui.hierCollapsed.has(pKey);
             const mv = metricVal(r);
-            const pct = metricDenom > 0 ? Math.min(100, (mv / metricDenom) * 100) : 0;
+            const pct = activeDenom > 0 ? Math.min(100, (mv / activeDenom) * 100) : 0;
+            const designPct = designDenom > 0 ? Math.min(100, (mv / designDenom) * 100) : 0;
+            const chipPct = hasChipAvail ? Math.min(100, (mv / chipAvail) * 100) : null;
+            const pctTip =
+              chipPct !== null
+                ? `占本设计 ${designPct.toFixed(2)}% · 占整片 ${chipPct.toFixed(2)}% (片容量 ${chipAvail})`
+                : `占本设计 ${designPct.toFixed(2)}%`;
             const lutTip = `Logic ${r.logic_lut ?? 0} · LUTRAM ${r.lutram ?? 0} · SRL ${r.srl ?? 0}`;
             const bramTip = `RAMB36 ${r.ramb36 ?? 0} · RAMB18 ${r.ramb18 ?? 0}`;
             const toggleBtn = collapsible
@@ -3033,11 +3209,11 @@ function renderHierUtilSection(item) {
               : `<span class="hier-toggle-pad"></span>`;
             return `
               <tr class="${r.is_self ? "hier-self-row" : ""}">
-                <td class="hier-inst-cell" data-depth="${depthAttr}" title="${escapeHtml(r.path || r.instance)}">
-                  <div class="hier-inst-wrap">${toggleBtn}<span class="mono">${escapeHtml(r.instance)}</span></div>
+                <td class="hier-inst-cell" data-depth="${depthAttr}" title="${escapeHtml(`${r.path || r.instance}（点击复制层级路径）`)}">
+                  <div class="hier-inst-wrap">${toggleBtn}<button type="button" class="hier-inst-btn mono" data-copy-path="${escapeHtml(r.path || r.instance)}">${escapeHtml(r.instance)}</button></div>
                 </td>
                 <td class="hier-mod-cell mono" title="${escapeHtml(r.module)}">${escapeHtml(r.module)}</td>
-                <td class="hier-pct-cell">
+                <td class="hier-pct-cell" title="${escapeHtml(pctTip)}">
                   <div class="hier-bar-wrap">
                     <div class="hier-bar-track"><div class="hier-bar-fill" data-pct="${pct.toFixed(1)}"></div></div>
                     <span class="mono hier-pct-num">${pct.toFixed(1)}%</span>
@@ -3054,17 +3230,21 @@ function renderHierUtilSection(item) {
       : `<tr><td colspan="${hasUram ? 8 : 7}" class="muted">没有匹配当前筛选条件的模块。</td></tr>`;
 
     bodyHtml = `
+      ${summaryStripHtml}
+      ${distHtml}
       <div class="hier-toolbar">
         <div class="hier-ctrl-group">
           <button type="button" class="hier-pill${ui.hierView === "tree" ? " active" : ""}" data-hier-view="tree">层级树</button>
           <button type="button" class="hier-pill${ui.hierView === "flat" ? " active" : ""}" data-hier-view="flat">消耗排行</button>
         </div>
         <div class="hier-ctrl-group">
-          <span class="hier-ctrl-lbl">占比/排序</span>
+          <span class="hier-ctrl-lbl">指标</span>
           ${sortPills}
         </div>
+        ${basisPills}
         ${depthPills ? `<div class="hier-ctrl-group"><span class="hier-ctrl-lbl">深度</span>${depthPills}</div>` : ""}
         <div class="hier-ctrl-group hier-ctrl-right">
+          <label class="hier-check" title="仅显示占比 ≥ 1% 的主要资源消耗模块"><input type="checkbox" id="hier-hotspot-only"${ui.hierHotspotOnly ? " checked" : ""} /> 仅看 ≥1%</label>
           <label class="hier-check"><input type="checkbox" id="hier-hide-self"${ui.hierHideSelf ? " checked" : ""} /> 隐藏 (self)</label>
           <input type="search" class="hier-search" id="hier-search-input" placeholder="筛选模块/实例…" value="${escapeHtml(ui.hierSearch)}" />
           ${entry.path ? `<button type="button" class="btn sm" data-open-log="${escapeHtml(entry.path)}">看原文</button>` : ""}
@@ -3076,7 +3256,7 @@ function renderHierUtilSection(item) {
             <tr>
               <th>Instance</th>
               <th>Module</th>
-              <th>${escapeHtml(sortKey.toUpperCase())} 占比</th>
+              <th>${escapeHtml(sortKey.toUpperCase())} ${basis === "chip" ? "占整片" : "占设计"}</th>
               <th class="num">LUT</th>
               <th class="num">FF</th>
               <th class="num">BRAM</th>
@@ -3124,6 +3304,19 @@ function bindHierUtilEvents(el, item) {
       renderOverview(item);
     });
   }
+  for (const btn of el.querySelectorAll("[data-hier-basis]")) {
+    btn.addEventListener("click", () => {
+      ui.hierBasis = btn.dataset.hierBasis === "chip" ? "chip" : "design";
+      renderOverview(item);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-focus]")) {
+    btn.addEventListener("click", () => {
+      const target = String(btn.dataset.hierFocus || "");
+      ui.hierSearch = ui.hierSearch.trim().toLowerCase() === target.toLowerCase() ? "" : target;
+      renderOverview(item);
+    });
+  }
   for (const btn of el.querySelectorAll("[data-hier-depth]")) {
     btn.addEventListener("click", () => {
       const d = Number(btn.dataset.hierDepth);
@@ -3139,6 +3332,13 @@ function bindHierUtilEvents(el, item) {
       if (!k) return;
       if (ui.hierCollapsed.has(k)) ui.hierCollapsed.delete(k);
       else ui.hierCollapsed.add(k);
+      renderOverview(item);
+    });
+  }
+  const hotCb = el.querySelector("#hier-hotspot-only");
+  if (hotCb) {
+    hotCb.addEventListener("change", () => {
+      ui.hierHotspotOnly = Boolean(hotCb.checked);
       renderOverview(item);
     });
   }
@@ -3660,14 +3860,21 @@ function renderSessionsTab() {
 
   const instRows = installs.length
     ? installs
-        .map(
-          (i) => `
+        .map((i) => {
+          const isFmsh = i.vendor === "Fudan Micro";
+          const verText = i.version_from_path || "unknown";
+          const varBadge = isFmsh
+            ? ` <span class="np-pill" data-vendor="fmsh">复旦微${i.variant ? ` · ${escapeHtml(i.variant)}` : ""}</span>`
+            : i.variant
+              ? ` <span class="kind-chip">${escapeHtml(i.variant)}</span>`
+              : "";
+          return `
           <tr>
-            <td class="mono">${escapeHtml(i.version_from_path || "unknown")}</td>
+            <td class="mono">${escapeHtml(verText)}${varBadge}</td>
             <td class="mono">${escapeHtml(i.path || "")}${i.path === selectedVivado ? ' <span class="kind-chip">默认</span>' : ""}</td>
             <td>${escapeHtml((i.sources || []).join(", "))}</td>
-          </tr>`
-        )
+          </tr>`;
+        })
         .join("")
     : `<tr><td colspan="3" class="muted">未检测到本地 Vivado 安装。</td></tr>`;
 
@@ -4651,9 +4858,35 @@ function toggleAutoNotify() {
   syncAutoNotifyControl();
 }
 
+function hasActiveBuildWork() {
+  if (!ui.state) return false;
+  const jobs = ui.state.batch_jobs || [];
+  if (jobs.some((j) => statusBucket(j.status) === "running")) return true;
+  const mons = ui.state.run_monitors || [];
+  if (mons.some((m) => statusBucket(m.run?.state || m.connection) === "running")) return true;
+  const rrs = ui.state.remote_runs || [];
+  if (rrs.some((r) => statusBucket(r.status || r.state) === "running")) return true;
+  return false;
+}
+
+function scheduleAutoRefresh() {
+  if (ui.autoTimer) {
+    clearTimeout(ui.autoTimer);
+    ui.autoTimer = null;
+  }
+  if (!ui.autoRefresh || document.hidden) return;
+  const delay = hasActiveBuildWork() ? 4000 : 15000;
+  ui.autoTimer = setTimeout(async () => {
+    ui.autoTimer = null;
+    if (!ui.autoRefresh || document.hidden) return;
+    await refreshState({ silent: true });
+    scheduleAutoRefresh();
+  }, delay);
+}
+
 function syncAutoRefresh() {
   if (ui.autoTimer) {
-    clearInterval(ui.autoTimer);
+    clearTimeout(ui.autoTimer);
     ui.autoTimer = null;
   }
   const btn = byId("btn-auto-refresh");
@@ -4661,12 +4894,19 @@ function syncAutoRefresh() {
     btn.classList.toggle("on", ui.autoRefresh);
     btn.setAttribute("aria-pressed", ui.autoRefresh ? "true" : "false");
   }
-  if (ui.autoRefresh) {
-    ui.autoTimer = setInterval(() => {
-      refreshState({ silent: true });
-    }, 5000);
-  }
+  scheduleAutoRefresh();
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (ui.autoTimer) {
+      clearTimeout(ui.autoTimer);
+      ui.autoTimer = null;
+    }
+  } else if (ui.autoRefresh) {
+    void refreshState({ silent: true }).then(() => scheduleAutoRefresh());
+  }
+});
 
 function bindEvents() {
   byId("btn-inspect").addEventListener("click", () => {

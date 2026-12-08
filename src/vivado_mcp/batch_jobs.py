@@ -45,7 +45,7 @@ from vivado_mcp.analysis.warning_parser import (
     scan_nonstandard_errors,
 )
 from vivado_mcp.analysis.xpr_parser import parse_xpr
-from vivado_mcp.config import find_vivado, get_vivado_version
+from vivado_mcp.config import find_vivado, get_vivado_variant_info, get_vivado_version
 from vivado_mcp.local_batch import build_command, validate_batch_paths
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.run_feedback import inspect_vivado_init_files, query_windows_crash_events
@@ -99,6 +99,10 @@ _PHASE_RE = re.compile(
 )
 _RE_DESIGN_HDR = re.compile(r"^\|\s*Design\s*:\s*(\S+)", re.MULTILINE)
 _RE_DEVICE_HDR = re.compile(r"^\|\s*Device\s*:\s*(\S+)", re.MULTILINE)
+_RE_SPEED_HDR = re.compile(
+    r"^\|\s*Speed\s+(?:File|Grade)\s*:\s*(-\d+[A-Za-z0-9\-]*)",
+    re.MULTILINE | re.IGNORECASE,
+)
 _RE_VIVADO_VER = re.compile(r"\bVivado\s+v(20\d{2}\.\d+(?:\.\d+)?)\b")
 _RE_POWER_W = re.compile(
     r"Total\s+On-Chip\s+Power\s*\(\s*W\s*\)\s*[|:\s]+([+-]?(?:\d+(?:\.\d*)?|\.\d+))",
@@ -644,6 +648,222 @@ def _select_fresh_main_runs(
     return best_rd or runs_dirs[0], best_fresh
 
 
+_XPR_CACHE_LOCK = threading.Lock()
+_XPR_PARSE_CACHE: dict[tuple[str, int, int], Any] = {}
+
+
+def _parse_xpr_cached(xpr_path: Path) -> Any | None:
+    """按 (normcase(path), mtime_ns, size) 缓存 .xpr 轻量解析结果。"""
+    try:
+        st = xpr_path.stat()
+    except OSError:
+        return None
+    key = (os.path.normcase(str(xpr_path)), int(st.st_mtime_ns), int(st.st_size))
+    with _XPR_CACHE_LOCK:
+        hit = _XPR_PARSE_CACHE.get(key)
+        if hit is not None:
+            return hit
+    try:
+        parsed = parse_xpr(str(xpr_path))
+    except Exception:
+        return None
+    with _XPR_CACHE_LOCK:
+        if len(_XPR_PARSE_CACHE) >= 64:
+            _XPR_PARSE_CACHE.clear()
+        _XPR_PARSE_CACHE[key] = parsed
+    return parsed
+
+
+_RE_RPT_7SERIES_SHORT = re.compile(
+    r"^(7[akvsz]\d+[a-z]*)-([a-z]{2,4}\d{2,4})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_RPT_7SERIES_XC_HYPHEN = re.compile(
+    r"^(x[cqa]7[akvsz]\d+[a-z]*)-([a-z]{2,4}\d{2,4})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_RPT_US_SHORT = re.compile(
+    r"^((?:ku|vu|zu|au|vm|vc|vp|ve|vh|vr)\d+[a-z]*)-([a-z]{2,5}\d{2,4})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_PART_HAS_SPEED = re.compile(r"-\d+[a-z0-9-]*$", re.IGNORECASE)
+_RE_FMSH_PART = re.compile(
+    r"(?:^(?:jfm|fmql|fmk|fmp|fms)|_(?:fmk|fmp|jfm|fmsh))",
+    re.IGNORECASE,
+)
+_PKG_TOKEN = (
+    r"(?:ffv[a-z]?|fbv[a-z]?|sfv[a-z]?|ubv[a-z]?|flg[a-z]?|fsv[a-z]?|fvh[a-z]?|"
+    r"ffg|fbg|fgg|ftg|csg|cpg|clg|sbg|sbv|rb|bg|fg)\d{2,4}"
+)
+_RE_7SERIES_FULL = re.compile(
+    rf"^(x[cqa]7[akvsz]\d+[a-z]*?)({_PKG_TOKEN})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_US_FULL = re.compile(
+    r"^(x[cqa](?:ku|vu|zu|au|vm|vc|vp|ve|vh|vr)\d+[a-z]*)-([a-z]{2,5}\d{2,4})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_FMSH_HYBRID = re.compile(
+    rf"^(x[cqa][a-z0-9]+)_(fmk\d+[a-z]?|fmp\d+[a-z]?|jfmp?\d+[a-z]?|jfm[0-9a-z]+?)({_PKG_TOKEN})(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+_RE_FMSH_NATIVE = re.compile(
+    rf"^(jfm[0-9a-z]+?|fmql\d+[a-z]?|fmk\d+[a-z]?|fmp\d+[a-z]?)(?:({_PKG_TOKEN})|(\d{{3,4}}))?(-\d+[a-z0-9-]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _format_speed_grade(raw: str) -> str:
+    """规范化速度等级大小写（如 -2l -> -2L, -2-e -> -2-e）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if not s.startswith("-"):
+        s = "-" + s
+    # 7-series low-power/industrial speed grades conventionally uppercase L/LE/LV/LI
+    if re.fullmatch(r"-\d+[a-z]{1,2}", s, re.IGNORECASE):
+        return s.upper()
+    return s
+
+
+def canonicalize_part_name(part: str, *, speed_grade: str = "") -> str:
+    """将 Vivado 报告简写器件名规范化为标准 Vivado / 手册对齐型号。
+
+    例如：
+      - ``7k325ti-fbg676`` + ``-2L`` -> ``xc7k325tifbg676-2L``
+      - ``zu7ev-ffvc1156`` + ``-2-e`` -> ``xczu7ev-ffvc1156-2-e``
+      - 复旦微型号 ``jfm7k325tffg900-2`` / ``xc7k325t_fmk230tffg676-2`` 原样保留。
+    """
+    raw = str(part or "").strip()
+    if not raw:
+        return ""
+    spd_hint = _format_speed_grade(speed_grade)
+
+    if _RE_FMSH_PART.search(raw):
+        if spd_hint and not _RE_PART_HAS_SPEED.search(raw):
+            return f"{raw}{spd_hint}"
+        return raw
+
+    m7 = _RE_RPT_7SERIES_SHORT.fullmatch(raw)
+    if m7:
+        dev = m7.group(1).lower()
+        pkg = m7.group(2).lower()
+        spd = _format_speed_grade(m7.group(3) or spd_hint)
+        return f"xc{dev}{pkg}{spd}"
+
+    m7xc = _RE_RPT_7SERIES_XC_HYPHEN.fullmatch(raw)
+    if m7xc:
+        dev = m7xc.group(1).lower()
+        pkg = m7xc.group(2).lower()
+        spd = _format_speed_grade(m7xc.group(3) or spd_hint)
+        return f"{dev}{pkg}{spd}"
+
+    mus = _RE_RPT_US_SHORT.fullmatch(raw)
+    if mus:
+        dev = mus.group(1).lower()
+        pkg = mus.group(2).lower()
+        spd = _format_speed_grade(mus.group(3) or spd_hint)
+        return f"xc{dev}-{pkg}{spd}"
+
+    if spd_hint and not _RE_PART_HAS_SPEED.search(raw):
+        return f"{raw}{spd_hint}"
+    return raw
+
+
+def is_incomplete_part_name(part: str) -> bool:
+    """判断器件型号是否为缺前缀或缺失速度等级的报告简写（应优先用 .xpr 补全）。"""
+    raw = str(part or "").strip()
+    if not raw:
+        return True
+    if _RE_FMSH_PART.search(raw):
+        return False
+    if _RE_RPT_7SERIES_SHORT.fullmatch(raw) or _RE_RPT_US_SHORT.fullmatch(raw):
+        return True
+    if raw.lower().startswith(("xc", "xq", "xa")) and not _RE_PART_HAS_SPEED.search(raw):
+        return True
+    return False
+
+
+def parse_part_datasheet_info(part: str) -> dict[str, str]:
+    """拆解标准器件型号的芯片主体、封装与速度等级，便于对照芯片手册与 Vivado。"""
+    canonical = canonicalize_part_name(part)
+    if not canonical:
+        return {
+            "part_canonical": "",
+            "chip": "",
+            "package": "",
+            "speed": "",
+            "datasheet_ref": "",
+        }
+
+    m_hyb = _RE_FMSH_HYBRID.fullmatch(canonical)
+    if m_hyb:
+        compat = m_hyb.group(1).upper()
+        fm_chip = m_hyb.group(2).upper()
+        pkg = m_hyb.group(3).upper()
+        spd = (m_hyb.group(4) or "").upper()
+        chip_disp = f"{fm_chip} (兼容 {compat})"
+        ref = " · ".join(p for p in (chip_disp, pkg, spd) if p)
+        return {
+            "part_canonical": canonical,
+            "chip": chip_disp,
+            "package": pkg,
+            "speed": spd,
+            "datasheet_ref": ref,
+        }
+
+    if _RE_FMSH_PART.search(canonical):
+        m_fm = _RE_FMSH_NATIVE.fullmatch(canonical)
+        if m_fm:
+            chip = m_fm.group(1).upper()
+            pkg = (m_fm.group(2) or m_fm.group(3) or "").upper()
+            spd = (m_fm.group(4) or "").upper()
+            ref = " · ".join(p for p in (chip, pkg, spd) if p)
+            return {
+                "part_canonical": canonical,
+                "chip": chip,
+                "package": pkg,
+                "speed": spd,
+                "datasheet_ref": ref,
+            }
+
+    m_us = _RE_US_FULL.fullmatch(canonical)
+    if m_us:
+        chip = m_us.group(1).upper()
+        pkg = m_us.group(2).upper()
+        spd = (m_us.group(3) or "").upper()
+        ref = " · ".join(p for p in (chip, pkg, spd) if p)
+        return {
+            "part_canonical": canonical,
+            "chip": chip,
+            "package": pkg,
+            "speed": spd,
+            "datasheet_ref": ref,
+        }
+
+    m_7 = _RE_7SERIES_FULL.fullmatch(canonical)
+    if m_7:
+        chip = m_7.group(1).upper()
+        pkg = m_7.group(2).upper()
+        spd = (m_7.group(3) or "").upper()
+        ref = " · ".join(p for p in (chip, pkg, spd) if p)
+        return {
+            "part_canonical": canonical,
+            "chip": chip,
+            "package": pkg,
+            "speed": spd,
+            "datasheet_ref": ref,
+        }
+
+    return {
+        "part_canonical": canonical,
+        "chip": canonical.upper(),
+        "package": "",
+        "speed": "",
+        "datasheet_ref": canonical.upper(),
+    }
+
+
 def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
     """为批处理任务回填关联工程 ``.runs/{impl_1,synth_1}`` 中的资源、时序、顶层与报告。
 
@@ -652,6 +872,9 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
     """
     if not isinstance(job, dict):
         return job
+
+    if job.get("part"):
+        job["part"] = canonicalize_part_name(str(job["part"]))
 
     runs_dirs = discover_associated_runs_dirs(
         job.get("tcl_path"),
@@ -662,6 +885,18 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
         runs_dir_hint=job.get("runs_dir"),
     )
     if not runs_dirs:
+        xpr_raw = str(job.get("xpr_path") or "").strip()
+        if xpr_raw:
+            xp = Path(xpr_raw)
+            if xp.is_file() and not _is_link_or_junction(xp):
+                xpr_info = _parse_xpr_cached(xp)
+                if xpr_info is not None:
+                    if xpr_info.part and is_incomplete_part_name(str(job.get("part") or "")):
+                        job["part"] = canonicalize_part_name(xpr_info.part)
+                    if not job.get("top") and xpr_info.top:
+                        job["top"] = xpr_info.top
+                    if not job.get("vivado_version") and xpr_info.product_version:
+                        job["vivado_version"] = xpr_info.product_version
         return job
 
     started_at = float(job.get("started_at") or 0.0)
@@ -675,6 +910,7 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
         finished_at=finished_at,
         is_running=is_running,
     )
+    xpr_cand: Path | None = None
     if primary_rd is not None:
         job["runs_dir"] = str(primary_rd)
         proj_name = (
@@ -684,9 +920,23 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
         )
         if not job.get("project") and proj_name:
             job["project"] = proj_name
-        xpr_cand = primary_rd.parent / f"{proj_name}.xpr"
-        if xpr_cand.is_file() and not _is_link_or_junction(xpr_cand):
-            job.setdefault("xpr_path", str(xpr_cand))
+        cand = primary_rd.parent / f"{proj_name}.xpr"
+        if cand.is_file() and not _is_link_or_junction(cand):
+            xpr_cand = cand
+            job.setdefault("xpr_path", str(cand))
+    if xpr_cand is None and job.get("xpr_path"):
+        cand = Path(str(job["xpr_path"]))
+        if cand.is_file() and not _is_link_or_junction(cand):
+            xpr_cand = cand
+    if xpr_cand is not None:
+        xpr_info = _parse_xpr_cached(xpr_cand)
+        if xpr_info is not None:
+            if xpr_info.part and is_incomplete_part_name(str(job.get("part") or "")):
+                job["part"] = canonicalize_part_name(xpr_info.part)
+            if not job.get("top") and xpr_info.top:
+                job["top"] = xpr_info.top
+            if not job.get("vivado_version") and xpr_info.product_version:
+                job["vivado_version"] = xpr_info.product_version
 
     if not fresh_runs:
         return job
@@ -751,8 +1001,10 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
             job["timing"] = cur_timing
         if not job.get("top") and parsed.get("inferred_top"):
             job["top"] = parsed["inferred_top"]
-        if not job.get("part") and parsed.get("inferred_part"):
-            job["part"] = parsed["inferred_part"]
+        if parsed.get("inferred_part") and is_incomplete_part_name(str(job.get("part") or "")):
+            cand_part = canonicalize_part_name(str(parsed["inferred_part"]))
+            if not job.get("part") or not is_incomplete_part_name(cand_part):
+                job["part"] = cand_part
         if not job.get("vivado_version") and parsed.get("inferred_version"):
             job["vivado_version"] = parsed["inferred_version"]
 
@@ -797,20 +1049,42 @@ def infer_toolchain_meta(
     version: str = "",
     profile: str = "",
     tool_name: str = "",
+    vivado_path: str = "",
 ) -> dict[str, str]:
-    """推断工具链厂商、工具名、版本与器件系列（兼容 AMD Vivado 与复旦微 Procise）。"""
-    p_low = str(part or "").strip().lower()
+    """推断工具链厂商、工具名、版本、器件系列与芯片手册对齐信息（兼容 AMD Vivado 与复旦微）。"""
+    ds_info = parse_part_datasheet_info(part)
+    canonical_part = ds_info["part_canonical"] or str(part or "").strip()
+    p_low = canonical_part.lower()
     prof_low = str(profile or "").strip().lower()
     t_low = str(tool_name or "").strip().lower()
+    vp_str = str(vivado_path or "").strip()
+    vp_ver, vp_variant, vp_vendor = (
+        get_vivado_variant_info(vp_str) if vp_str else ("unknown", "", "AMD")
+    )
     ver = str(version or "").strip()
+    if not ver and vp_ver != "unknown":
+        ver = vp_ver
 
     is_fmsh = (
-        any(tok in prof_low or tok in t_low for tok in ("fmsh", "procise", "fudan"))
-        or p_low.startswith(("fmql", "fmk", "fms", "jfm"))
+        vp_vendor == "Fudan Micro"
+        or any(
+            tok in prof_low or tok in t_low
+            for tok in ("fmsh", "procise", "fudan", "fmk", "jfmp", "fmp", "jfm", "fmql")
+        )
+        or bool(_RE_FMSH_PART.search(p_low))
     )
 
     family = ""
-    if p_low.startswith(("xcku", "xqku", "ku")):
+    m_fmk = re.search(rf"(fmk\d+[a-z]??)(?={_PKG_TOKEN}|[-_]|$)", p_low)
+    m_jfmp = re.search(rf"(jfmp\d+[a-z]??)(?={_PKG_TOKEN}|[-_]|$)", p_low)
+    m_fmp = re.search(rf"(?:^|_)(fmp\d+[a-z]??)(?={_PKG_TOKEN}|[-_]|$)", p_low)
+    if m_fmk:
+        family = f"复旦微 {m_fmk.group(1).upper()}"
+    elif m_jfmp:
+        family = f"复旦微 {m_jfmp.group(1).upper()}"
+    elif m_fmp:
+        family = f"复旦微 {m_fmp.group(1).upper()}"
+    elif p_low.startswith(("xcku", "xqku", "ku")):
         family = (
             "Kintex UltraScale+"
             if re.match(r"^(?:x[cq])?ku\d+p", p_low)
@@ -833,12 +1107,15 @@ def infer_toolchain_meta(
         vendor_zh = "复旦微"
         if "procise" in prof_low or "procise" in t_low:
             tool = "Procise"
-        elif "vivado" in t_low or ver.startswith("20"):
+        elif "vivado" in t_low or ver.startswith("20") or vp_str:
             tool = "Vivado (FMSH)"
         else:
             tool = "Procise"
         if not family:
-            family = "复旦微 FPGA"
+            if vp_variant:
+                family = f"复旦微 ({vp_variant})"
+            else:
+                family = "复旦微 FPGA"
     else:
         vendor = "AMD"
         vendor_zh = "AMD / Xilinx"
@@ -852,6 +1129,11 @@ def infer_toolchain_meta(
         "version": ver,
         "family": family,
         "display": display,
+        "part_canonical": canonical_part,
+        "chip": ds_info["chip"],
+        "package": ds_info["package"],
+        "speed": ds_info["speed"],
+        "datasheet_ref": ds_info["datasheet_ref"],
     }
 
 
@@ -978,16 +1260,18 @@ def enrich_remote_run_from_runs(rr: dict[str, Any]) -> dict[str, Any]:
             rr.setdefault("xpr_path", str(cand_xpr))
 
     if xpr_path is not None:
-        with contextlib.suppress(Exception):
-            xpr_info = parse_xpr(str(xpr_path))
-            if not rr.get("part") and xpr_info.part:
-                rr["part"] = xpr_info.part
+        xpr_info = _parse_xpr_cached(xpr_path)
+        if xpr_info is not None:
+            if xpr_info.part and is_incomplete_part_name(str(rr.get("part") or "")):
+                rr["part"] = canonicalize_part_name(xpr_info.part)
             if not rr.get("top") and xpr_info.top:
                 rr["top"] = xpr_info.top
             if not rr.get("project_name"):
                 rr["project_name"] = xpr_path.stem
             if not rr.get("vivado_version") and xpr_info.product_version:
                 rr["vivado_version"] = xpr_info.product_version
+    elif rr.get("part"):
+        rr["part"] = canonicalize_part_name(str(rr["part"]))
 
     if runs_dir is None or not runs_dir.is_dir():
         return rr
@@ -1053,8 +1337,10 @@ def enrich_remote_run_from_runs(rr: dict[str, Any]) -> dict[str, Any]:
             rr["timing"] = new_timing
         if not rr.get("top") and parsed.get("inferred_top"):
             rr["top"] = parsed["inferred_top"]
-        if not rr.get("part") and parsed.get("inferred_part"):
-            rr["part"] = parsed["inferred_part"]
+        if parsed.get("inferred_part") and is_incomplete_part_name(str(rr.get("part") or "")):
+            cand_part = canonicalize_part_name(str(parsed["inferred_part"]))
+            if not rr.get("part") or not is_incomplete_part_name(cand_part):
+                rr["part"] = cand_part
         if not rr.get("vivado_version") and parsed.get("inferred_version"):
             rr["vivado_version"] = parsed["inferred_version"]
 
@@ -1431,14 +1717,21 @@ def parse_directory_reports(
                 inferred_version = vm.group(1)
 
         if suffix == ".rpt":
+            head4k = text[:4096]
             if not inferred_top:
-                dm = _RE_DESIGN_HDR.search(text[:4096])
+                dm = _RE_DESIGN_HDR.search(head4k)
                 if dm and dm.group(1) not in {"|", "-"}:
                     inferred_top = dm.group(1)
-            if not inferred_part:
-                pm = _RE_DEVICE_HDR.search(text[:4096])
+            if not inferred_part or is_incomplete_part_name(inferred_part):
+                pm = _RE_DEVICE_HDR.search(head4k)
                 if pm and pm.group(1) not in {"|", "-"}:
-                    inferred_part = pm.group(1)
+                    sm = _RE_SPEED_HDR.search(head4k)
+                    cand_part = canonicalize_part_name(
+                        pm.group(1),
+                        speed_grade=sm.group(1) if sm else "",
+                    )
+                    if not inferred_part or not is_incomplete_part_name(cand_part):
+                        inferred_part = cand_part
 
             tr = parse_timing_summary(text)
             if tr.summary.parse_status == "ok":
