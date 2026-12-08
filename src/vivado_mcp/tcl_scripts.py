@@ -226,7 +226,10 @@ puts "VMCP_XDC_PIN_DONE"
 # --------------------------------------------------------------------------- #
 
 INSPECT_IP_PARAMS = """\
-set __ip [get_ips {ip_name}]
+set __ip [get_ips -quiet {ip_name}]
+if {{$__ip eq "" && [llength [get_bd_designs -quiet]] > 0}} {{
+    catch {{set __ip [get_bd_cells -quiet {ip_name}]}}
+}}
 if {{$__ip eq ""}} {{
     puts "VMCP_IP_PARAM_ERROR:IP '{ip_name}' not found"
 }} else {{

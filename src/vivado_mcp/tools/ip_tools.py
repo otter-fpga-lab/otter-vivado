@@ -1,10 +1,19 @@
-"""IP 调试工具：inspect_ip_params / compare_xci。
+"""IP 配置、发现与调试工具：discover_ip_params / configure_ip / inspect_ip_params / compare_xci。
 
-inspect_ip_params 通过 Vivado Tcl API 查询 IP 实例的所有 CONFIG.* 参数。
-compare_xci 纯 Python 解析两个 XCI 文件并对比参数差异，无需 Vivado 会话。
+- discover_ip_params：按目录 VLNV（不污染工程）或已有 IP / BD cell 发现可用性与真实参数。
+- configure_ip：IP 无关的安全创建/配置工具，统一支持独立 IP (.xci) 与 Block Design (.bd)，
+  执行前校验器件支持与拼写，写入后强制回读验真、扫描静默忽略与使能开关漏开并输出 Tcl。
+- inspect_ip_params：读取已有 IP 或 BD cell 的完整 CONFIG.* 文本清单。
+- compare_xci：纯 Python 对比两个 .xci 文件差异，无需 Vivado 会话。
 """
 
+from __future__ import annotations
+
+import json
+from typing import Any, Literal
+
 from mcp.server.mcpserver import Context
+from mcp.types import ToolAnnotations
 
 from vivado_mcp.analysis.ip_param_parser import parse_ip_params
 from vivado_mcp.analysis.xci_parser import (
@@ -12,9 +21,23 @@ from vivado_mcp.analysis.xci_parser import (
     format_xci_compare,
     parse_xci,
 )
+from vivado_mcp.ip_configurator import (
+    build_configure_ip_tcl,
+    build_discover_ip_tcl,
+    build_reproducible_tcl_snippet,
+    bundled_ipcfg_tcl_path,
+    normalize_config_dict,
+    parse_configure_ip_output,
+    parse_discover_ip_output,
+    validate_ip_or_cell_name,
+    validate_vlnv_hint,
+)
 from vivado_mcp.server import _NO_SESSION, _require_session, mcp
 from vivado_mcp.tcl_scripts import INSPECT_IP_PARAMS
-from vivado_mcp.vivado.tcl_utils import validate_identifier
+
+
+def _compact_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 @mcp.tool()
@@ -57,18 +80,18 @@ async def inspect_ip_params(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """查询 IP 实例的所有配置参数（含 GUI 中隐藏的参数）。
+    """查询 IP 实例（独立 .xci 或 BD cell）的所有配置参数（含 GUI 中隐藏的参数）。
 
-    通过 Vivado Tcl API 获取指定 IP 的所有 CONFIG.* 属性及其当前值。
+    通过 Vivado Tcl API 获取指定 IP / BD cell 的所有 CONFIG.* 属性及其当前值。
     支持按关键词过滤（如 "gt"、"loc"、"lane"），不区分大小写。
 
     Args:
-        ip_name: IP 实例名称（如 "xdma_0"）。
+        ip_name: IP 实例名称或 BD cell 路径（如 "xdma_0"、"/clk_wiz_0"）。
         filter_keyword: 可选过滤关键词（如 "gt"、"loc"、"lane"），不区分大小写。
         session_id: 目标会话 ID。
     """
     try:
-        ip_name = validate_identifier(ip_name, "ip_name")
+        ip_name = validate_ip_or_cell_name(ip_name, "ip_name")
     except ValueError as e:
         return f"[ERROR] {e}"
 
@@ -99,3 +122,177 @@ async def inspect_ip_params(
         return f"[ERROR] IP '{ip_name}' 未找到。请确认 IP 实例名称正确且项目已打开。"
 
     return report.format(keyword=filter_keyword)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def discover_ip_params(
+    vlnv: str = "",
+    instance_name: str = "",
+    filter_keyword: str = "",
+    target: Literal["auto", "ip", "bd"] = "auto",
+    list_params: bool = True,
+    max_params: int = 80,
+    session_id: str = "default",
+    ctx: Context = None,
+) -> str:
+    """发现任意 Vivado IP 的精确 VLNV、器件兼容性与真实 CONFIG.*（不污染工程目录）。
+
+    传 ``vlnv``（如 ``"clk_wiz"``、``"*axi_gpio*"``）查目录并在用户缓存临时探针后清理；
+    传 ``instance_name`` 直接读已有独立 IP (.xci) 或 BD cell (.bd)。
+    可用 ``filter_keyword``（逗号分隔多词）与 ``max_params`` 控量。
+    """
+    try:
+        tcl = build_discover_ip_tcl(
+            vlnv=vlnv,
+            instance_name=instance_name,
+            target=target,
+            filter_keyword=filter_keyword,
+            list_params=list_params,
+        )
+    except ValueError as e:
+        return _compact_json(
+            {"status": "error", "error_type": "INVALID_INPUT", "error_message": str(e)}
+        )
+
+    session = await _require_session(ctx, session_id)
+    if not session:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "NO_SESSION",
+                "error_message": _NO_SESSION.format(sid=session_id),
+            }
+        )
+
+    try:
+        result = await session.execute(tcl, timeout=60.0)
+    except Exception as e:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "EXEC_ERROR",
+                "error_message": f"发现 IP 参数失败: {e}",
+            }
+        )
+
+    if result.is_error and "VMCP_IPD" not in result.output:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "TCL_ERROR",
+                "error_message": result.output.strip(),
+            }
+        )
+
+    parsed = parse_discover_ip_output(result.output, max_params=max_params)
+    return _compact_json(parsed)
+
+
+@mcp.tool()
+async def configure_ip(
+    name: str,
+    config: dict[str, Any] | None = None,
+    vlnv: str = "",
+    target: Literal["auto", "ip", "bd"] = "auto",
+    ip_dir: str = "",
+    generate_targets: bool = False,
+    dry_run: bool = False,
+    session_id: str = "default",
+    ctx: Context = None,
+) -> str:
+    """IP 无关的安全建/配工具（统一支持独立 .xci 与 BD cell），内置回读验真与防静默忽略。
+
+    自动预检器件支持与参数拼写（纠错建议），原子写入并归类越界/依赖/只读错，
+    回读判定 EXACT/NEAREST/REVERTED、检出静默忽略与使能开关漏开，返回可复现 tcl_snippet。
+    ``config`` 键可省略 ``CONFIG.``；新建传 ``vlnv``；``dry_run=True`` 离线预览不连 Vivado。
+    """
+    try:
+        clean_name = validate_ip_or_cell_name(name, "name")
+        clean_vlnv = validate_vlnv_hint(vlnv, allow_glob=False) if vlnv else ""
+        if target not in {"auto", "ip", "bd"}:
+            raise ValueError("target 仅支持 'auto'、'ip' 或 'bd'。")
+        norm_cfg = normalize_config_dict(config)
+    except ValueError as e:
+        return _compact_json(
+            {"status": "error", "error_type": "INVALID_INPUT", "error_message": str(e)}
+        )
+
+    if dry_run:
+        preview_kind = "bd" if target == "bd" else "ip"
+        snippet = build_reproducible_tcl_snippet(
+            name=clean_name,
+            target_kind=preview_kind,
+            vlnv=clean_vlnv,
+            created=bool(clean_vlnv),
+            effective_config=norm_cfg,
+            ip_dir=ip_dir.strip(),
+        )
+        return _compact_json(
+            {
+                "status": "dry_run",
+                "name": clean_name,
+                "target_kind": preview_kind,
+                "vlnv": clean_vlnv,
+                "config": norm_cfg,
+                "tcl_snippet": snippet,
+                "helper_tcl_path": str(bundled_ipcfg_tcl_path()),
+                "note": (
+                    "dry_run=True 未连接或修改任何 Vivado 会话；"
+                    "去掉 dry_run 后将在当前会话安全应用并回读验真。"
+                ),
+            }
+        )
+
+    session = await _require_session(ctx, session_id)
+    if not session:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "NO_SESSION",
+                "error_message": _NO_SESSION.format(sid=session_id),
+            }
+        )
+
+    tcl = build_configure_ip_tcl(
+        name=clean_name,
+        config=norm_cfg,
+        vlnv=clean_vlnv,
+        target=target,
+        ip_dir=ip_dir,
+        generate_targets=generate_targets,
+    )
+    timeout = 180.0 if generate_targets else 120.0
+    try:
+        result = await session.execute(tcl, timeout=timeout)
+    except Exception as e:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "EXEC_ERROR",
+                "error_message": f"配置 IP 失败: {e}",
+            }
+        )
+
+    if result.is_error and "VMCP_IPC" not in result.output:
+        return _compact_json(
+            {
+                "status": "error",
+                "error_type": "TCL_ERROR",
+                "error_message": result.output.strip(),
+            }
+        )
+
+    parsed = parse_configure_ip_output(
+        result.output,
+        name=clean_name,
+        requested_config=norm_cfg,
+        ip_dir=ip_dir.strip(),
+    )
+    return _compact_json(parsed)

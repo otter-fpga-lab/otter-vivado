@@ -40,3 +40,38 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## AMD Ross (`ross-ai-assistant` / `vivado-ip-configurator`)
+
+The IP-agnostic parameter discovery, `SUPPORTED_PARTS` pre-check, error
+classification, post-apply readback verification, silent-ignore detection, and
+inert-enabler checks in `src/vivado_mcp/ip_configurator.py` and
+`src/vivado_mcp/scripts/otter_ipcfg.tcl` are adapted in part from AMD's
+[ross-ai-assistant](https://github.com/Xilinx/ross-ai-assistant)
+(`skills/vivado-ip-configurator/lib/ipcfg.tcl`), re-engineered as pure Tcl 8.5+
+and Python code supporting both standalone `.xci` IP and Block Design `.bd`
+cells across Vivado 2018.3–2024.2+.
+
+Source license: https://github.com/Xilinx/ross-ai-assistant/blob/main/LICENSE
+
+MIT License
+
+Copyright (c) 2026 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

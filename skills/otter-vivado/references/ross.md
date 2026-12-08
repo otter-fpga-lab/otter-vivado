@@ -10,7 +10,7 @@
 | [known-issue-research](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/skills/vivado-simulate-rtl/references/known-issue-research.md) 用消息签名、版本与构造定位文档，再复测 workaround | 本地版本匹配的官方资料优先，再查 AMD 官方站点；结论标明文档依据与实际复测，保留未验证项。 |
 | [Vivado MCP 工具参考](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/docs/reference/vivado-mcp-tools.md) 分出执行、状态、日志、历史；同会话执行串行，长命令另行监控 | 复用本仓执行通道和观察缓存；人和模型读取同一状态，繁忙时让出执行通道。Ross 的工具名及能力不能直接当作本仓工具调用。 |
 | [vivado-rtl-lint](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/skills/vivado-rtl-lint/SKILL.md) 与 [elaboration analysis](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/skills/vivado-rtl-elaboration-analysis/SKILL.md) 将报告计数、消息、源码位置和验证步骤对应 | 沿用已有解析器，报告必须能回到原始证据；缺项不合成为 0 或 PASS。 |
-| [vivado-ip-configurator](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/skills/vivado-ip-configurator/SKILL.md) 检查参数读回以及是否实现原始意图 | 在本仓已有 `inspect_ip_params`/`compare_xci` 基础上核对实际配置；不因 Tcl 无错误就声称参数或功能生效。 |
+| [vivado-ip-configurator](https://github.com/Xilinx/ross-ai-assistant/blob/2cdc9eef1b6b5b17fa45f5e4d468e5483a1c92de/skills/vivado-ip-configurator/SKILL.md) 及其 MIT 许可的 `lib/ipcfg.tcl`：先探参数、器件预检、错误分类、回读验真、静默忽略与空写检测 | 本仓按 MIT 许可改编为纯 Tcl 8.5+（兼容 Vivado 2018.3–2024.2+）与 Python 实现，对外收敛为 `discover_ip_params`、`configure_ip`（同时支持独立 `.xci` 与 `.bd` cell）及内置 `scripts/otter_ipcfg.tcl`，与已有 `inspect_ip_params`/`compare_xci` 配合；不因 Tcl 无报错就声称参数或功能生效。 |
 
 ## 共享源码的安装取舍
 

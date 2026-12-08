@@ -74,7 +74,8 @@ GUI 使用已有 `start_session` 的 `gui`/`attach` 模式和 Vivado 工程命�
 | 综合/实现失败或关键告警 | 先保留快照中的首个相关错误与日志路径，再用 `get_critical_warnings` 查询明确的 run；它会把诊断快照写到用户缓存（不在工程里建 `.vmcp`），支持下次对比。读对应真实源码/XDC 后提出修复，再重跑受影响阶段验证。 |
 | 正在运行或只允许观察 | 使用快照/已有日志。`get_critical_warnings` 的 `sim_*` 模式在特定失败下可能回退执行仿真批处理，不作为纯只读轮询。 |
 | XDC 引脚、IOSTANDARD、时钟问题 | `xdc_lint(xdc_paths=[...])` 可离线检查。`xdc_auto_fix(dry_run=True)` 可生成候选补丁；依据实际板卡、电压和时钟核对后再按已授权修改范围应用，默认值不是板卡事实。 |
-| IP 参数差异或修改未生效 | 活会话用 `inspect_ip_params` 读回实际配置；两个文件用 `compare_xci` 离线对照。写入成功还需核对读回值与目标行为，必要时在已授权范围生成/验证 IP。 |
+| 创建、发现或安全配置任意 IP / BD cell | 先用 `discover_ip_params(vlnv=..., filter_keyword=...)` 核对当前器件支持与真实 `CONFIG.*`（沙盒探针自动清理，不污染工程）；再用 `configure_ip(name=..., vlnv=..., config={...})` 统一创建或修改独立 `.xci` 与 `.bd` 节点，自动检查拼写、合法区间、回读值（`EXACT`/`NEAREST`/`REVERTED`）、静默忽略与使能开关漏开，并返回可复现 `tcl_snippet`（支持 `dry_run=True` 离线预览）。 |
+| IP 参数差异或修改未生效 | 活会话用 `inspect_ip_params`（支持 `.xci` 与 BD cell）或 `discover_ip_params(instance_name=...)` 读回实际配置；两个 `.xci` 文件用 `compare_xci` 离线对照。写入成功还需核对读回值与使能开关，必要时在已授权范围生成/验证 IP。 |
 | 无 Vivado 的工程摸底 | `parse_xpr`、`compare_xci`、显式路径的 `xdc_lint` 读取已有文件；`parse_bit_header` 和 `parse_ltx` 可核对已有产物。它们不证明综合、实现或硬件通过。 |
 | 已授权修改 RTL 的快速语法检查 | `verilog_compile_check` 使用已安装的 iverilog/verilator；SKIP 记录为未执行。结果不能代替 Vivado 综合与功能验证。 |
 

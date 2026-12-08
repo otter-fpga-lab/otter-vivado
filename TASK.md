@@ -1,11 +1,23 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-08 完成工程分组工作台重构、MCP 45s 防 `-32001` 等待截断、GUI/远程 `.runs` 回填与 `wns` 键名修复、工具链/器件铭牌、收敛轨迹与 Worst-5 违例路径、交付产物新鲜度与 Vitis 联动，以及单文件控制台瘦身至 179.3 KB）
+Status: READY_FOR_REAL_USE（2026-12-08 完成 IP 无关安全发现/配置能力 `discover_ip_params` / `configure_ip` 与 `otter_ipcfg.tcl`，并完成工程分组工作台重构、MCP 45s 等待截断与单文件控制台瘦身至 179.3 KB）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）完成工程规范、安全护栏、免重启薄壳代理与工程级工作台升级
-Next: 在控制台点击顶栏「后端已更新 · 重载」并刷新浏览器即可免重启体验新工作台（纯前端改动按 F5 即刻生效）
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd`）并按 MIT 许可吸收 AMD Ross `vivado-ip-configurator/lib/ipcfg.tcl` 核心模式，升级 IP 配置、安全护栏、免重启薄壳代理与工程级工作台
+Next: 在控制台点击顶栏「后端已更新 · 重载」即可免重启生效新工具与工作台（纯前端改动按 F5 即刻生效）
 
 ## 本轮维护收口（2026-12-08）
+
+### IP 无关安全发现与配置（`discover_ip_params` / `configure_ip` / `otter_ipcfg.tcl`）
+
+- **跨版本 IP 无关引擎与内置 Tcl 8.5+ 库（`src/vivado_mcp/ip_configurator.py` / `src/vivado_mcp/scripts/otter_ipcfg.tcl`）**：
+  - 按 MIT 许可改编自 AMD `ross-ai-assistant`（`skills/vivado-ip-configurator/lib/ipcfg.tcl`，已写入 `THIRD_PARTY_NOTICES.md` 与脚本头部声明），去除了 Ross 2026.1 专属命令与 Tcl 8.6 `try/finally` / Tcl 内嵌 Python 依赖，改为纯 ASCII 产出、Tcl 8.5+ 安全实现（兼容 Vivado 2018.3–2024.2+），并统一支持**独立 IP (`.xci`)** 与 **Block Design cell (`.bd`)**。
+  - `discover_ip_params`：支持按目录 VLNV（短名/前缀/通配符）解析并预检 `SUPPORTED_PARTS`（提前拦截 `WRONG_PART`），打开工程时在 `%LOCALAPPDATA%\otter-vivado\ipcfg_scratch` 临时探针例化（命名规避 Vivado 禁用的 `__`）、读回真实 `CONFIG.*` 后立即清理，零残留、不触碰用户 `.srcs/`；也支持按 `instance_name` 直接读已有 `.xci` 或 `.bd` 实例。
+  - `configure_ip`：单次调用完成器件支持预检、参数名存在性校验（拼写错误返回 `PARAM_NOT_FOUND` 与相似参数建议）、原子 `set_property -dict` 写入、`[Common 17-39]` 真实错误解包与结构化归类（`VALUE_OUT_OF_RANGE` 解析 `lo to hi` / `(lo, hi)` / `(4.687 - 933.000)` 合法上下界、`DEPENDENT_PARAM` `[IP_Flow 19-3478]`、`READ_ONLY`、`PARAM_DISABLED`）、强制回读验真（`EXACT` / `NEAREST` / `REVERTED`）、静默忽略告警扫描（`[BD 41-721]` / `[BD 41-1276]` / `[IP_Flow 19-7090]` / `[IP_Flow 19-3374]`）、从属参数使能开关漏开检测（如 `CLKOUT2_USED=false`、`USE_RESET=false`）以及可复现 `tcl_snippet`（支持 `dry_run=True` 离线预览）。
+  - 同步增强既有 `INSPECT_IP_PARAMS` 与 `inspect_ip_params` 支持 BD cell 路径查询（以 `get_bd_designs -quiet` 守卫消除无 BD 时的 `[BD 5-104]` 噪声），并收紧工具 docstring 保持全量 63 个 MCP 工具 schema 总长 `41.7 KB`（严格低于 `42 KB` 预算）。
+- **验证**：
+  - **PASS（本机真实 Vivado 2024.2 隔离实机冒烟）**：在独立 `%TEMP%` 临时磁盘工程（`xc7k325tifbg676-2L`，完结即清理、未触碰任何业务工程）跑通 9 项真实场景：目录发现 `clk_wiz:6.0`（零残留 `LEFTOVER_IPS:0`）、`zynq_ultra_ps_e` 提前拦截 `WRONG_PART`、独立建/配 `clk_wiz_0` 全项 `EXACT` + 可复现 Tcl、`CLKOUT2_REQUESTED_OUT_FREQ` 检出 `reverted` + `CONFIG.CLKOUT2_USED=false` + `[IP_Flow 19-3374]`、拼写错 `CLK_OUT1_FREQ` 首位建议 `CONFIG.CLKOUT1_REQUESTED_OUT_FREQ`、越界 `9999` 解包 `[IP_Flow 19-3460]` 与 `(4.687 - 933.000)` 范围、BD 建/配 `axi_gpio_0`、`inspect_ip_params` 读 BD cell，以及 `source otter_ipcfg.tcl` 直接调用全部通过且无 `[BD 5-104]` 与中文乱码。
+  - **PASS（宿主全量单测与静态检查）**：`ruff check` 零告警、`git diff --check` 通过、全量 `pytest tests -q -p no:cacheprovider` **1937 passed, 180 skipped, 11 subtests passed**（0 failed）。
+  - **NOT_RUN**：Vivado 2018.3 / 2020.2 / 2022.1 实机复测与 GUI TCP 会话内现场 `configure_ip` 交互。
 
 ### MCP 45s 防 `-32001` 等待截断、远程 `.runs` 回填与工程级工作台升级
 
