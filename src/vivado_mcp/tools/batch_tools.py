@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import os
+import sys
 from typing import Any
+from urllib.parse import urlencode
 
 from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
@@ -16,12 +18,14 @@ from vivado_mcp.batch_jobs import (
     compact_summary_from_record,
     summarize_build_target,
 )
+from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
     format_memory_guard_warning,
     get_host_commit_memory,
 )
+from vivado_mcp.tools.console_app_tools import BUILD_CARD_URI
 
 DEFAULT_MAX_MCP_WAIT_SECONDS = 45
 ENV_MAX_MCP_WAIT_SEC = "OTTER_VIVADO_MAX_MCP_WAIT_SEC"
@@ -104,21 +108,53 @@ def _apply_watch_info(
     return summary
 
 
-def _console_hint(ctx: Context | None) -> str:
-    """只读检查控制台是否已在运行，返回 URL 或打开提示（零副作用）。"""
+def _console_url(ctx: Context | None, job_id: str = "") -> str:
+    """构造独立控制台深链接 URL（优先使用已启动的本机服务地址，否则回落到默认固定端口）。"""
+    base = ""
     with contextlib.suppress(Exception):
         app_ctx = get_app_context(ctx)
         srv = getattr(app_ctx, "console_http", None)
         url = getattr(srv, "url", "") if srv is not None else ""
         if isinstance(url, str) and url.startswith("http://127.0.0.1:"):
-            return f"控制台实时查看: {url}"
+            base = url
+        else:
+            shared = getattr(app_ctx, "console_shared_url", "")
+            if isinstance(shared, str) and shared.startswith("http://127.0.0.1:"):
+                base = shared
+    if not base:
+        port = preferred_console_port()
+        if port > 0:
+            base = f"http://127.0.0.1:{port}/"
+    if not base:
+        return ""
+    base = base.rstrip("/") + "/"
+    if job_id:
+        return f"{base}?{urlencode({'job': job_id})}"
+    return base
+
+
+def _console_hint(ctx: Context | None, job_id: str = "") -> str:
+    """只读检查控制台是否已在运行，返回深链接 URL 或打开提示（零副作用）。"""
+    with contextlib.suppress(Exception):
+        app_ctx = get_app_context(ctx)
+        srv = getattr(app_ctx, "console_http", None)
+        url = getattr(srv, "url", "") if srv is not None else ""
+        if isinstance(url, str) and url.startswith("http://127.0.0.1:"):
+            return f"控制台实时查看: {_console_url(ctx, job_id)}"
         shared = getattr(app_ctx, "console_shared_url", "")
         if isinstance(shared, str) and shared.startswith("http://127.0.0.1:"):
-            return f"控制台实时查看: {shared}"
+            return f"控制台实时查看: {_console_url(ctx, job_id)}"
     return "可调用 open_vivado_console 查看实时进度与日志"
 
 
-@mcp.tool()
+def _build_watch_cmd(job_id: str) -> str:
+    """构造零 Token 只读 watch 守护命令，供宿主原生异步任务精准唤醒。"""
+    py = sys.executable or "python"
+    py_quoted = f'"{py}"' if " " in py else py
+    return f"{py_quoted} -B -m vivado_mcp watch --job {job_id}"
+
+
+@mcp.tool(meta={"ui": {"resourceUri": BUILD_CARD_URI}})
 async def run_batch_tcl(
     tcl_file: str | None = None,
     tcl_content: str | None = None,
@@ -135,12 +171,12 @@ async def run_batch_tcl(
     fail_fast: bool = True,
     mem_guard: bool = True,
     allow_destructive_create_project: bool = False,
+    goal: str | None = None,
     ctx: Context = None,
 ) -> str:
-    """托管运行 ``vivado -mode batch``（支持命名 profile 隔离环境、BOM 剥离与
-    ``create_project -force`` 防清空 ``.srcs`` 护栏），返回紧凑摘要。
-    长构建建议 ``wait=False`` 配合 ``open_vivado_console`` 或分段
-    ``get_batch_job``（单次 <=45s）。"""
+    """托管运行 ``vivado -mode batch``（支持命名 profile、BOM 剥离、``goal`` 意图说明与
+    ``create_project -force`` 防清空护栏），返回紧凑摘要。长构建建议 ``wait=False`` 后挂
+    返回的 ``watch_cmd`` 异步精准唤醒，或分段 ``get_batch_job``（<=45s）。"""
     try:
         cw_limit = max(0, min(int(max_cw_items), 50))
         requested_wait = (
@@ -160,6 +196,7 @@ async def run_batch_tcl(
             tcl_args=tcl_args,
             notrace=notrace,
             allow_destructive_create_project=allow_destructive_create_project,
+            goal=goal,
         )
         timed_out = False
         watch_info: dict[str, Any] | None = None
@@ -177,18 +214,21 @@ async def run_batch_tcl(
             record["wait_timed_out"] = True
         summary = compact_summary_from_record(record, max_cw_items=cw_limit)
         _apply_watch_info(summary, watch_info)
+        console_url = _console_url(ctx, job.job_id)
+        if console_url:
+            summary["console_url"] = console_url
         if summary.get("status") == "running":
-            summary["console_hint"] = _console_hint(ctx)
-            if timed_out:
-                summary["still_running"] = True
-                slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
-                if wait_clamped:
-                    summary["wait_clamped_to"] = slice_sec
-                summary["next_poll_hint"] = (
-                    f"任务仍在后台运行（未取消）；单次等待上限 {slice_sec}s 防宿主 60s "
-                    f"MCP -32001 超时，请调用 get_batch_job(job_id='{job.job_id}', "
-                    f"wait_seconds={slice_sec}) 续等。"
-                )
+            summary["console_hint"] = _console_hint(ctx, job.job_id)
+            summary["watch_cmd"] = _build_watch_cmd(job.job_id)
+            summary["still_running"] = True
+            slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+            if timed_out and wait_clamped:
+                summary["wait_clamped_to"] = slice_sec
+            summary["next_poll_hint"] = (
+                "任务仍在后台运行（未取消）；请异步执行 watch_cmd 零 Token 精准唤醒，"
+                f"或调用 get_batch_job(job_id='{job.job_id}', wait_seconds={slice_sec}) 续等；"
+                "切勿仅回复纯文本结束本轮。"
+            )
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -197,7 +237,7 @@ async def run_batch_tcl(
         return _error_json(exc)
 
 
-@mcp.tool()
+@mcp.tool(meta={"ui": {"resourceUri": BUILD_CARD_URI}})
 async def run_ooc_synth(
     top: str,
     part: str,
@@ -216,9 +256,10 @@ async def run_ooc_synth(
     stall_seconds: int | None = None,
     fail_fast: bool = True,
     mem_guard: bool = True,
+    goal: str | None = None,
     ctx: Context = None,
 ) -> str:
-    """独立 Out-of-Context 综合（无需 .xpr），支持命名 profile 与自适应心跳早醒，返回紧凑摘要。"""
+    """独立 Out-of-Context 综合（无需 .xpr），支持 profile、``goal`` 说明与早醒，返回紧凑摘要。"""
     try:
         requested_wait = (
             None
@@ -240,6 +281,7 @@ async def run_ooc_synth(
             output_dir=output_dir,
             vivado_path=vivado_path,
             profile=profile,
+            goal=goal,
         )
         timed_out = False
         watch_info: dict[str, Any] | None = None
@@ -257,18 +299,21 @@ async def run_ooc_synth(
             record["wait_timed_out"] = True
         summary = compact_summary_from_record(record, max_cw_items=8)
         _apply_watch_info(summary, watch_info)
+        console_url = _console_url(ctx, job.job_id)
+        if console_url:
+            summary["console_url"] = console_url
         if summary.get("status") == "running":
-            summary["console_hint"] = _console_hint(ctx)
-            if timed_out:
-                summary["still_running"] = True
-                slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
-                if wait_clamped:
-                    summary["wait_clamped_to"] = slice_sec
-                summary["next_poll_hint"] = (
-                    f"OOC 综合仍在后台运行（未取消）；单次等待上限 {slice_sec}s 防宿主 60s "
-                    f"MCP -32001 超时，请调用 get_batch_job(job_id='{job.job_id}', "
-                    f"wait_seconds={slice_sec}) 续等。"
-                )
+            summary["console_hint"] = _console_hint(ctx, job.job_id)
+            summary["watch_cmd"] = _build_watch_cmd(job.job_id)
+            summary["still_running"] = True
+            slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+            if timed_out and wait_clamped:
+                summary["wait_clamped_to"] = slice_sec
+            summary["next_poll_hint"] = (
+                "OOC 综合仍在后台运行（未取消）；请异步执行 watch_cmd 零 Token 精准唤醒，"
+                f"或调用 get_batch_job(job_id='{job.job_id}', wait_seconds={slice_sec}) 续等；"
+                "切勿仅回复纯文本结束本轮。"
+            )
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
@@ -353,14 +398,19 @@ async def get_batch_job(
             include_log_tail=tail_limit > 0,
         )
         _apply_watch_info(summary, watch_info, always_include_profile=wait_limit > 0)
-        if timed_out and summary.get("status") == "running":
+        console_url = _console_url(ctx, jid)
+        if console_url:
+            summary["console_url"] = console_url
+        if summary.get("status") == "running":
             summary["still_running"] = True
+            summary["watch_cmd"] = _build_watch_cmd(jid)
             slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
-            if wait_clamped:
+            if timed_out and wait_clamped:
                 summary["wait_clamped_to"] = slice_sec
             summary["next_poll_hint"] = (
-                f"任务仍在后台运行（未取消）；请继续调用 get_batch_job("
-                f"job_id='{jid}', wait_seconds={slice_sec}) 分段续等。"
+                "任务仍在后台运行（未取消）；请异步执行 watch_cmd 零 Token 精准唤醒，"
+                f"或调用 get_batch_job(job_id='{jid}', wait_seconds={slice_sec}) 续等；"
+                "切勿仅回复纯文本结束本轮。"
             )
         if tail_limit == 0:
             summary.pop("log_tail", None)

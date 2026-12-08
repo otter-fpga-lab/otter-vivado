@@ -1,0 +1,742 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vivado 构建实时卡片</title>
+<style>
+:root {
+  --bg: var(--color-background-secondary, #16181d);
+  --bg-elev: var(--color-background-primary, #1d2026);
+  --bg-muted: var(--color-background-tertiary, #252932);
+  --fg: var(--color-text-primary, #eef1f7);
+  --fg-2: var(--color-text-secondary, #a8b0bf);
+  --fg-3: var(--color-text-tertiary, #778092);
+  --border: var(--color-border-primary, rgba(255, 255, 255, 0.11));
+  --accent: var(--color-text-info, #58a6ff);
+  --accent-bg: rgba(88, 166, 255, 0.14);
+  --ok: var(--color-text-success, #3fb950);
+  --ok-bg: rgba(63, 185, 80, 0.14);
+  --warn: var(--color-text-warning, #e3b341);
+  --warn-bg: rgba(227, 179, 65, 0.14);
+  --err: var(--color-text-danger, #f85149);
+  --err-bg: rgba(248, 81, 73, 0.14);
+  --font: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
+  --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+html[data-theme="light"] {
+  --bg: var(--color-background-secondary, #f6f8fa);
+  --bg-elev: var(--color-background-primary, #ffffff);
+  --bg-muted: var(--color-background-tertiary, #eaeef2);
+  --fg: var(--color-text-primary, #1f2328);
+  --fg-2: var(--color-text-secondary, #57606a);
+  --fg-3: var(--color-text-tertiary, #6e7781);
+  --border: var(--color-border-primary, rgba(31, 35, 40, 0.14));
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--fg);
+  font: 12.5px/1.45 var(--font);
+  overflow: hidden;
+}
+.card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card[data-tone="running"] { border-color: rgba(88, 166, 255, 0.42); }
+.card[data-tone="ok"] { border-color: rgba(63, 185, 80, 0.40); }
+.card[data-tone="err"] { border-color: rgba(248, 81, 73, 0.44); }
+.card[data-tone="warn"] { border-color: rgba(227, 179, 65, 0.44); }
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--fg-3);
+}
+.led[data-tone="running"] { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.led[data-tone="ok"] { background: var(--ok); }
+.led[data-tone="err"] { background: var(--err); }
+.led[data-tone="warn"] { background: var(--warn); }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.title {
+  font-size: 13px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-muted);
+  color: var(--fg-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pill[data-tone="running"] { color: var(--accent); background: var(--accent-bg); }
+.pill[data-tone="ok"] { color: var(--ok); background: var(--ok-bg); }
+.pill[data-tone="err"] { color: var(--err); background: var(--err-bg); }
+.pill[data-tone="warn"] { color: var(--warn); background: var(--warn-bg); }
+.mono { font-family: var(--mono); }
+.acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.btn {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: 11.5px/1 var(--font);
+  font-weight: 550;
+  padding: 5px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn.danger { color: var(--err); border-color: rgba(248, 81, 73, 0.38); }
+.btn.danger:hover { background: var(--err-bg); }
+.btn.accent { color: var(--accent); border-color: rgba(88, 166, 255, 0.42); background: var(--accent-bg); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.goal-txt { color: var(--fg); font-weight: 550; }
+.stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 5px;
+}
+.st {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 11px;
+  color: var(--fg-2);
+  min-width: 0;
+}
+.st[data-state="active"] { border-color: rgba(88, 166, 255, 0.55); color: var(--accent); background: var(--accent-bg); font-weight: 600; }
+.st[data-state="done"] { border-color: rgba(63, 185, 80, 0.38); color: var(--ok); }
+.st[data-state="failed"] { border-color: rgba(248, 81, 73, 0.50); color: var(--err); font-weight: 600; }
+.st[data-planned="false"] { opacity: 0.46; border-style: dashed; }
+.st-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-sub { font-family: var(--mono); font-size: 10px; opacity: 0.85; flex-shrink: 0; }
+.prog-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.prog-bar {
+  flex: 1 1 auto;
+  height: 6px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-muted);
+  accent-color: var(--accent);
+}
+.prog-bar::-webkit-progress-bar { background: var(--bg-muted); border-radius: 999px; }
+.prog-bar::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+.prog-txt { font-size: 11px; color: var(--fg-2); white-space: nowrap; font-family: var(--mono); }
+.tail-box {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: 11px/1.45 var(--mono);
+  color: var(--fg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.tail-ln {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.verdict-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.tile {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tile-k { font-size: 10px; color: var(--fg-3); font-weight: 600; }
+.tile-v { font-size: 12.5px; font-weight: 650; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-sub { font-size: 10.5px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile[data-tone="ok"] .tile-v { color: var(--ok); }
+.tile[data-tone="err"] .tile-v { color: var(--err); }
+.tile[data-tone="warn"] .tile-v { color: var(--warn); }
+.foot-msg {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.foot-msg[data-tone="err"] { color: var(--err); }
+@media (max-width: 560px) {
+  .verdict-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+</head>
+<body>
+<div id="card" class="card" data-tone="running">
+  <div class="head">
+    <div class="head-left">
+      <span id="led" class="led" data-tone="running"></span>
+      <span id="title" class="title">Vivado 构建任务</span>
+      <span id="status-pill" class="pill" data-tone="running">准备中</span>
+      <span id="time-pill" class="pill mono" hidden></span>
+    </div>
+    <div class="acts">
+      <button id="btn-vitis" class="btn accent" type="button" hidden>送入 Vitis ↗</button>
+      <button id="btn-console" class="btn" type="button">独立控制台 ↗</button>
+      <button id="btn-cancel" class="btn danger" type="button" hidden>中止</button>
+    </div>
+  </div>
+  <div id="meta-row" class="meta-row" hidden></div>
+  <div id="stages" class="stages" hidden></div>
+  <div id="prog-row" class="prog-row" hidden>
+    <progress id="prog-bar" class="prog-bar" max="100" value="0"></progress>
+    <span id="prog-txt" class="prog-txt"></span>
+  </div>
+  <div id="tail-box" class="tail-box" hidden></div>
+  <div id="verdict-grid" class="verdict-grid" hidden></div>
+  <div id="foot-msg" class="foot-msg" hidden></div>
+</div>
+<script>
+"use strict";
+const byId = (id) => document.getElementById(id);
+
+const S = {
+  rpcId: 1,
+  pending: new Map(),
+  jobId: "",
+  consoleUrl: "",
+  job: null,
+  inputArgs: null,
+  pollTimer: null,
+  polling: false,
+  cancelArmed: false,
+  cancelTimer: null,
+};
+
+function makeEl(tag, attrs = {}, text = "") {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null) continue;
+    if (k === "class") el.className = String(v);
+    else el.setAttribute(k, String(v));
+  }
+  if (text !== "") el.textContent = String(text);
+  return el;
+}
+
+function sendRpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = S.rpcId++;
+    const timer = setTimeout(() => {
+      S.pending.delete(id);
+      reject(new Error(`RPC timeout: ${method}`));
+    }, 25000);
+    S.pending.set(id, { resolve, reject, timer });
+    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  });
+}
+
+function notifyRpc(method, params = {}) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+}
+
+function applyHostContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  if (ctx.theme === "light" || ctx.theme === "dark") {
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  const vars = ctx.styles && ctx.styles.variables;
+  if (vars && typeof vars === "object") {
+    for (const [k, v] of Object.entries(vars)) {
+      if (typeof k === "string" && k.startsWith("--") && typeof v === "string") {
+        document.documentElement.style.setProperty(k, v);
+      }
+    }
+  }
+}
+
+function reportSize() {
+  const card = byId("card");
+  if (!card) return;
+  const h = Math.ceil(card.getBoundingClientRect().height) + 4;
+  notifyRpc("ui/notifications/size-changed", { height: Math.max(96, Math.min(h, 420)) });
+}
+
+function fmtDur(sec) {
+  if (typeof sec !== "number" || Number.isNaN(sec) || sec < 0) return "";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function basename(p) {
+  const s = String(p || "").trim();
+  if (!s) return "";
+  const parts = s.split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : s;
+}
+
+function statusTone(st) {
+  const s = String(st || "").toLowerCase();
+  if (s === "running" || s === "queued") return "running";
+  if (s === "completed" || s === "succeeded") return "ok";
+  if (s === "cancelled" || s === "canceled") return "warn";
+  if (s === "failed" || s === "error" || s === "timeout") return "err";
+  return "running";
+}
+
+function statusLabel(st) {
+  const map = {
+    running: "运行中",
+    queued: "排队中",
+    completed: "已完成",
+    succeeded: "已完成",
+    failed: "失败",
+    timeout: "超时",
+    cancelled: "已取消",
+  };
+  return map[String(st || "").toLowerCase()] || String(st || "准备中");
+}
+
+function findArtifactByExt(job, exts) {
+  const reports = job?.reports || [];
+  for (const r of reports) {
+    const p = String(r?.path || r?.name || "");
+    const low = p.toLowerCase();
+    if (exts.some((e) => low.endsWith(e))) return p;
+  }
+  const pipe = job?.pipeline;
+  const bitSt = (pipe?.stages || []).find((s) => s.id === "bitstream");
+  for (const a of bitSt?.artifacts || []) {
+    const low = String(a || "").toLowerCase();
+    if (exts.some((e) => low.endsWith(e))) return String(a);
+  }
+  return "";
+}
+
+function computeUtilSummary(util) {
+  if (!util || typeof util !== "object") return { headline: "—", detail: "暂无资源数据", tone: "" };
+  const rows = [
+    ["LUT", util.lut],
+    ["FF", util.ff],
+    ["BRAM", util.bram],
+    ["DSP", util.dsp],
+    ["URAM", util.uram],
+  ].filter(([, v]) => v && typeof v.pct === "number");
+  if (!rows.length) return { headline: "—", detail: "暂无资源数据", tone: "" };
+  rows.sort((a, b) => b[1].pct - a[1].pct);
+  const top = rows[0];
+  const detail = rows.slice(0, 3).map(([k, v]) => `${k} ${v.pct.toFixed(1)}%`).join(" · ");
+  const tone = top[1].pct >= 85 ? "err" : (top[1].pct >= 70 ? "warn" : "ok");
+  return { headline: `${top[0]} ${top[1].pct.toFixed(1)}%`, detail, tone };
+}
+
+function render() {
+  const job = S.job || {};
+  const args = S.inputArgs || {};
+  const st = String(job.status || "running").toLowerCase();
+  const tone = statusTone(st);
+  const isRunning = st === "running" || st === "queued";
+
+  byId("card").dataset.tone = tone;
+  byId("led").dataset.tone = tone;
+
+  const titleName =
+    job.project ||
+    job.top ||
+    basename(job.tcl_path) ||
+    args.top ||
+    basename(args.tcl_file) ||
+    (job.kind === "ooc_synth" ? "OOC 综合" : "Vivado 批处理");
+  byId("title").textContent = titleName;
+  byId("title").title = job.job_id || "";
+
+  const sp = byId("status-pill");
+  sp.dataset.tone = tone;
+  sp.textContent = statusLabel(st);
+
+  const tp = byId("time-pill");
+  const pipe = job.pipeline || null;
+  const elSec = typeof pipe?.build_elapsed_sec === "number" ? pipe.build_elapsed_sec : job.elapsed_sec;
+  const remSec = job.eta && typeof job.eta.remaining_sec === "number" ? job.eta.remaining_sec : null;
+  const timeParts = [];
+  if (typeof elSec === "number") timeParts.push(`已用 ${fmtDur(elSec)}`);
+  if (isRunning && typeof remSec === "number" && remSec > 0) timeParts.push(`剩约 ${fmtDur(remSec)}`);
+  if (timeParts.length) {
+    tp.textContent = timeParts.join(" · ");
+    tp.hidden = false;
+  } else {
+    tp.hidden = true;
+  }
+
+  // Buttons
+  const cancelBtn = byId("btn-cancel");
+  cancelBtn.hidden = !isRunning || !S.jobId;
+  cancelBtn.textContent = S.cancelArmed ? "确认中止？" : "中止";
+
+  const xsaPath = !isRunning ? findArtifactByExt(job, [".xsa", ".hdf"]) : "";
+  const vitisBtn = byId("btn-vitis");
+  vitisBtn.hidden = !xsaPath;
+  vitisBtn.dataset.xsa = xsaPath;
+  vitisBtn.dataset.bit = findArtifactByExt(job, [".bit", ".pdi"]);
+
+  // Meta row (goal + planned target + client)
+  const metaRow = byId("meta-row");
+  metaRow.replaceChildren();
+  const goalTxt = String(job.goal || args.goal || "").trim();
+  const intentLbl = pipe?.intent?.target_label || "";
+  if (goalTxt || intentLbl || job.part) {
+    metaRow.hidden = false;
+    const left = makeEl("span");
+    if (goalTxt) {
+      left.append(makeEl("span", { class: "goal-txt" }, `目标：${goalTxt}`));
+      if (intentLbl) left.append(document.createTextNode(` · 计划：${intentLbl}`));
+    } else if (intentLbl) {
+      left.append(makeEl("span", {}, `原计划目标：${intentLbl}`));
+    }
+    const right = makeEl("span", { class: "mono" }, [job.vivado_version ? `Vivado ${job.vivado_version}` : "", job.part || args.part || ""].filter(Boolean).join(" · "));
+    metaRow.append(left, right);
+  } else {
+    metaRow.hidden = true;
+  }
+
+  // Stages
+  const stagesEl = byId("stages");
+  const stages = pipe?.stages || [];
+  if (stages.length) {
+    stagesEl.hidden = false;
+    stagesEl.replaceChildren();
+    for (const item of stages) {
+      const box = makeEl("div", {
+        class: "st",
+        "data-state": item.state || "not_run",
+        "data-planned": item.planned === false ? "false" : "true",
+        title: `${item.label || item.id}: ${item.detail || item.state || ""}`,
+      });
+      box.append(makeEl("span", { class: "st-lbl" }, item.label || item.id));
+      const subTxt =
+        typeof item.elapsed_sec === "number" && item.elapsed_sec > 0
+          ? fmtDur(item.elapsed_sec)
+          : (item.planned === false ? "不含" : (item.state === "active" ? "进行中" : (item.state === "done" ? "✓" : "—")));
+      box.append(makeEl("span", { class: "st-sub" }, subTxt));
+      stagesEl.append(box);
+    }
+  } else {
+    stagesEl.hidden = true;
+  }
+
+  // Running progress & live tail vs completed 4-tile verdict
+  const progRow = byId("prog-row");
+  const tailBox = byId("tail-box");
+  const verdictEl = byId("verdict-grid");
+  const footMsg = byId("foot-msg");
+
+  if (isRunning) {
+    verdictEl.hidden = true;
+    const pct = typeof pipe?.progress_pct === "number"
+      ? pipe.progress_pct
+      : (typeof job.eta?.estimated_pct === "number" ? job.eta.estimated_pct : null);
+    progRow.hidden = false;
+    const bar = byId("prog-bar");
+    if (typeof pct === "number") {
+      bar.value = Math.max(0, Math.min(100, pct));
+    } else {
+      bar.removeAttribute("value");
+    }
+    const phaseTxt = pipe?.active_subphase || pipe?.headline || job.current_phase || "正在启动 Vivado...";
+    byId("prog-txt").textContent = typeof pct === "number" ? `${Math.round(pct)}% · ${phaseTxt}` : phaseTxt;
+
+    const rawTail = (job.log_tail || []).map((x) => (typeof x === "string" ? x : String(x?.text || ""))).filter((s) => s.trim());
+    const last3 = rawTail.slice(-3);
+    if (last3.length) {
+      tailBox.hidden = false;
+      tailBox.replaceChildren();
+      for (const ln of last3) tailBox.append(makeEl("div", { class: "tail-ln" }, ln));
+    } else {
+      tailBox.hidden = true;
+    }
+    footMsg.hidden = false;
+    footMsg.dataset.tone = "";
+    footMsg.textContent = "卡片每 2.5 秒自动本地刷新（零模型 Token），点击右上角可在独立常驻浏览器查看完整报告与分层资源。";
+  } else {
+    progRow.hidden = true;
+    tailBox.hidden = true;
+    verdictEl.hidden = false;
+    verdictEl.replaceChildren();
+
+    const diag = job.diagnostics || {};
+    const errs = Number(diag.errors || 0);
+    const cws = Number(diag.critical_warnings || 0);
+    const timing = job.timing || {};
+    const wns = timing.wns ?? timing.wns_ns;
+    const whs = timing.whs ?? timing.whs_ns;
+    const timingMet = typeof timing.met === "boolean" ? timing.met : (typeof wns === "number" ? wns >= 0 : null);
+    const utilSum = computeUtilSummary(job.utilization);
+
+    const tiles = [
+      {
+        k: "构建结论",
+        v: st === "completed" ? (errs === 0 ? "构建通过" : `有 ${errs} 个错误`) : statusLabel(st),
+        sub: pipe?.headline || (typeof elSec === "number" ? `耗时 ${fmtDur(elSec)}` : "已结束"),
+        tone: st === "completed" && errs === 0 ? "ok" : (st === "cancelled" ? "warn" : "err"),
+      },
+      {
+        k: "时序收敛",
+        v: typeof wns === "number" ? `WNS ${wns >= 0 ? "+" : ""}${wns.toFixed(3)} ns` : (timingMet === true ? "MET" : "未生成"),
+        sub: typeof whs === "number" ? `WHS ${whs >= 0 ? "+" : ""}${whs.toFixed(3)} ns` : (timing.stage && timing.stage !== "unknown" ? timing.stage : "—"),
+        tone: timingMet === true ? "ok" : (timingMet === false ? "err" : ""),
+      },
+      {
+        k: "资源水位",
+        v: utilSum.headline,
+        sub: utilSum.detail,
+        tone: utilSum.tone,
+      },
+      {
+        k: "告警与产物",
+        v: `${errs} 错误 · ${cws} 严重`,
+        sub: xsaPath ? `含 ${basename(xsaPath)}` : (findArtifactByExt(job, [".bit", ".pdi"]) ? `含 ${basename(findArtifactByExt(job, [".bit", ".pdi"]))}` : `${(job.reports || []).length} 份报告`),
+        tone: errs > 0 ? "err" : (cws > 0 ? "warn" : "ok"),
+      },
+    ];
+    for (const t of tiles) {
+      const el = makeEl("div", { class: "tile", "data-tone": t.tone });
+      el.append(makeEl("span", { class: "tile-k" }, t.k));
+      el.append(makeEl("span", { class: "tile-v" }, t.v));
+      el.append(makeEl("span", { class: "tile-sub", title: t.sub }, t.sub));
+      verdictEl.append(el);
+    }
+
+    if (job.error_message) {
+      footMsg.hidden = false;
+      footMsg.dataset.tone = "err";
+      footMsg.textContent = `错误信息：${job.error_message}`;
+    } else {
+      footMsg.hidden = true;
+    }
+  }
+  requestAnimationFrame(reportSize);
+}
+
+function stopPoll() {
+  clearTimeout(S.pollTimer);
+  S.pollTimer = null;
+}
+
+async function pollOnce() {
+  if (S.polling || !S.jobId) return;
+  S.polling = true;
+  try {
+    const res = await sendRpc("tools/call", { name: "vivado_console_state", arguments: {} });
+    const sc = res?.structuredContent;
+    if (sc && typeof sc === "object") {
+      if (sc.local_web?.url) {
+        const base = sc.local_web.url.replace(/\/$/, "") + "/";
+        S.consoleUrl = `${base}?job=${encodeURIComponent(S.jobId)}`;
+      }
+      const found = (sc.batch_jobs || []).find((j) => j.job_id === S.jobId);
+      if (found) {
+        S.job = { ...(S.job || {}), ...found };
+        render();
+      }
+    }
+  } catch {
+    // Keep last known snapshot silently on transient poll error
+  } finally {
+    S.polling = false;
+    schedulePoll();
+  }
+}
+
+function schedulePoll() {
+  stopPoll();
+  const st = String(S.job?.status || "").toLowerCase();
+  if (document.hidden || !S.jobId || (st !== "running" && st !== "queued")) return;
+  S.pollTimer = setTimeout(() => { void pollOnce(); }, 2500);
+}
+
+function applyToolResult(params) {
+  let data = params?.structuredContent;
+  if (!data && Array.isArray(params?.content)) {
+    const txt = params.content.find((c) => c && c.type === "text" && c.text)?.text;
+    if (txt) {
+      try { data = JSON.parse(txt); } catch { data = null; }
+    }
+  }
+  if (!data || typeof data !== "object") return;
+  if (data.error) {
+    S.job = { status: "failed", error_message: String(data.error) };
+    render();
+    return;
+  }
+  if (data.job_id) S.jobId = String(data.job_id);
+  if (data.console_url) S.consoleUrl = String(data.console_url);
+  S.job = { ...(S.job || {}), ...data };
+  render();
+  if (S.jobId) void pollOnce();
+}
+
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+  if (msg.id !== undefined && msg.method === "ping") {
+    window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+    return;
+  }
+  if (msg.id !== undefined && S.pending.has(msg.id)) {
+    const entry = S.pending.get(msg.id);
+    S.pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.error) entry.reject(new Error(msg.error.message || "RPC error"));
+    else entry.resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-input") {
+    S.inputArgs = msg.params?.arguments || null;
+    if (!S.job) S.job = { status: "running" };
+    render();
+  } else if (msg.method === "ui/notifications/tool-result") {
+    applyToolResult(msg.params);
+  } else if (msg.method === "ui/notifications/host-context-changed") {
+    applyHostContext(msg.params);
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopPoll();
+  else schedulePoll();
+});
+
+byId("btn-console").addEventListener("click", async () => {
+  let targetUrl = S.consoleUrl;
+  try {
+    const res = await sendRpc("tools/call", {
+      name: "vivado_console_action",
+      arguments: { action: "ensure_local_web" },
+    });
+    const base = res?.structuredContent?.local_web?.url || "";
+    if (base) {
+      targetUrl = S.jobId
+        ? `${base.replace(/\/$/, "")}/?job=${encodeURIComponent(S.jobId)}`
+        : base;
+    }
+  } catch {
+    // Fallback to known console URL
+  }
+  const finalUrl = targetUrl || (S.jobId ? `http://127.0.0.1:18765/?job=${encodeURIComponent(S.jobId)}` : "http://127.0.0.1:18765/");
+  sendRpc("ui/open-link", { url: finalUrl }).catch(() => {
+    window.open(finalUrl, "_blank", "noopener,noreferrer");
+  });
+});
+
+byId("btn-vitis").addEventListener("click", () => {
+  const btn = byId("btn-vitis");
+  const xsa = btn.dataset.xsa || "";
+  const bit = btn.dataset.bit || "";
+  if (!xsa) return;
+  const qs = new URLSearchParams({ handoff: xsa });
+  if (bit) qs.set("bit", bit);
+  const url = `http://127.0.0.1:18766/?${qs.toString()}`;
+  sendRpc("ui/open-link", { url }).catch(() => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  });
+});
+
+byId("btn-cancel").addEventListener("click", async () => {
+  if (!S.jobId) return;
+  if (!S.cancelArmed) {
+    S.cancelArmed = true;
+    clearTimeout(S.cancelTimer);
+    S.cancelTimer = setTimeout(() => { S.cancelArmed = false; render(); }, 4500);
+    render();
+    return;
+  }
+  S.cancelArmed = false;
+  clearTimeout(S.cancelTimer);
+  byId("btn-cancel").disabled = true;
+  try {
+    await sendRpc("tools/call", {
+      name: "vivado_console_action",
+      arguments: { action: "cancel_job", job_id: S.jobId },
+    });
+    await pollOnce();
+  } finally {
+    byId("btn-cancel").disabled = false;
+  }
+});
+
+async function init() {
+  render();
+  try {
+    const res = await sendRpc("ui/initialize", {
+      appInfo: { name: "Otter Vivado Build Card", version: "1.0.0" },
+      appCapabilities: {},
+      protocolVersion: "2026-01-26",
+    });
+    applyHostContext(res?.hostContext);
+    notifyRpc("ui/notifications/initialized", {});
+    reportSize();
+  } catch {
+    // Standalone preview fallback
+  }
+}
+
+void init();
+</script>
+</body>
+</html>

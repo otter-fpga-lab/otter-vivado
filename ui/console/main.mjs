@@ -899,6 +899,7 @@ function buildItems(state) {
       isRemote: !isLocalOwner,
       ownerPid: typeof job.owner_pid === "number" ? job.owner_pid : null,
       vivadoPid: typeof job.pid === "number" ? job.pid : null,
+      goal: job.goal || "",
       title: job.top || job.project || basename(job.tcl_path) || job.job_id,
       subtitle: `${job.part || job.project || "未指定 Part"} · ${isExt ? `PID ${job.pid}` : job.job_id}`,
       status: job.status || "unknown",
@@ -2431,7 +2432,9 @@ function renderLiveAgentCard(item) {
   const eta = item.eta || {};
   const who = item.clientSource || (item.isExternal ? "外部命令行" : "智能体");
   const script = item.scriptLabel || basename(item.tclPath) || "Vivado 批处理";
-  const plan = pipe.intent?.target_label || "正在执行构建脚本";
+  const goalTxt = String(item.goal || "").trim();
+  const planBase = pipe.intent?.target_label || "正在执行构建脚本";
+  const plan = goalTxt ? `${goalTxt}（${planBase}）` : planBase;
   const curStage = pipe.headline || item.currentPhase || "正在运行…";
   const subPhase = pipe.active_subphase || pipe.detail || item.currentPhase || "";
   const elTxt = item.buildElapsedText || item.elapsedText || "—";
@@ -2499,7 +2502,12 @@ function renderResultVerdictStrip(item) {
     execTitle = pipe.headline || "执行完成";
     execTone = "ok";
   }
-  const execSub = planLbl ? `原计划：${planLbl}` : (item.scriptLabel || "Vivado 任务");
+  const goalTxt = String(item.goal || "").trim();
+  const execSub = goalTxt
+    ? `${goalTxt}${planLbl ? ` · ${planLbl}` : ""}`
+    : planLbl
+      ? `原计划：${planLbl}`
+      : item.scriptLabel || "Vivado 任务";
 
   // 2. Timing verdict
   const timingOk = t.parse_status === "ok" && typeof t.wns === "number";
@@ -2693,6 +2701,7 @@ function renderProjectHistorySection(item) {
       const planText =
         b.pipeline?.intent?.target_label ||
         (b.jobRole === "aux_script" ? "工程 / BD / 辅助脚本" : "Vivado 构建脚本");
+      const goalSuffix = b.goal ? `${b.goal} · ${planText}` : `计划：${planText}`;
       const resultText =
         statusBucket(b.status) === "running"
           ? b.pipeline?.headline || "运行中"
@@ -2718,7 +2727,7 @@ function renderProjectHistorySection(item) {
           <span class="mono act-time">${escapeHtml(fmtTime(b.startedAt))}</span>
           ${clientBadge}
           <span class="mono act-script">${escapeHtml(b.scriptLabel || "script.tcl")}</span>
-          <span class="act-plan">计划：${escapeHtml(planText)}</span>
+          <span class="act-plan">${escapeHtml(goalSuffix)}</span>
           <span class="act-res mono" data-tone="${resTone}">${escapeHtml(resultText)}</span>
           <span class="muted mono act-dur">${escapeHtml(b.elapsedText)}</span>
         </button>`;
@@ -2787,9 +2796,20 @@ function renderArtifactsSection(item) {
   const arts = Array.isArray(pctx?.artifacts) ? pctx.artifacts : [];
   if (!arts.length) return "";
 
+  const bitArt = arts.find((x) => /\.(bit|pdi)$/i.test(String(x.path || x.name || "")));
+  const bitArtPath = bitArt?.path || "";
+
   const rows = arts
     .map((a) => {
       const freshLabel = a.stale ? "早于最新 impl_1" : "与最新实现同步";
+      const isHandoff = a.kind === "xsa" || a.kind === "hdf" || /\.(xsa|hdf)$/i.test(String(a.path || a.name || ""));
+      let sendVitisBtn = "";
+      if (isHandoff && a.path) {
+        const qs = new URLSearchParams({ handoff: a.path });
+        if (bitArtPath) qs.set("bit", bitArtPath);
+        const vitisUrl = `http://127.0.0.1:18766/?${qs.toString()}`;
+        sendVitisBtn = `<button type="button" class="btn sm primary" data-open-vitis="${escapeHtml(vitisUrl)}" title="跳转到 Vitis 控制台并自动预填硬件更新表单">送入 Vitis ↗</button>`;
+      }
       return `
         <div class="art-row">
           <div class="art-left">
@@ -2800,6 +2820,7 @@ function renderArtifactsSection(item) {
             <span class="art-fresh" data-stale="${a.stale ? "true" : "false"}">${escapeHtml(freshLabel)}</span>
           </div>
           <div class="art-acts">
+            ${sendVitisBtn}
             <button type="button" class="btn sm" data-open-folder="${escapeHtml(a.path)}">定位</button>
             <button type="button" class="btn sm" data-copy-path="${escapeHtml(a.path)}">复制路径</button>
           </div>
@@ -4383,6 +4404,21 @@ function applyIncomingState(payload) {
   if (payload.inspect_error) {
     showToast(`路径检视失败: ${payload.inspect_error}`, "error");
   }
+  if (ui.pendingUrlJobId) {
+    const targetRunUid = `job:${ui.pendingUrlJobId}`;
+    const cards = buildNavCards(buildItems(ui.state), ui.state);
+    const matchCard = cards.find(
+      (c) => c.uid === targetRunUid || (Array.isArray(c.members) && c.members.some((m) => m.uid === targetRunUid))
+    );
+    if (matchCard) {
+      ui.selectedUid = matchCard.uid;
+      if (matchCard.projectGroup) {
+        ui.selectedRunByProj[matchCard.uid] = targetRunUid;
+      }
+      ui.pendingScrollSelection = true;
+      ui.pendingUrlJobId = "";
+    }
+  }
   setConnState("ready", "已同步", fmtTime(payload.server_time));
   renderAll();
   processAutoNotify(buildItems(ui.state));
@@ -5364,6 +5400,20 @@ async function initHttpMode() {
     applyTheme(stored, { manual: true });
   } else {
     applyTheme("macos", { manual: false });
+  }
+  try {
+    const qs = new URLSearchParams(window.location.search || "");
+    const qJob = (qs.get("job") || "").trim();
+    if (qJob) {
+      ui.pendingUrlJobId = qJob;
+      ui.selectedUid = `job:${qJob}`;
+    }
+    const qTab = (qs.get("tab") || "").trim();
+    if (["overview", "diagnostics", "reports", "sessions"].includes(qTab)) {
+      ui.activeTab = qTab;
+    }
+  } catch {
+    // Ignore malformed query string
   }
   await refreshState({ silent: false });
   syncAutoRefresh();

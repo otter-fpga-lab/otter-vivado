@@ -2287,6 +2287,8 @@ def compact_summary_from_record(
         "log_path": record.get("log_path", ""),
         "output_dir": record.get("output_dir", ""),
     }
+    if record.get("goal"):
+        result["goal"] = str(record["goal"])[:160]
     if record.get("wait_timed_out"):
         result["wait_timed_out"] = True
     if record.get("current_phase"):
@@ -2762,6 +2764,7 @@ class BatchJob:
     forensics: dict[str, Any] | None = None
     owner_pid: int = 0
     client: str = ""
+    goal: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2775,6 +2778,7 @@ class BatchJob:
             "pid": self.pid,
             "owner_pid": self.owner_pid,
             "client": self.client,
+            "goal": self.goal,
             "is_local_owner": (self.owner_pid == os.getpid()),
             "top": self.top,
             "part": self.part,
@@ -2851,6 +2855,7 @@ class BatchJob:
             forensics=data.get("forensics"),
             owner_pid=int(data.get("owner_pid") or 0),
             client=str(data.get("client") or ""),
+            goal=str(data.get("goal") or ""),
         )
 
 
@@ -3480,6 +3485,7 @@ class BatchJobRegistry:
         kind: str = "batch_tcl",
         top: str = "",
         part: str = "",
+        goal: str | None = None,
         extra_clock_xdc: tuple[Path, str] | None = None,
         preallocated_job_id: str | None = None,
     ) -> BatchJob:
@@ -3579,6 +3585,7 @@ class BatchJobRegistry:
             started_at=now,
             owner_pid=os.getpid(),
             client=detect_client_source(),
+            goal=str(goal or "").strip()[:160],
             top=top,
             part=part,
             tcl_path=str(script_path),
@@ -3634,6 +3641,7 @@ class BatchJobRegistry:
         output_dir: str | None = None,
         vivado_path: str | None = None,
         profile: str | None = None,
+        goal: str | None = None,
     ) -> BatchJob:
         self._ensure_loaded()
         job_id = self._new_job_id("ooc")
@@ -3666,6 +3674,7 @@ class BatchJobRegistry:
             kind="ooc_synth",
             top=top,
             part=part,
+            goal=goal,
             extra_clock_xdc=extra_xdc,
             preallocated_job_id=job_id,
         )

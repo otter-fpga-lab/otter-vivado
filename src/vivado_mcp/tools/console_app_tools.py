@@ -71,7 +71,9 @@ from vivado_mcp.vivado.tcl_utils import to_tcl_path
 logger = logging.getLogger(__name__)
 
 CONSOLE_APP_URI = "ui://otter-vivado/console.html"
+BUILD_CARD_URI = "ui://otter-vivado/build-card.html"
 _APP_HTML_ENV = "VIVADO_CONSOLE_APP_HTML"
+_BUILD_CARD_HTML_ENV = "VIVADO_BUILD_CARD_HTML"
 _MAX_STRUCTURED_BYTES = 240 * 1024
 _MAX_REPORT_PREVIEW_BYTES = 4 * 1024 * 1024
 _MAX_HIER_RPT_BYTES = 16 * 1024 * 1024
@@ -577,6 +579,28 @@ def read_console_html() -> str:
 def vivado_console_html() -> str:
     """提供自包含单文件 Vivado 控制台 MCP App HTML。"""
     return read_console_html()
+
+
+def read_build_card_html() -> str:
+    """读取对话内轻量 Vivado 构建实时微卡片 HTML；支持环境变量热覆盖。"""
+    override = os.environ.get(_BUILD_CARD_HTML_ENV, "").strip()
+    if override:
+        path = Path(override).expanduser().resolve(strict=True)
+        if not path.is_file():
+            raise FileNotFoundError(f"{_BUILD_CARD_HTML_ENV} 指向的不是文件: {path}")
+        return path.read_text(encoding="utf-8")
+    return files("vivado_mcp").joinpath("web/build_card.html").read_text(encoding="utf-8")
+
+
+@mcp.resource(
+    BUILD_CARD_URI,
+    name="Vivado 构建实时卡片",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def vivado_build_card_html() -> str:
+    """提供轻量对话内嵌 Vivado 构建进度与结果微卡片 MCP App HTML。"""
+    return read_build_card_html()
 
 
 def _extract_loopback_url(snap: dict[str, Any]) -> str:

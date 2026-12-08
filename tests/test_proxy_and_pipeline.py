@@ -1081,3 +1081,75 @@ async def test_standalone_console_mode_and_health_flag(monkeypatch, tmp_path: Pa
     finally:
         srv.close()
         await app_ctx.batch_jobs.close()
+
+
+async def test_vivado_inline_build_card_goal_watch_cmd_and_deep_links(monkeypatch, tmp_path: Path):
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver import Context
+
+    from vivado_mcp.server import mcp
+    from vivado_mcp.tools import batch_tools
+    from vivado_mcp.tools.console_app_tools import BUILD_CARD_URI, read_build_card_html
+
+    # 1. Resource & inline-only tool metadata contract
+    tools = {t.name: t for t in await mcp.list_tools()}
+    for tname in ("run_batch_tcl", "run_ooc_synth"):
+        meta = tools[tname].meta or {}
+        assert meta.get("ui", {}).get("resourceUri") == BUILD_CARD_URI
+        assert "com.google.antigravity/ui" not in meta
+        assert "goal" in tools[tname].input_schema.get("properties", {})
+
+    resources = {str(r.uri): r for r in await mcp.list_resources()}
+    assert BUILD_CARD_URI in resources
+    assert resources[BUILD_CARD_URI].mime_type == "text/html;profile=mcp-app"
+
+    card_html = read_build_card_html()
+    assert "innerHTML" not in card_html
+    assert "style=" not in card_html
+    assert "独立控制台" in card_html
+    assert "送入 Vitis" in card_html
+
+    # 2. run_batch_tcl(wait=False, goal=...) emits goal, watch_cmd, still_running, console_url
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    fake_job = batch_jobs.BatchJob(
+        job_id="20261208_194500_tcl_abc123",
+        kind="batch_tcl",
+        status="running",
+        started_at=time.time(),
+        goal="修复 HDMI 时序违例后验证比特流",
+        log_path=str(tmp_path / "vivado.log"),
+        output_dir=str(tmp_path),
+    )
+
+    async def _fake_start(**kwargs):
+        assert kwargs.get("goal") == "修复 HDMI 时序违例后验证比特流"
+        return fake_job
+
+    monkeypatch.setattr(app_ctx.batch_jobs, "start_batch_tcl", _fake_start)
+    ctx = Context(request_context=SimpleNamespace(lifespan_context=app_ctx), mcp_server=mcp)
+    try:
+        raw = await batch_tools.run_batch_tcl(
+            tcl_content="puts ok",
+            wait=False,
+            goal="修复 HDMI 时序违例后验证比特流",
+            ctx=ctx,
+        )
+        data = json.loads(raw)
+        assert data["goal"] == "修复 HDMI 时序违例后验证比特流"
+        assert data["still_running"] is True
+        assert "watch --job 20261208_194500_tcl_abc123" in data["watch_cmd"]
+        assert "?job=20261208_194500_tcl_abc123" in data["console_url"]
+        assert "watch_cmd" in data["next_poll_hint"]
+    finally:
+        await app_ctx.batch_jobs.close()
+
+    # 3. Standalone console HTML carries Vitis handoff & URL job deep-link support
+    console_html = (
+        Path(__file__).resolve().parents[1] / "src" / "vivado_mcp" / "web" / "console.html"
+    ).read_text(encoding="utf-8")
+    assert "送入 Vitis" in console_html
+    assert "pendingUrlJobId" in console_html
