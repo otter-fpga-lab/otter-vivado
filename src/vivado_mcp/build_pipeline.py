@@ -659,15 +659,82 @@ def compute_build_pipeline(
                 ooc_summary["running"] = 0
                 ooc_summary["active_names"] = []
 
+        # Historical batch_job fallback: when a subsequent build/GUI session overwrote
+        # .runs/synth_1 & impl_1 (mtime > max_mt -> stale_for_job), recover stage completion
+        # from the job's own recorded timing/utilization/phases instead of misreporting "BD only".
+        inferred_from_job_log = False
+        if (
+            source == "batch_job"
+            and norm_status == "completed"
+            and synth_st == "not_run"
+            and impl_st == "not_run"
+        ):
+            t_rec = item.get("timing") or {}
+            u_rec = item.get("utilization") or {}
+            t_ok = t_rec.get("parse_status") == "ok"
+            t_stage = str(t_rec.get("stage") or "").lower()
+            phase_blob = " ".join(
+                [
+                    str(item.get("current_phase") or ""),
+                    *(
+                        str(p.get("text") or "")
+                        for p in (item.get("phases") or [])
+                        if isinstance(p, dict)
+                    ),
+                ]
+            ).lower()
+            saw_impl_ev = (
+                t_stage in {"post-route", "post-place", "impl", "routed"}
+                or "route_design" in phase_blob
+                or "place_design" in phase_blob
+                or "opt_design" in phase_blob
+                or "vector less activity propagation" in phase_blob
+                or "write_bitstream" in phase_blob
+                or (t_ok and not synth_only)
+            )
+            saw_synth_ev = (
+                saw_impl_ev
+                or t_stage in {"post-synth", "synth"}
+                or "synth_design" in phase_blob
+                or any(bool(u_rec.get(k)) for k in ("lut", "ff", "bram", "dsp"))
+            )
+            if saw_impl_ev:
+                synth_st = "done"
+                impl_st = "done"
+                inferred_from_job_log = True
+            elif saw_synth_ev:
+                synth_st = "done"
+                inferred_from_job_log = True
+
         # Infer bitstream stage state
         bit_artifacts = list((impl_info or {}).get("artifacts") or [])
         impl_parsed = (impl_info or {}).get("parsed") or {}
         impl_done_steps = set(impl_parsed.get("completed_step_ids") or [])
         impl_active_step = str(impl_parsed.get("active_step_id") or "")
+        saw_bit_in_job = inferred_from_job_log and (
+            "write_bitstream"
+            in " ".join(
+                [
+                    str(item.get("current_phase") or ""),
+                    *(
+                        str(p.get("text") or "")
+                        for p in (item.get("phases") or [])
+                        if isinstance(p, dict)
+                    ),
+                ]
+            ).lower()
+            or any(
+                str(r.get("name") or "").lower().endswith((".bit", ".pdi"))
+                for r in (item.get("reports") or [])
+                if isinstance(r, dict)
+            )
+        )
         if impl_st == "active" and impl_active_step == "write_bitstream":
             bit_st = "active"
-        elif "write_bitstream" in impl_done_steps or any(
-            a.lower().endswith((".bit", ".pdi")) for a in bit_artifacts
+        elif (
+            "write_bitstream" in impl_done_steps
+            or saw_bit_in_job
+            or any(a.lower().endswith((".bit", ".pdi")) for a in bit_artifacts)
         ):
             bit_st = "done"
         elif impl_st == "failed" and impl_active_step == "write_bitstream":

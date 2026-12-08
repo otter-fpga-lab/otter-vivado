@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import webbrowser
 from importlib.resources import files
@@ -20,6 +24,10 @@ from urllib.parse import urlsplit
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
 
+from vivado_mcp.analysis.util_parser import (
+    is_hierarchical_utilization_text,
+    parse_hierarchical_utilization,
+)
 from vivado_mcp.batch_jobs import (
     _decode_utf8_or_fallback,
     _is_link_or_junction,
@@ -29,10 +37,11 @@ from vivado_mcp.batch_jobs import (
     enrich_batch_job_from_runs,
     enrich_remote_run_from_runs,
     infer_toolchain_meta,
+    parse_directory_reports,
 )
 from vivado_mcp.build_eta import compute_build_eta
 from vivado_mcp.build_pipeline import compute_build_pipeline
-from vivado_mcp.config import list_vivado_installations
+from vivado_mcp.config import find_vivado, list_vivado_installations
 from vivado_mcp.console_http import (
     ConsoleHttpServer,
     preferred_console_port,
@@ -55,6 +64,7 @@ from vivado_mcp.system_telemetry import (
     infer_pids_clients,
     kill_eda_process,
 )
+from vivado_mcp.vivado.tcl_utils import to_tcl_path
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +72,344 @@ CONSOLE_APP_URI = "ui://otter-vivado/console.html"
 _APP_HTML_ENV = "VIVADO_CONSOLE_APP_HTML"
 _MAX_STRUCTURED_BYTES = 240 * 1024
 _MAX_REPORT_PREVIEW_BYTES = 4 * 1024 * 1024
+_MAX_HIER_RPT_BYTES = 16 * 1024 * 1024
 _MAX_REPORT_RESPONSE_BYTES = 240 * 1024
 _ALLOWED_REPORT_EXTS = frozenset({".rpt", ".log", ".txt"})
+
+_EXTERNAL_ROOTS_LOCK = threading.Lock()
+_EXTERNAL_ALLOWED_ROOTS: list[Path] = []
+_RE_EXT_PHASE = re.compile(
+    r"^\s*(Phase\s+\d+(?:\.\d+)?\b[^|\r\n]*|Start(?:ing)?\s+[^:\r\n]+|"
+    r"Command:\s+\S+|INFO:\s*\[(?:Synth|Opt|Place|Route|Vivado)\b[^\]\r\n]*\][^\r\n]{0,80})",
+    re.IGNORECASE,
+)
+_RE_EXT_TOP_TCL = re.compile(r"synth_design[^\r\n]*?-top\s+([A-Za-z0-9_.\-]+)")
+_RE_EXT_PART_TCL = re.compile(r"synth_design[^\r\n]*?-part\s+([A-Za-z0-9_.\-]+)")
+
+
+def _hier_cache_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "otter-vivado" / "hier_cache"
+
+
+def _hier_cache_path_for_dcp(dcp_path: Path) -> Path:
+    st = dcp_path.stat()
+    key = f"{os.path.normcase(str(dcp_path.resolve()))}|{st.st_mtime_ns}|{st.st_size}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return _hier_cache_dir() / f"hier_{digest}.rpt"
+
+
+def _get_external_allowed_roots() -> list[Path]:
+    with _EXTERNAL_ROOTS_LOCK:
+        return list(_EXTERNAL_ALLOWED_ROOTS)
+
+
+def _set_external_allowed_roots(roots: list[Path]) -> None:
+    cleaned: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        if _is_link_or_junction(r) or not r.is_dir():
+            continue
+        try:
+            res = r.resolve(strict=True)
+        except OSError:
+            continue
+        if _is_link_or_junction(res) or not res.is_dir():
+            continue
+        k = os.path.normcase(str(res))
+        if k not in seen:
+            seen.add(k)
+            cleaned.append(res)
+    with _EXTERNAL_ROOTS_LOCK:
+        _EXTERNAL_ALLOWED_ROOTS[:] = cleaned[:24]
+
+
+def _find_best_dcp_for_dirs(search_dirs: list[Path]) -> str:
+    """在候选目录中只读定位最佳 .dcp（优先 routed > placed > impl > synth）。"""
+    best: tuple[int, float, Path] | None = None
+    seen: set[str] = set()
+    for base in search_dirs:
+        if not base.is_dir() or _is_link_or_junction(base):
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            if not item.is_file() or _is_link_or_junction(item):
+                continue
+            if item.suffix.lower() != ".dcp":
+                continue
+            norm = os.path.normcase(str(item))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            nm = item.name.lower()
+            if "routed" in nm:
+                prio = 5
+            elif "postroute" in nm or "physopt" in nm:
+                prio = 4
+            elif "placed" in nm:
+                prio = 3
+            elif "opt" in nm:
+                prio = 2
+            else:
+                prio = 1
+            if "impl" in base.name.lower():
+                prio += 2
+            try:
+                mt = item.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            cand = (prio, mt, item)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+    return str(best[2].resolve()) if best is not None else ""
+
+
+def _enrich_hier_and_dcp_for_item(item: dict[str, Any]) -> None:
+    """为构建/工程条目补充轻量 hier_utilization_report 与 dcp_path（不塞大树进主状态）。"""
+    if not isinstance(item, dict):
+        return
+    candidate_dirs: list[Path] = []
+    runs_raw = str(item.get("runs_dir") or "").strip()
+    run_raw = str(item.get("run_dir") or "").strip()
+    out_raw = str(item.get("output_dir") or "").strip()
+    xpr_raw = str(item.get("xpr_path") or "").strip()
+
+    if runs_raw:
+        rd = Path(runs_raw)
+        if rd.is_dir():
+            candidate_dirs.extend([rd / "impl_1", rd / "synth_1", rd])
+    elif xpr_raw:
+        xp = Path(xpr_raw)
+        rd = xp.parent / f"{xp.stem}.runs"
+        if rd.is_dir():
+            candidate_dirs.extend([rd / "impl_1", rd / "synth_1", rd])
+    if run_raw:
+        candidate_dirs.append(Path(run_raw))
+    if out_raw:
+        od = Path(out_raw)
+        candidate_dirs.append(od)
+        if (od / "r").is_dir():
+            candidate_dirs.append(od / "r")
+        if od.name.lower().endswith(".runs"):
+            candidate_dirs.extend([od / "impl_1", od / "synth_1"])
+
+    dcp_path = str(item.get("dcp_path") or "").strip()
+    if not dcp_path or not Path(dcp_path).is_file():
+        dcp_path = _find_best_dcp_for_dirs(candidate_dirs)
+    if dcp_path:
+        item["dcp_path"] = dcp_path
+
+    hier_rpt = str(item.get("hier_utilization_report") or "").strip()
+    if hier_rpt and not Path(hier_rpt).is_file():
+        hier_rpt = ""
+
+    if not hier_rpt:
+        # 1. 检查已登记的报告列表（u.rpt / *hier*.rpt）
+        for rep in item.get("reports") or []:
+            if not isinstance(rep, dict):
+                continue
+            rp = str(rep.get("path") or "").strip()
+            rn = str(rep.get("name") or "").lower()
+            if not rp or not rn.endswith(".rpt"):
+                continue
+            if "hier" not in rn and rn != "u.rpt":
+                continue
+            p = Path(rp)
+            if p.is_file() and not _is_link_or_junction(p):
+                with contextlib.suppress(OSError):
+                    head = p.read_bytes()[:16384].decode("utf-8-sig", errors="replace")
+                    if is_hierarchical_utilization_text(head):
+                        hier_rpt = str(p.resolve())
+                        break
+
+    if not hier_rpt:
+        # 2. 检查候选目录中的标准文件名
+        for d in candidate_dirs:
+            if not d.is_dir() or _is_link_or_junction(d):
+                continue
+            for fname in ("utilization_hier.rpt", "u.rpt"):
+                cand = d / fname
+                if cand.is_file() and not _is_link_or_junction(cand):
+                    with contextlib.suppress(OSError):
+                        head = cand.read_bytes()[:16384].decode("utf-8-sig", errors="replace")
+                        if is_hierarchical_utilization_text(head):
+                            hier_rpt = str(cand.resolve())
+                            break
+            if hier_rpt:
+                break
+
+    if not hier_rpt and dcp_path:
+        # 3. 检查本机 DCP 层级缓存
+        with contextlib.suppress(OSError):
+            cached = _hier_cache_path_for_dcp(Path(dcp_path))
+            if cached.is_file() and cached.stat().st_size > 0:
+                hier_rpt = str(cached.resolve())
+
+    if hier_rpt:
+        item["hier_utilization_report"] = hier_rpt
+
+
+def _synthesize_external_vivado_jobs(
+    system: dict[str, Any],
+    existing_batch_jobs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[Path]]:
+    """将命令行直启的活跃外部 Vivado 编译进程合成为控制台「运行中」条目。"""
+    running_pids: set[int] = set()
+    for j in existing_batch_jobs:
+        if isinstance(j, dict) and str(j.get("status") or "").lower() == "running":
+            p = j.get("pid")
+            if isinstance(p, int) and p > 0:
+                running_pids.add(p)
+
+    synthesized: list[dict[str, Any]] = []
+    ext_roots: list[Path] = []
+    now = time.time()
+
+    for proc in system.get("eda_processes") or []:
+        if not isinstance(proc, dict) or not proc.get("external_active"):
+            continue
+        pid = int(proc.get("pid") or 0)
+        if pid <= 0 or pid in running_pids:
+            continue
+
+        log_str = str(proc.get("log_path") or "").strip()
+        src_str = str(proc.get("source_path") or "").strip()
+        xpr_str = str(proc.get("xpr_path") or "").strip()
+        log_p = Path(log_str) if log_str else None
+        src_p = Path(src_str) if src_str else None
+        xpr_p = Path(xpr_str) if xpr_str else None
+
+        out_dir: Path | None = None
+        if log_p is not None and log_p.parent.is_dir():
+            out_dir = log_p.parent
+        elif src_p is not None and src_p.parent.is_dir():
+            out_dir = src_p.parent
+        elif xpr_p is not None and xpr_p.parent.is_dir():
+            out_dir = xpr_p.parent
+
+        if out_dir is not None:
+            ext_roots.append(out_dir)
+        if src_p is not None and src_p.parent.is_dir():
+            ext_roots.append(src_p.parent)
+
+        hint_blob = f"{src_str} {log_str} {out_dir or ''}".lower()
+        is_ooc = ("ooc" in hint_blob) and not xpr_str
+
+        # 快速从 Tcl 脚本首部与日志尾部提取 Top/Part/阶段/尾行
+        top = ""
+        part = ""
+        if src_p is not None and src_p.is_file() and not _is_link_or_junction(src_p):
+            with contextlib.suppress(OSError):
+                head_tcl = src_p.read_bytes()[:8192].decode("utf-8-sig", errors="replace")
+                m_top = _RE_EXT_TOP_TCL.search(head_tcl)
+                m_part = _RE_EXT_PART_TCL.search(head_tcl)
+                if m_top:
+                    top = m_top.group(1)
+                if m_part:
+                    part = m_part.group(1)
+
+        log_tail: list[dict[str, Any]] = []
+        phases: list[dict[str, Any]] = []
+        current_phase = ""
+        if log_p is not None and log_p.is_file() and not _is_link_or_junction(log_p):
+            with contextlib.suppress(OSError):
+                sz = log_p.stat().st_size
+                with log_p.open("rb") as fh:
+                    if sz > 32768:
+                        fh.seek(sz - 32768)
+                    raw = fh.read(32768)
+                text = _decode_utf8_or_fallback(
+                    raw, offset_nonzero=(sz > 32768), final=(sz <= 32768)
+                )
+                lines = text.splitlines()
+                if sz > 32768 and lines:
+                    lines = lines[1:]
+                for idx, ln in enumerate(lines[-30:], 1):
+                    log_tail.append({"line": idx, "text": ln[:300]})
+                for idx, ln in enumerate(lines, 1):
+                    s = ln.strip()
+                    m_ph = _RE_EXT_PHASE.match(s)
+                    if m_ph:
+                        phases.append({"line": idx, "text": m_ph.group(1).strip()[:100]})
+                if phases:
+                    current_phase = phases[-1]["text"]
+
+        parsed_reports: dict[str, Any] | None = None
+        if out_dir is not None:
+            with contextlib.suppress(Exception):
+                parsed_reports = parse_directory_reports(
+                    out_dir,
+                    log_path=log_p if (log_p and log_p.is_file()) else None,
+                    is_failed=False,
+                    scan_nonstandard=False,
+                    max_issues=12,
+                    log_tail_lines=25,
+                )
+
+        if parsed_reports is not None:
+            top = top or str(parsed_reports.get("inferred_top") or "")
+            part = part or str(parsed_reports.get("inferred_part") or "")
+            if parsed_reports.get("phases"):
+                phases = list(parsed_reports["phases"])[-16:]
+                current_phase = str(parsed_reports.get("current_phase") or current_phase)
+            if parsed_reports.get("log_tail"):
+                log_tail = list(parsed_reports["log_tail"])[-25:]
+
+        uptime = float(proc.get("uptime_sec") or 0.0)
+        proj_name = (
+            xpr_p.stem
+            if xpr_p is not None
+            else (out_dir.name if out_dir is not None else f"vivado-{pid}")
+        )
+        ver = str(proc.get("vivado_version") or "") or str(
+            (parsed_reports or {}).get("inferred_version") or ""
+        )
+        job_entry: dict[str, Any] = {
+            "job_id": f"ext_pid_{pid}",
+            "kind": "ooc_synth" if is_ooc else "batch_tcl",
+            "status": "running",
+            "external": True,
+            "pid": pid,
+            "rss_mb": proc.get("rss_mb"),
+            "started_at": max(0.0, now - uptime),
+            "finished_at": None,
+            "elapsed_sec": round(uptime, 1),
+            "exit_code": None,
+            "top": top or (out_dir.name if is_ooc and out_dir else ""),
+            "part": part,
+            "project": proj_name,
+            "xpr_path": str(xpr_p) if xpr_p is not None else "",
+            "tcl_path": str(src_p) if src_p is not None else "",
+            "output_dir": str(out_dir) if out_dir is not None else "",
+            "log_path": str(log_p) if log_p is not None else "",
+            "vivado_version": ver,
+            "current_phase": current_phase or "外部 Vivado 批处理运行中",
+            "phases": phases[-16:],
+            "timing": (parsed_reports or {}).get("timing")
+            or {"wns": None, "tns": None, "whs": None, "ths": None, "parse_status": "missing"},
+            "utilization": (parsed_reports or {}).get("utilization")
+            or {"lut": None, "ff": None, "bram": None, "dsp": None},
+            "utilization_source": str((parsed_reports or {}).get("utilization_source") or ""),
+            "hier_utilization_report": str(
+                (parsed_reports or {}).get("hier_utilization_report") or ""
+            ),
+            "diagnostics": (parsed_reports or {}).get("diagnostics")
+            or {"errors": 0, "critical_warnings": 0, "warnings": 0, "top_issues": []},
+            "reports": (parsed_reports or {}).get("reports") or [],
+            "log_tail": log_tail,
+            "client": str(proc.get("owner_client") or "外部"),
+            "owner_pid": proc.get("owner_pid"),
+            "is_local_owner": False,
+        }
+        synthesized.append(job_entry)
+
+    return synthesized, ext_roots
 
 
 def read_console_html() -> str:
@@ -565,6 +911,8 @@ def _enrich_etas_sync(
                 profile=str(job.get("profile") or ""),
             )
         with contextlib.suppress(Exception):
+            _enrich_hier_and_dcp_for_item(job)
+        with contextlib.suppress(Exception):
             _remember_project_context(job.get("xpr_path"), job.get("runs_dir"))
 
     for rr in remote_runs:
@@ -603,6 +951,8 @@ def _enrich_etas_sync(
                 version=str(rr.get("vivado_version") or ""),
                 profile=str(rr.get("profile") or ""),
             )
+        with contextlib.suppress(Exception):
+            _enrich_hier_and_dcp_for_item(rr)
         with contextlib.suppress(Exception):
             _remember_project_context(rr.get("xpr_path"), rr.get("runs_dir") or rr.get("run_dir"))
 
@@ -679,6 +1029,8 @@ def _enrich_etas_sync(
                 part=str(insp.get("part") or ""),
                 version=str(insp.get("vivado_version") or ""),
             )
+        with contextlib.suppress(Exception):
+            _enrich_hier_and_dcp_for_item(insp)
         with contextlib.suppress(Exception):
             _remember_project_context(insp.get("xpr_path"), insp.get("output_dir"))
 
@@ -771,13 +1123,17 @@ async def collect_console_state(
     known_pids, has_attached_gui = _build_known_eda_pids(
         sessions, batch_jobs, remote_runs, local_client
     )
-    system, project_contexts = await asyncio.gather(
-        asyncio.to_thread(
-            collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
-        ),
-        asyncio.to_thread(
-            _enrich_etas_sync, batch_jobs, remote_runs, run_monitors, inspected_targets
-        ),
+    system = await asyncio.to_thread(
+        collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
+    )
+    ext_jobs, ext_roots = await asyncio.to_thread(
+        _synthesize_external_vivado_jobs, system, batch_jobs
+    )
+    _set_external_allowed_roots(ext_roots)
+    if ext_jobs:
+        batch_jobs = [*ext_jobs, *batch_jobs]
+    project_contexts = await asyncio.to_thread(
+        _enrich_etas_sync, batch_jobs, remote_runs, run_monitors, inspected_targets
     )
 
     busy, busy_reason = compute_worker_busy_state(app_ctx)
@@ -831,13 +1187,26 @@ def _read_guarded_report(
     monitor_snaps = app_ctx.run_monitors.snapshots()
     allowed_roots = app_ctx.batch_jobs.allowed_report_roots(monitor_snaps)
     shared_reg = getattr(app_ctx, "shared_registry", None)
+    seen_roots = {os.path.normcase(str(r)) for r in allowed_roots}
     if shared_reg is not None:
-        seen_roots = {os.path.normcase(str(r)) for r in allowed_roots}
         for rr_root in shared_reg.allowed_report_roots():
             key = os.path.normcase(str(rr_root))
             if key not in seen_roots:
                 seen_roots.add(key)
                 allowed_roots.append(rr_root)
+    for ext_r in _get_external_allowed_roots():
+        key = os.path.normcase(str(ext_r))
+        if key not in seen_roots:
+            seen_roots.add(key)
+            allowed_roots.append(ext_r)
+    hcache = _hier_cache_dir()
+    if hcache.is_dir():
+        with contextlib.suppress(OSError):
+            hc_res = hcache.resolve(strict=True)
+            key = os.path.normcase(str(hc_res))
+            if key not in seen_roots:
+                seen_roots.add(key)
+                allowed_roots.append(hc_res)
     if not allowed_roots or not any(resolved.is_relative_to(root) for root in allowed_roots):
         raise ValueError("访问被拒绝：路径不在已知构建任务、运行观察器或已检视工程目录内")
 
@@ -968,7 +1337,145 @@ def _allowed_folder_roots(app_ctx: AppContext) -> list[Path]:
             proj_stem = root.name[:-5]
             if (root.parent / f"{proj_stem}.xpr").is_file():
                 _push(root.parent)
+    for ext_r in _get_external_allowed_roots():
+        _push(ext_r)
     return expanded
+
+
+def _read_guarded_hier_utilization(
+    app_ctx: AppContext,
+    report_path: str,
+    max_rows: int = 400,
+) -> dict[str, Any]:
+    """白名单校验后有界读取并解析 report_utilization -hierarchical 报告。"""
+    if not report_path or not isinstance(report_path, str) or "\x00" in report_path:
+        raise ValueError("无效的分层资源报告路径")
+    raw_path = Path(report_path.strip()).expanduser()
+    if _is_link_or_junction(raw_path):
+        raise ValueError("安全策略拒绝读取符号链接文件")
+    resolved = raw_path.resolve(strict=True)
+    if _is_link_or_junction(resolved) or not resolved.is_file():
+        raise ValueError("目标不是可读普通文件")
+    if resolved.suffix.lower() not in {".rpt", ".txt"}:
+        raise ValueError("分层资源报告仅支持 .rpt / .txt 文件")
+
+    allowed = _allowed_folder_roots(app_ctx)
+    hcache = _hier_cache_dir()
+    if hcache.is_dir():
+        with contextlib.suppress(OSError):
+            allowed.append(hcache.resolve(strict=True))
+    matching = next((r for r in allowed if resolved.is_relative_to(r)), None)
+    if matching is None:
+        raise ValueError("访问被拒绝：报告路径不在已知工程、任务或缓存目录内")
+    cur = matching
+    for part in resolved.relative_to(matching).parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            raise ValueError("安全策略拒绝经由符号链接目录读取文件")
+
+    raw = resolved.read_bytes()[:_MAX_HIER_RPT_BYTES]
+    text = _decode_utf8_or_fallback(
+        raw, offset_nonzero=False, final=len(raw) < _MAX_HIER_RPT_BYTES
+    )
+    rep = parse_hierarchical_utilization(text)
+    if not rep.rows:
+        raise ValueError(
+            rep.parse_error or "该文件不含 report_utilization -hierarchical 模块层级表"
+        )
+    return {
+        "path": str(resolved),
+        "name": resolved.name,
+        "hier": rep.to_dict(max_rows=max(20, min(int(max_rows), 800))),
+    }
+
+
+def _extract_hier_from_dcp(app_ctx: AppContext, target_path: str) -> dict[str, Any]:
+    """只读从 .dcp（或含 .dcp 的工程/.runs 目录）按需提取模块级资源报告并落盘缓存。"""
+    if not target_path or not isinstance(target_path, str) or "\x00" in target_path:
+        raise ValueError("无效的 DCP/工程路径")
+    raw = Path(target_path.strip()).expanduser()
+    if _is_link_or_junction(raw):
+        raise ValueError("安全策略拒绝读取符号链接路径")
+    resolved = raw.resolve(strict=True)
+    if _is_link_or_junction(resolved):
+        raise ValueError("安全策略拒绝读取符号链接目标")
+
+    allowed = _allowed_folder_roots(app_ctx)
+    matching = next((r for r in allowed if resolved.is_relative_to(r)), None)
+    if matching is None:
+        raise ValueError("访问被拒绝：目标不在已知构建任务或工程目录内")
+    cur = matching
+    for part in resolved.relative_to(matching).parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            raise ValueError("安全策略拒绝经由符号链接目录访问")
+
+    dcp: Path | None = None
+    if resolved.is_file():
+        if resolved.suffix.lower() != ".dcp":
+            raise ValueError(f"目标文件不是 .dcp 检查点: {resolved.name}")
+        dcp = resolved
+    elif resolved.is_dir():
+        cands = [resolved, resolved / "impl_1", resolved / "synth_1"]
+        found = _find_best_dcp_for_dirs(cands)
+        dcp = Path(found) if found else None
+    if dcp is None or not dcp.is_file():
+        raise FileNotFoundError("未找到可用的 .dcp 检查点（请先完成综合或实现）")
+
+    cache_dir = _hier_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_rpt = _hier_cache_path_for_dcp(dcp)
+    from_cache = cache_rpt.is_file() and cache_rpt.stat().st_size > 0
+    if not from_cache:
+        vivado_bin = find_vivado()
+        cache_tcl = to_tcl_path(str(cache_rpt))
+        tcl_lines = [
+            f"open_checkpoint -quiet {to_tcl_path(str(dcp))}",
+            f"report_utilization -hierarchical -hierarchical_depth 6 -file {cache_tcl}",
+            "close_design",
+            "exit",
+            "",
+        ]
+        with tempfile.TemporaryDirectory(prefix="vmcp_hier_") as td:
+            tcl_file = Path(td) / "extract_hier.tcl"
+            tcl_file.write_text("\n".join(tcl_lines), encoding="utf-8")
+            cmd = [
+                vivado_bin,
+                "-mode",
+                "batch",
+                "-nolog",
+                "-nojournal",
+                "-notrace",
+                "-source",
+                str(tcl_file),
+            ]
+            proc = subprocess.run(
+                cmd,
+                cwd=td,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=110,
+                check=False,
+            )
+            if proc.returncode != 0 or not cache_rpt.is_file() or cache_rpt.stat().st_size == 0:
+                tail = (proc.stdout or proc.stderr or "")[-600:]
+                raise RuntimeError(
+                    f"从 {dcp.name} 提取模块级资源失败 (rc={proc.returncode}): {tail}"
+                )
+
+    text = cache_rpt.read_bytes()[:_MAX_HIER_RPT_BYTES].decode("utf-8-sig", errors="replace")
+    rep = parse_hierarchical_utilization(text)
+    if not rep.rows:
+        raise RuntimeError(rep.parse_error or "提取完成但未解析出模块层级数据")
+    return {
+        "path": str(cache_rpt.resolve()),
+        "name": f"{dcp.stem} (模块资源)",
+        "dcp_path": str(dcp.resolve()),
+        "from_cache": from_cache,
+        "hier": rep.to_dict(max_rows=400),
+    }
 
 
 def _open_guarded_folder(app_ctx: AppContext, target_path: str) -> dict[str, Any]:
@@ -1044,6 +1551,20 @@ async def execute_console_action(
             _read_guarded_report, app_ctx, report_path.strip(), max_lines
         )
         return f"read {preview['name']}", {"action": act, "report": preview}
+
+    if act == "read_hier_utilization":
+        if not report_path or not report_path.strip():
+            raise ValueError("read_hier_utilization 操作需要传入 report_path")
+        res = await asyncio.to_thread(
+            _read_guarded_hier_utilization, app_ctx, report_path.strip(), max_lines or 400
+        )
+        return f"hier {res['name']}", {"action": act, **res}
+
+    if act == "extract_hier_utilization":
+        if not path or not path.strip():
+            raise ValueError("extract_hier_utilization 操作需要传入 path")
+        res = await asyncio.to_thread(_extract_hier_from_dcp, app_ctx, path.strip())
+        return f"extracted {res['name']}", {"action": act, **res}
 
     if act == "open_folder":
         if not path or not path.strip():

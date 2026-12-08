@@ -77,6 +77,8 @@ _RE_CMD_SOURCE = re.compile(
 _RE_CMD_LOG = re.compile(
     r'(?:^|\s)-log\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s"\']+))', re.I
 )
+_RE_CMD_MODE = re.compile(r"(?:^|\s)-mode\s+(batch|tcl|gui)\b", re.I)
+_RE_CMD_VIVADO_VER = re.compile(r"[/\\]Vivado[/\\](20\d{2}\.\d+(?:\.\d+)?)[/\\]", re.I)
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -359,6 +361,34 @@ def _compact_command_hint(raw_cmd: str) -> str:
     if len(text) <= 180:
         return text
     return f"{text[:85]} ... {text[-85:]}"
+
+
+def _extract_vivado_cmd_meta(cmd_text: str) -> dict[str, str]:
+    """从 Vivado 完整命令行抽取 mode / log_path / source_path / xpr_path / vivado_version。"""
+    text = (cmd_text or "").strip()
+    if not text:
+        return {
+            "mode": "",
+            "log_path": "",
+            "source_path": "",
+            "xpr_path": "",
+            "vivado_version": "",
+        }
+
+    def _first_group(m: re.Match[str] | None) -> str:
+        if not m:
+            return ""
+        return next((g.strip() for g in m.groups() if g and g.strip()), "")
+
+    m_mode = _RE_CMD_MODE.search(text)
+    m_ver = _RE_CMD_VIVADO_VER.search(text)
+    return {
+        "mode": m_mode.group(1).lower() if m_mode else "",
+        "log_path": _first_group(_RE_CMD_LOG.search(text)),
+        "source_path": _first_group(_RE_CMD_SOURCE.search(text)),
+        "xpr_path": _first_group(_RE_CMD_XPR.search(text)),
+        "vivado_version": m_ver.group(1) if m_ver else "",
+    }
 
 
 def _extract_project_hint(cmd_text: str) -> str:
@@ -648,6 +678,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
             inferred_client, inferred_client_pid = infer_client_from_ancestors(
                 pid, parent_map, proc_names, cmdline_loader=_cached_cmdline
             )
+            cmd_meta = _extract_vivado_cmd_meta(raw_cmd or cmd_hint)
             eda_entries.append(
                 {
                     "pid": pid,
@@ -660,6 +691,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
                     "inferred_client": inferred_client,
                     "inferred_client_pid": inferred_client_pid,
                     "project_hint": _extract_project_hint(raw_cmd or cmd_hint),
+                    **cmd_meta,
                 }
             )
         return parent_map, eda_entries
@@ -705,6 +737,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
             inferred_client, inferred_client_pid = infer_client_from_ancestors(
                 pid, parent_map, proc_names, cmdline_loader=_cached_cmdline
             )
+            cmd_meta = _extract_vivado_cmd_meta(raw_cmd or cmd_hint)
             eda_entries.append(
                 {
                     "pid": pid,
@@ -717,6 +750,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
                     "inferred_client": inferred_client,
                     "inferred_client_pid": inferred_client_pid,
                     "project_hint": _extract_project_hint(raw_cmd or cmd_hint),
+                    **cmd_meta,
                 }
             )
     return parent_map, eda_entries
@@ -764,6 +798,20 @@ def scan_eda_processes(
         owner_pid: int | None = None
         associated_label = ""
         is_orphan = False
+        external_active = False
+
+        mode = str(proc.get("mode") or "")
+        log_path = str(proc.get("log_path") or "")
+        source_path = str(proc.get("source_path") or "")
+        xpr_path = str(proc.get("xpr_path") or "")
+        vivado_version = str(proc.get("vivado_version") or "")
+        if not (mode or log_path or source_path or xpr_path):
+            parsed_meta = _extract_vivado_cmd_meta(cmd_hint)
+            mode = parsed_meta["mode"]
+            log_path = parsed_meta["log_path"]
+            source_path = parsed_meta["source_path"]
+            xpr_path = parsed_meta["xpr_path"]
+            vivado_version = vivado_version or parsed_meta["vivado_version"]
 
         if owner is not None:
             owner_alive = owner.get("owner_alive", True)
@@ -784,16 +832,50 @@ def scan_eda_processes(
             cmd_low = cmd_hint.lower()
             is_vivado = name_low in {"vivado.exe", "vivado"}
             looks_gui = is_vivado and (
-                "-mode gui" in cmd_low
+                mode == "gui"
+                or "-mode gui" in cmd_low
                 or (
                     has_attached_gui
+                    and mode not in {"batch", "tcl"}
                     and "-mode batch" not in cmd_low
                     and "-mode tcl" not in cmd_low
                 )
             )
+            log_fresh = False
+            if log_path:
+                with contextlib.suppress(OSError):
+                    lp = Path(log_path)
+                    if lp.is_file():
+                        log_fresh = (time.time() - lp.stat().st_mtime) <= 1800.0
+            src_or_xpr_exists = False
+            for cand_p in (source_path, xpr_path):
+                if cand_p:
+                    with contextlib.suppress(OSError):
+                        if Path(cand_p).is_file():
+                            src_or_xpr_exists = True
+                            break
+            looks_external_batch = (
+                is_vivado
+                and (mode == "batch" or "-mode batch" in cmd_low)
+                and (log_fresh or (bool(inferred_client) and src_or_xpr_exists))
+            )
             if has_attached_gui and looks_gui:
                 owner_client = "GUI"
                 associated_label = "Attached Vivado GUI"
+                is_orphan = False
+            elif looks_external_batch:
+                external_active = True
+                owner_client = inferred_client or "外部"
+                owner_pid = (
+                    int(inferred_client_pid)
+                    if isinstance(inferred_client_pid, int)
+                    else None
+                )
+                associated_label = project_hint or (
+                    Path(source_path or log_path).parent.name
+                    if (source_path or log_path)
+                    else "外部批处理"
+                )
                 is_orphan = False
             elif inferred_client:
                 owner_client = inferred_client
@@ -804,7 +886,7 @@ def scan_eda_processes(
                 )
                 associated_label = project_hint
                 is_orphan = False
-            elif is_vivado and "-mode gui" in cmd_low:
+            elif is_vivado and (mode == "gui" or "-mode gui" in cmd_low):
                 owner_client = "Vivado GUI"
                 associated_label = project_hint or "Vivado GUI"
                 is_orphan = False
@@ -824,6 +906,12 @@ def scan_eda_processes(
                 "owner_client": owner_client,
                 "owner_pid": owner_pid,
                 "is_orphan": is_orphan,
+                "external_active": external_active,
+                "mode": mode,
+                "log_path": log_path,
+                "source_path": source_path,
+                "xpr_path": xpr_path,
+                "vivado_version": vivado_version,
                 "associated_label": associated_label,
                 "killable": bool(proc.get("killable", False)),
             }

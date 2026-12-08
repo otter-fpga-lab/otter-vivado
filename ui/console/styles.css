@@ -3690,3 +3690,194 @@ td.mono {
   background: color-mix(in srgb, var(--green) 15%, transparent);
   color: var(--green);
 }
+
+/* =========================================================================
+   按模块资源占用 (Hierarchical Utilization Tree) & 外部运行标签
+   ========================================================================= */
+.proc-tag[data-tone="ext"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.hier-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.hier-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+.hier-ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.hier-ctrl-right {
+  margin-left: auto;
+  gap: 8px;
+}
+.hier-ctrl-lbl {
+  font-size: 11px;
+  color: var(--label-3);
+  margin-right: 2px;
+}
+.hier-pill {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline);
+  background: var(--control);
+  color: var(--label-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hier-pill:hover {
+  background: var(--control-hover);
+  color: var(--label);
+}
+.hier-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-weight: 600;
+}
+.hier-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--label-2);
+  cursor: pointer;
+  user-select: none;
+}
+.hier-search {
+  width: 150px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--field);
+  color: var(--label);
+  font-size: 11.5px;
+}
+.hier-table-wrap {
+  max-height: 360px;
+  overflow: auto;
+}
+.hier-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.hier-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--group);
+  border-bottom: 1px solid var(--hairline);
+  padding: 6px 10px;
+  text-align: left;
+  font-size: 11px;
+  color: var(--label-2);
+  white-space: nowrap;
+}
+.hier-table th.num,
+.hier-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+.hier-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--hairline) 65%, transparent);
+  vertical-align: middle;
+}
+.hier-table tr:hover td {
+  background: color-mix(in srgb, var(--label) 4%, transparent);
+}
+.hier-self-row td {
+  color: var(--label-3);
+}
+.hier-inst-cell {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hier-inst-cell[data-depth="1"] { padding-left: 22px; }
+.hier-inst-cell[data-depth="2"] { padding-left: 36px; }
+.hier-inst-cell[data-depth="3"] { padding-left: 50px; }
+.hier-inst-cell[data-depth="4"] { padding-left: 64px; }
+.hier-inst-cell[data-depth="5"] { padding-left: 78px; }
+.hier-inst-cell[data-depth="6"] { padding-left: 92px; }
+.hier-inst-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+.hier-toggle {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--label-2);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.hier-toggle:hover {
+  background: var(--control-hover);
+  color: var(--label);
+}
+.hier-toggle-pad {
+  display: inline-block;
+  width: 16px;
+  flex-shrink: 0;
+}
+.hier-mod-cell {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--label-2);
+}
+.hier-pct-cell {
+  width: 120px;
+  white-space: nowrap;
+}
+.hier-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.hier-bar-track {
+  flex: 1 1 auto;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--label) 10%, transparent);
+  overflow: hidden;
+  min-width: 48px;
+}
+.hier-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  width: 0%;
+}
+.hier-pct-num {
+  width: 38px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--label-2);
+}

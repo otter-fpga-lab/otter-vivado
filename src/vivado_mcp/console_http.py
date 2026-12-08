@@ -26,6 +26,8 @@ _ALLOWED_ACTIONS = frozenset(
         "inspect_path",
         "remove_inspected",
         "read_report",
+        "read_hier_utilization",
+        "extract_hier_utilization",
         "open_folder",
         "cancel_job",
         "clear_finished",
@@ -243,7 +245,7 @@ class ConsoleHttpServer:
             self._selected_job_id = clean_job
             self._selected_inspected_path = clean_insp
 
-    def _run_coro(self, coro_fn: Callable[[], Any]) -> Any:
+    def _run_coro(self, coro_fn: Callable[[], Any], *, timeout: float = 20.0) -> Any:
         with self._lock:
             loop = self._loop
         if loop is not None and loop.is_running():
@@ -253,7 +255,7 @@ class ConsoleHttpServer:
             except Exception:
                 coro.close()
                 raise
-            return future.result(timeout=20)
+            return future.result(timeout=timeout)
         return asyncio.run(coro_fn())
 
     def start(self) -> str:
@@ -437,6 +439,9 @@ class ConsoleHttpServer:
                         return
 
                     try:
+                        act_timeout = (
+                            120.0 if req["action"] == "extract_hier_utilization" else 20.0
+                        )
                         _, structured = parent._run_coro(
                             lambda: execute_console_action(
                                 app_ctx,
@@ -447,7 +452,8 @@ class ConsoleHttpServer:
                                 max_lines=req.get("max_lines", 300),
                                 pid=req.get("pid"),
                                 force=bool(req.get("force", False)),
-                            )
+                            ),
+                            timeout=act_timeout,
                         )
                         self._json(200, structured)
                     except KeyError:

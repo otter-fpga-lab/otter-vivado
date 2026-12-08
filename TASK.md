@@ -1,11 +1,26 @@
 # Otter Vivado：远程构建合入与既有能力维护
 
-Status: READY_FOR_REAL_USE（2026-12-08 新增零 Vivado 离线 `.bd` 解析 `parse_bd`、`.xpr` 重复源/`BD_wrapper` 冲突预检与一等 `.xsa` 导出 `export_hardware`；全量 65 工具 schema `42.8 KB` 仍严格低于 `42 KiB` 预算）
+Status: READY_FOR_REAL_USE（2026-12-08 新增按模块层级资源占用 `report_utilization -hierarchical` 解析/MCP/控制台交互树与 DCP 一键提取、外部活跃 Vivado 批处理自动纳入「运行中」并修正历史完整构建流水线状态；全量 65 工具 schema `42.6 KB` 严格低于 `42 KiB` 预算）
 Target: otter-fpga-lab/otter-vivado
-Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md` 与 CodeBuddy 会话 `a9c6c2dd` / `baf17d93`）并按 MIT 许可吸收 AMD Ross `vivado-ip-configurator/lib/ipcfg.tcl` 核心模式，持续消除反复冷启 batch、BD_wrapper 阴影冲突与手工 XSA 导出摩擦
-Next: 在控制台点击顶栏「后端已更新 · 重载」即可免重启生效新工具与工作台（纯前端改动按 F5 即刻生效）
+Basis: 针对真实工程复盘（`ed6760ba`、`otter_vivado_ux_notes.md`、CodeBuddy `a9c6c2dd`/`baf17d93` 与现场控制台反馈）持续补齐离线/交互观测能力
+Next: 在控制台点击顶栏「后端已更新 · 重载」并刷新页面即可免重启生效
 
 ## 本轮维护收口（2026-12-08）
+
+### 按模块层级资源占用、外部运行中 Vivado 实时接入与历史流水线修正
+
+- **按模块层级资源占用（`analysis/util_parser.py` / `tools/report_tools.py` / `batch_jobs.py` / `tools/console_app_tools.py` / `ui/console/*`）**：
+  - 新增 `parse_hierarchical_utilization` / `format_hierarchical_utilization` / `is_hierarchical_utilization_text`，动态识别列头（兼容 7-Series、UltraScale/UltraScale+ `URAM`/`DSP48 Blocks` 及复旦微 230T），按缩进还原模块层级路径与 `(self)` 本身逻辑行。
+  - `get_utilization_report` 新增 `hierarchical: bool = False`、`depth: int = 3` 与 `rpt_path: str = ""`（支持活会话实时分层查询与离线 `.rpt` 零 Vivado 解析，不增工具数，全量 65 工具 schema 仅 `42,635 B <= 43,008 B`）；`run_ooc_synth` 默认自动多产出 `utilization_hier.rpt`，目录扫描器自动识别 `*hier*.rpt` / `u.rpt`。
+  - 控制台新增按需动作 `read_hier_utilization` 与 `extract_hier_utilization`（白名单 + 符号链接拦截，从 `.dcp` 只读提取层级资源并缓存至 `%LOCALAPPDATA%\otter-vivado\hier_cache\`，绝不污染原工程），并在总览「资源占用」下方新增交互式**「按模块资源 · Utilization by Hierarchy」**卡片（支持层级树展开/折叠、消耗排行、按 LUT/FF/BRAM/URAM/DSP 排序与占比条、深度切换、隐藏 `(self)` 与模块搜索）。
+- **外部运行中的 Vivado 实时纳入「运行中」（`system_telemetry.py` / `tools/console_app_tools.py` / `ui/console/main.mjs`）**：
+  - `system_telemetry` 从命令行提取 `-mode` / `-log` / `-source` / `.xpr` / Vivado 版本，将活跃外部批处理 `vivado.exe` 标记为 `external_active=True`（不再误标 `is_orphan` 残留）；`collect_console_state` 将其合成为实时 `running` 任务（带日志尾部、当前阶段、Top/Part、内存与目录白名单），侧栏「运行中」与单模块/工程卡即刻可见，支持查看实时日志、打开目录及二次确认终止进程。
+- **历史完整构建流水线状态修正（`build_pipeline.py`）**：
+  - 修正当后续构建覆盖 `.runs/synth_1` 与 `impl_1` 导致旧 `batch_job` 触发 `stale_for_job` 时，流水线卡误报 `已完成：工程与 BD 脚本` 的问题；现基于该任务自身记录的时序/资源/阶段/产物证据真实回填 `综合 + 布局布线 (+ 比特流)` 完成态。
+- **验证**：
+  - **PASS（实机只读验证）**：离线解析真实 1,249 行 Vivado 2024.2 `fa26s01_v5_full/r/u.rpt` 零报错；本机实测 `collect_console_state` 实时捕获外部运行中的 `vivado.exe` PID `48096`（`ext_pid_48096`，`fa26s01_v5_final`，`Phase 5.1 Global Iteration 0`），并将 `PRJ_DEBUG_XC7K325` 历史构建准确显示为 `已完成：综合 + 布局布线 + 比特流`（含 `dcp_path`）；未修改任何业务文件。
+  - **PASS（单文件打包与全量回归）**：`node scripts/build_console_app.mjs`、`ruff check`、`git diff --check` 与全量 `pytest` 通过。
+  - **NOT_RUN**：浏览器点击「从 DCP 提取模块资源」实机端到端交互。
 
 ### 离线 `.bd` 检视、`BD_wrapper` 冲突预检与一等 `.xsa` 导出（`parse_bd` / `parse_xpr` / `export_hardware`）
 

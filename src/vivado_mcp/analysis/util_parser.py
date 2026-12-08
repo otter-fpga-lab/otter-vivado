@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import asdict, dataclass, field
 
 # ============================================================== #
@@ -280,4 +281,355 @@ def format_utilization_report(report: UtilizationReport, detail: bool = False) -
         else:
             lines.append("  (未解析到 Block RAM 子表行 —— 设计可能未使用 BRAM)")
 
+    return "\n".join(lines)
+
+
+# ============================================================== #
+#  按模块层级资源占用 (report_utilization -hierarchical)
+# ============================================================== #
+
+
+@dataclass(frozen=True)
+class HierModuleUsage:
+    """report_utilization -hierarchical 单行模块资源占用。"""
+
+    instance: str
+    module: str
+    depth: int
+    is_self: bool
+    total_luts: int
+    logic_luts: int
+    lutrams: int
+    srls: int
+    ffs: int
+    ramb36: int
+    ramb18: int
+    uram: int
+    dsp: int
+    path: str = ""
+
+    @property
+    def bram_tiles(self) -> float:
+        return self.ramb36 + self.ramb18 * 0.5
+
+
+@dataclass
+class HierarchicalUtilizationReport:
+    """完整的按模块层级资源占用报告。"""
+
+    design: str = ""
+    device: str = ""
+    design_state: str = ""
+    rows: list[HierModuleUsage] = field(default_factory=list)
+    has_uram: bool = False
+    parse_error: str = ""
+
+    def to_dict(self, *, max_rows: int = 400) -> dict:
+        root = self.rows[0] if self.rows else None
+        tot_lut = root.total_luts if root else 0
+        tot_ff = root.ffs if root else 0
+        tot_bram = root.bram_tiles if root else 0.0
+        tot_uram = root.uram if root else 0
+        tot_dsp = root.dsp if root else 0
+
+        def _pct(val: float, denom: float) -> float:
+            if denom <= 0:
+                return 0.0
+            return round((val / denom) * 100.0, 2)
+
+        capped = self.rows[: max(1, int(max_rows))]
+        out_rows = [
+            {
+                "instance": r.instance,
+                "module": r.module,
+                "depth": r.depth,
+                "path": r.path,
+                "is_self": r.is_self,
+                "lut": r.total_luts,
+                "logic_lut": r.logic_luts,
+                "lutram": r.lutrams,
+                "srl": r.srls,
+                "ff": r.ffs,
+                "ramb36": r.ramb36,
+                "ramb18": r.ramb18,
+                "bram": r.bram_tiles,
+                "uram": r.uram,
+                "dsp": r.dsp,
+                "lut_pct": _pct(r.total_luts, tot_lut),
+                "ff_pct": _pct(r.ffs, tot_ff),
+                "bram_pct": _pct(r.bram_tiles, tot_bram),
+                "dsp_pct": _pct(r.dsp, tot_dsp),
+            }
+            for r in capped
+        ]
+        return {
+            "design": self.design,
+            "device": self.device,
+            "design_state": self.design_state,
+            "has_uram": self.has_uram,
+            "total_rows": len(self.rows),
+            "truncated": len(self.rows) > len(capped),
+            "totals": {
+                "lut": tot_lut,
+                "ff": tot_ff,
+                "ramb36": root.ramb36 if root else 0,
+                "ramb18": root.ramb18 if root else 0,
+                "bram": tot_bram,
+                "uram": tot_uram,
+                "dsp": tot_dsp,
+            },
+            "rows": out_rows,
+            "parse_error": self.parse_error,
+        }
+
+
+_RE_HIER_HDR_ROW = re.compile(r"^\|\s*Instance\s*\|\s*Module\s*\|", re.MULTILINE)
+_RE_UTIL_META_DESIGN = re.compile(r"^\|\s*Design\s*:\s*(\S+)", re.MULTILINE)
+_RE_UTIL_META_DEVICE = re.compile(r"^\|\s*Device\s*:\s*(\S+)", re.MULTILINE)
+_RE_UTIL_META_STATE = re.compile(r"^\|\s*Design State\s*:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def is_hierarchical_utilization_text(raw_text: str) -> bool:
+    """快速判断文本是否为 Vivado ``report_utilization -hierarchical`` 报告。"""
+    if not raw_text:
+        return False
+    head = raw_text[:16384]
+    if "Utilization by Hierarchy" in head:
+        return True
+    return bool(_RE_HIER_HDR_ROW.search(head))
+
+
+def _parse_int_cell(raw: str) -> int:
+    s = raw.strip()
+    if not s or s == "-":
+        return 0
+    try:
+        return int(s)
+    except ValueError:
+        try:
+            return int(float(s))
+        except ValueError:
+            return 0
+
+
+def parse_hierarchical_utilization(raw_text: str) -> HierarchicalUtilizationReport:
+    """解析 Vivado ``report_utilization -hierarchical`` 文本为结构化模块层级树。"""
+    head = raw_text[:4096]
+    m_des = _RE_UTIL_META_DESIGN.search(head)
+    m_dev = _RE_UTIL_META_DEVICE.search(head)
+    m_st = _RE_UTIL_META_STATE.search(head)
+    design = m_des.group(1).strip() if m_des else ""
+    device = m_dev.group(1).strip() if m_dev else ""
+    design_state = m_st.group(1).strip() if m_st else ""
+
+    col_map: dict[str, int] | None = None
+    has_uram = False
+    base_indent: int | None = None
+    stack: list[tuple[int, str]] = []
+    rows: list[HierModuleUsage] = []
+
+    def _find_col(lower_cells: list[str], candidates: tuple[str, ...]) -> int:
+        for cand in candidates:
+            for idx, cell in enumerate(lower_cells):
+                if cell == cand:
+                    return idx
+        for cand in candidates:
+            for idx, cell in enumerate(lower_cells):
+                if cand in cell:
+                    return idx
+        return -1
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        raw_cells = stripped[1:-1].split("|")
+        cells = [c.strip() for c in raw_cells]
+        if len(cells) < 4:
+            continue
+
+        if cells[0].lower() == "instance" and cells[1].lower() == "module":
+            low = [c.lower() for c in cells]
+            col_map = {
+                "module": 1,
+                "total_luts": _find_col(low, ("total luts", "clb luts", "slice luts")),
+                "logic_luts": _find_col(low, ("logic luts", "lut as logic")),
+                "lutrams": _find_col(low, ("lutrams", "lut as memory")),
+                "srls": _find_col(low, ("srls",)),
+                "ffs": _find_col(low, ("ffs", "clb registers", "slice registers")),
+                "ramb36": _find_col(low, ("ramb36", "block ram tile")),
+                "ramb18": _find_col(low, ("ramb18",)),
+                "uram": _find_col(low, ("uram", "ultraram")),
+                "dsp": _find_col(low, ("dsp blocks", "dsp48 blocks", "dsp48", "dsps")),
+            }
+            has_uram = col_map["uram"] >= 0
+            continue
+
+        if col_map is None:
+            continue
+
+        raw_inst = raw_cells[0]
+        inst = raw_inst.strip()
+        if not inst or set(inst) <= {"-", "+"}:
+            continue
+
+        indent = len(raw_inst) - len(raw_inst.lstrip(" "))
+        if base_indent is None:
+            base_indent = indent
+        depth = max(0, (indent - base_indent) // 2)
+        is_self = inst.startswith("(") and inst.endswith(")")
+
+        if is_self:
+            parent_parts = [name for d, name in stack if d < depth]
+            path = "/".join([*parent_parts, "(self)"]) if parent_parts else "(self)"
+        else:
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            stack.append((depth, inst))
+            path = "/".join(name for _, name in stack)
+
+        def _val(key: str) -> int:
+            idx = col_map[key]
+            if idx < 0 or idx >= len(cells):
+                return 0
+            return _parse_int_cell(cells[idx])
+
+        rows.append(
+            HierModuleUsage(
+                instance=inst,
+                module=cells[1] if len(cells) > 1 else "",
+                depth=depth,
+                is_self=is_self,
+                total_luts=_val("total_luts"),
+                logic_luts=_val("logic_luts"),
+                lutrams=_val("lutrams"),
+                srls=_val("srls"),
+                ffs=_val("ffs"),
+                ramb36=_val("ramb36"),
+                ramb18=_val("ramb18"),
+                uram=_val("uram"),
+                dsp=_val("dsp"),
+                path=path,
+            )
+        )
+
+    parse_error = ""
+    if col_map is None:
+        parse_error = (
+            "未识别到 report_utilization -hierarchical 表格（缺少 | Instance | Module | 表头）。"
+        )
+    elif not rows:
+        parse_error = "识别到层级资源表头，但未解析出任何模块行。"
+
+    return HierarchicalUtilizationReport(
+        design=design,
+        device=device,
+        design_state=design_state,
+        rows=rows,
+        has_uram=has_uram,
+        parse_error=parse_error,
+    )
+
+
+def format_hierarchical_utilization(
+    report: HierarchicalUtilizationReport,
+    *,
+    max_depth: int = 3,
+    top_n: int = 40,
+    sort_by: str = "tree",
+    filter_keyword: str = "",
+) -> str:
+    """格式化按模块层级资源占用报告为紧凑文本表。"""
+    if not report.rows:
+        return f"[DEGRADED] {report.parse_error or '无层级资源占用数据。'}"
+
+    root = report.rows[0]
+    tot_lut = max(1, root.total_luts)
+    kw = filter_keyword.strip().casefold()
+    depth_lim = max(0, int(max_depth))
+
+    lines: list[str] = ["=== 按模块资源占用（Utilization by Hierarchy）==="]
+    meta = [
+        p
+        for p in (
+            f"Design={report.design}" if report.design else "",
+            f"Device={report.device}" if report.device else "",
+            f"State={report.design_state}" if report.design_state else "",
+        )
+        if p
+    ]
+    if meta:
+        lines.append("  " + "  |  ".join(meta))
+    bram_tot = root.bram_tiles
+    uram_part = f"  URAM={root.uram}" if report.has_uram else ""
+    lines.append(
+        f"  总计: LUT={root.total_luts} "
+        f"(Logic={root.logic_luts}, LUTRAM={root.lutrams}, SRL={root.srls})"
+        f"  FF={root.ffs}  BRAM={bram_tot:g} (36K={root.ramb36}, 18K={root.ramb18})"
+        f"{uram_part}  DSP={root.dsp}"
+    )
+
+    filtered = [
+        r
+        for r in report.rows
+        if r.depth <= depth_lim
+        and (
+            not kw
+            or kw in r.instance.casefold()
+            or kw in r.module.casefold()
+            or kw in r.path.casefold()
+        )
+    ]
+
+    sort_key = (sort_by or "tree").strip().lower()
+    if sort_key == "lut":
+        filtered.sort(key=lambda r: (r.total_luts, r.ffs), reverse=True)
+    elif sort_key == "ff":
+        filtered.sort(key=lambda r: (r.ffs, r.total_luts), reverse=True)
+    elif sort_key == "bram":
+        filtered.sort(key=lambda r: (r.bram_tiles, r.total_luts), reverse=True)
+    elif sort_key == "dsp":
+        filtered.sort(key=lambda r: (r.dsp, r.total_luts), reverse=True)
+    elif sort_key == "uram":
+        filtered.sort(key=lambda r: (r.uram, r.total_luts), reverse=True)
+
+    shown = filtered[: max(1, int(top_n))]
+    lines.append("")
+    if report.has_uram:
+        lines.append(
+            f"{'Instance':<38s} {'Module':<24s} {'LUT':>8s} {'LUT%':>6s} "
+            f"{'FF':>8s} {'BRAM':>6s} {'URAM':>5s} {'DSP':>5s}"
+        )
+        lines.append("-" * 107)
+    else:
+        lines.append(
+            f"{'Instance':<38s} {'Module':<24s} {'LUT':>8s} {'LUT%':>6s} "
+            f"{'FF':>8s} {'BRAM':>6s} {'DSP':>5s}"
+        )
+        lines.append("-" * 101)
+
+    for r in shown:
+        indent = "  " * r.depth if sort_key == "tree" else ""
+        inst_disp = f"{indent}{r.instance}"
+        if len(inst_disp) > 38:
+            inst_disp = inst_disp[:35] + "..."
+        mod_disp = r.module if len(r.module) <= 24 else r.module[:21] + "..."
+        pct = (r.total_luts / tot_lut) * 100.0 if root.total_luts > 0 else 0.0
+        bram_s = f"{r.bram_tiles:g}"
+        if report.has_uram:
+            lines.append(
+                f"{inst_disp:<38s} {mod_disp:<24s} {r.total_luts:>8d} {pct:>5.1f}% "
+                f"{r.ffs:>8d} {bram_s:>6s} {r.uram:>5d} {r.dsp:>5d}"
+            )
+        else:
+            lines.append(
+                f"{inst_disp:<38s} {mod_disp:<24s} {r.total_luts:>8d} {pct:>5.1f}% "
+                f"{r.ffs:>8d} {bram_s:>6s} {r.dsp:>5d}"
+            )
+
+    if len(filtered) > len(shown):
+        lines.append(
+            f"  ... 共 {len(filtered)} 个模块（总表 {len(report.rows)} 行），"
+            f"已展示前 {len(shown)} 行。"
+        )
     return "\n".join(lines)

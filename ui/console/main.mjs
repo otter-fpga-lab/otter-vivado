@@ -223,6 +223,13 @@ const ui = {
   pendingKillTimer: null,
   killingPid: null,
   cleaningRegistry: false,
+  hierCache: {}, // path or "dcp:<path>" -> { loading, error, path, name, hier }
+  hierView: "tree", // "tree" | "flat"
+  hierSort: "lut", // "lut" | "ff" | "bram" | "uram" | "dsp"
+  hierMaxDepth: 3,
+  hierSearch: "",
+  hierHideSelf: false,
+  hierCollapsed: new Set(),
 };
 
 function byId(id) {
@@ -832,6 +839,8 @@ function buildItems(state) {
       utilization,
       pblockUtilization: rr.pblock_utilization || null,
       pblockUtilizationSource: rr.pblock_utilization_source || "",
+      hierUtilReport: rr.hier_utilization_report || "",
+      dcpPath: rr.dcp_path || "",
       diagnostics,
       reports: (rr.reports || []).map((r) => ({
         name: r.name || basename(r.path),
@@ -857,6 +866,7 @@ function buildItems(state) {
 
   for (const job of state.batch_jobs || []) {
     const isOoc = job.kind === "ooc_synth";
+    const isExt = Boolean(job.external);
     const isLocalOwner = job.is_local_owner !== false;
     const role = job.job_role || (isOoc ? "ooc_synth" : "full_build");
     const scriptLabel = job.script_label || basename(job.tcl_path) || (isOoc ? "OOC 综合" : "Batch Tcl");
@@ -867,15 +877,24 @@ function buildItems(state) {
       uid: `job:${job.job_id}`,
       jobId: job.job_id,
       category: "batch_job",
-      categoryLabel: "Batch / OOC",
-      kindBadge: isOoc ? "OOC 综合" : role === "aux_script" ? "辅助脚本" : "工程构建",
+      categoryLabel: isExt ? "外部运行" : "Batch / OOC",
+      kindBadge: isExt
+        ? isOoc
+          ? "外部 OOC"
+          : "外部构建"
+        : isOoc
+          ? "OOC 综合"
+          : role === "aux_script"
+            ? "辅助脚本"
+            : "工程构建",
+      isExternal: isExt,
       clientSource: job.client || (isLocalOwner ? localClient : "外部"),
       isLocalOwner,
       isRemote: !isLocalOwner,
       ownerPid: typeof job.owner_pid === "number" ? job.owner_pid : null,
       vivadoPid: typeof job.pid === "number" ? job.pid : null,
       title: job.top || job.project || basename(job.tcl_path) || job.job_id,
-      subtitle: `${job.part || job.project || "未指定 Part"} · ${job.job_id}`,
+      subtitle: `${job.part || job.project || "未指定 Part"} · ${isExt ? `PID ${job.pid}` : job.job_id}`,
       status: job.status || "unknown",
       top: job.top || "",
       part: job.part || "",
@@ -896,6 +915,8 @@ function buildItems(state) {
       utilization: job.utilization || { lut: null, ff: null, bram: null, dsp: null },
       pblockUtilization: job.pblock_utilization || null,
       pblockUtilizationSource: job.pblock_utilization_source || "",
+      hierUtilReport: job.hier_utilization_report || "",
+      dcpPath: job.dcp_path || "",
       diagnostics: job.diagnostics || { errors: 0, critical_warnings: 0, warnings: 0, all_issues: [], warning_items: [] },
       forensics: job.forensics || null,
       reports: job.reports || [],
@@ -947,6 +968,8 @@ function buildItems(state) {
       utilization: insp.utilization || { lut: null, ff: null, bram: null, dsp: null },
       pblockUtilization: insp.pblock_utilization || null,
       pblockUtilizationSource: insp.pblock_utilization_source || "",
+      hierUtilReport: insp.hier_utilization_report || "",
+      dcpPath: insp.dcp_path || "",
       diagnostics: insp.diagnostics || { errors: 0, critical_warnings: 0, warnings: 0, all_issues: [], warning_items: [] },
       reports: insp.reports || [],
       phases: insp.phases || [],
@@ -1096,7 +1119,7 @@ function buildWorkbenchCards(rawItems, state) {
         eta: item.eta,
         pipeline: item.pipeline,
         elapsedText: item.buildElapsedText || item.elapsedText,
-        badgeText: isOoc ? "OOC" : item.kindBadge || "",
+        badgeText: item.isExternal ? (isOoc ? "外部 OOC" : "外部") : isOoc ? "OOC" : item.kindBadge || "",
         guiLive: false,
         members: [item],
         primaryItem: item,
@@ -1917,7 +1940,8 @@ function renderPaneBar(item) {
     metaEl.textContent = parts.filter(Boolean).join(" · ") || item.kindBadge || "";
   }
 
-  const canCancel = item.category === "batch_job" && item.status === "running";
+  const canCancel = item.category === "batch_job" && item.status === "running" && !item.isExternal;
+  const canKillExt = Boolean(item.isExternal && typeof item.pid === "number" && item.pid > 0);
   const canRemove = item.category === "inspected";
   const openDirTarget =
     item._projectGroup?.projectContext?.project_root ||
@@ -1930,8 +1954,11 @@ function renderPaneBar(item) {
   const canUpdateCtx = isMcp && Boolean(ui.hostCaps?.updateModelContext);
 
   if (actsEl) {
+    const extKillPending = canKillExt && ui.pendingKillPid === item.pid;
+    const extKilling = canKillExt && ui.killingPid === item.pid;
     actsEl.innerHTML = `
       ${canCancel ? `<button type="button" class="btn destructive" id="hero-cancel-btn">取消任务</button>` : ""}
+      ${canKillExt ? `<button type="button" class="btn destructive${extKillPending || extKilling ? " confirming" : ""}" id="hero-kill-ext-btn"${extKilling ? " disabled" : ""}>${extKilling ? "终止中…" : extKillPending ? "确认终止?" : "终止进程"}</button>` : ""}
       ${canRemove ? `<button type="button" class="btn" id="hero-remove-btn">移除</button>` : ""}
       ${openDirTarget ? `<button type="button" class="btn" id="hero-open-dir-btn">打开目录</button>` : ""}
       ${copyTarget ? `<button type="button" class="btn" id="hero-copy-btn">复制路径</button>` : ""}
@@ -1942,6 +1969,9 @@ function renderPaneBar(item) {
 
   if (canCancel) {
     byId("hero-cancel-btn")?.addEventListener("click", () => handleCancelJob(item.jobId));
+  }
+  if (canKillExt) {
+    byId("hero-kill-ext-btn")?.addEventListener("click", () => handleProcKillClick(item.pid));
   }
   if (canRemove) {
     byId("hero-remove-btn")?.addEventListener("click", () => handleRemoveInspected(item.targetPath));
@@ -1980,6 +2010,12 @@ function applyProgressWidths(container) {
     const p = Number(bar.dataset.pct);
     if (Number.isFinite(p)) {
       bar.style.width = `${Math.max(0, Math.min(100, p))}%`;
+    }
+  }
+  for (const hbar of container.querySelectorAll(".hier-bar-fill[data-pct]")) {
+    const p = Number(hbar.dataset.pct);
+    if (Number.isFinite(p)) {
+      hbar.style.width = `${Math.max(0, Math.min(100, p))}%`;
     }
   }
 }
@@ -2723,6 +2759,7 @@ function renderOverview(item) {
   const nameplateHtml = renderNameplate(item);
   const historySection = renderProjectHistorySection(item);
   const vpathsHtml = renderViolatingPathsSection(t);
+  const hierSection = renderHierUtilSection(item);
   const artifactsSection = renderArtifactsSection(item);
 
   el.innerHTML = `
@@ -2754,6 +2791,8 @@ function renderOverview(item) {
           ${utilNoteHtml}
         </div>
       </div>
+
+      ${hierSection}
 
       ${artifactsSection}
 
@@ -2829,6 +2868,297 @@ function renderOverview(item) {
       if (lp) {
         ui.activeTab = "reports";
         void handleReadReport(lp, 400);
+      }
+    });
+  }
+  bindHierUtilEvents(el, item);
+}
+
+function resolveItemHierInfo(item) {
+  const direct = String(item.hierUtilReport || item.raw?.hier_utilization_report || "").trim();
+  const dcp = String(item.dcpPath || item.raw?.dcp_path || "").trim();
+  const dcpKey = dcp ? `dcp:${dcp}` : "";
+  const dcpEntry = dcpKey ? ui.hierCache[dcpKey] : null;
+  const rptPath = direct || (dcpEntry?.path ? String(dcpEntry.path) : "");
+  const entry = (rptPath && ui.hierCache[rptPath]) || dcpEntry || null;
+  return { rptPath, dcp, entry };
+}
+
+function renderHierUtilSection(item) {
+  const { rptPath, dcp, entry } = resolveItemHierInfo(item);
+  if (!rptPath && !dcp && !entry) return "";
+
+  if (rptPath && !entry) {
+    queueMicrotask(() => void handleLoadHierUtil(rptPath));
+  }
+
+  const headSub = entry?.hier
+    ? `${entry.hier.design || ""} · ${entry.hier.design_state || ""} · ${entry.hier.total_rows || 0} 节点`.replace(/^[ ·]+|[ ·]+$/g, "")
+    : rptPath
+      ? basename(rptPath)
+      : dcp
+        ? basename(dcp)
+        : "";
+
+  let bodyHtml = "";
+  if (entry?.loading) {
+    bodyHtml = `<div class="hier-empty"><span class="led led-running"></span><span>${escapeHtml(entry.loadingText || "正在读取按模块资源占用…")}</span></div>`;
+  } else if (entry?.error) {
+    bodyHtml = `
+      <div class="hier-empty">
+        <span class="muted">加载失败：${escapeHtml(entry.error)}</span>
+        ${rptPath ? `<button type="button" class="btn sm" data-hier-reload="${escapeHtml(rptPath)}">重试读取</button>` : ""}
+        ${dcp ? `<button type="button" class="btn sm primary" data-hier-extract="${escapeHtml(dcp)}">从 DCP 重新提取</button>` : ""}
+      </div>`;
+  } else if (!entry?.hier?.rows?.length) {
+    if (rptPath) {
+      bodyHtml = `<div class="hier-empty"><span class="led led-running"></span><span>正在解析 ${escapeHtml(basename(rptPath))}…</span></div>`;
+    } else if (dcp) {
+      bodyHtml = `
+        <div class="hier-empty">
+          <span class="muted">Vivado 默认报告仅含整片汇总；检测到检查点 <code class="mono">${escapeHtml(basename(dcp))}</code>，可只读按需提取模块级资源（缓存到本地，不改动工程）。</span>
+          <button type="button" class="btn sm primary" data-hier-extract="${escapeHtml(dcp)}">从 DCP 提取模块资源</button>
+        </div>`;
+    }
+  } else {
+    const h = entry.hier;
+    const rows = Array.isArray(h.rows) ? h.rows : [];
+    const hasUram = Boolean(h.has_uram);
+    const sortKey = !hasUram && ui.hierSort === "uram" ? "lut" : ui.hierSort;
+    const totals = h.totals || {};
+    const metricDenom =
+      sortKey === "ff"
+        ? Number(totals.ff || 0)
+        : sortKey === "bram"
+          ? Number(totals.bram || 0)
+          : sortKey === "uram"
+            ? Number(totals.uram || 0)
+            : sortKey === "dsp"
+              ? Number(totals.dsp || 0)
+              : Number(totals.lut || 0);
+    const metricVal = (r) =>
+      sortKey === "ff"
+        ? Number(r.ff || 0)
+        : sortKey === "bram"
+          ? Number(r.bram || 0)
+          : sortKey === "uram"
+            ? Number(r.uram || 0)
+            : sortKey === "dsp"
+              ? Number(r.dsp || 0)
+              : Number(r.lut || 0);
+
+    // Precompute which tree nodes have children
+    const hasChild = new Set();
+    for (let i = 0; i < rows.length - 1; i += 1) {
+      if (!rows[i].is_self && Number(rows[i + 1].depth || 0) > Number(rows[i].depth || 0)) {
+        hasChild.add(rows[i].path || rows[i].instance);
+      }
+    }
+
+    const q = ui.hierSearch.trim().toLowerCase();
+    let displayRows = [];
+    if (ui.hierView === "flat") {
+      displayRows = rows
+        .filter((r, idx) => {
+          if (idx === 0 && !q) return false;
+          if (ui.hierHideSelf && r.is_self) return false;
+          if (!q) return true;
+          return `${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q);
+        })
+        .sort((a, b) => metricVal(b) - metricVal(a) || Number(b.lut || 0) - Number(a.lut || 0))
+        .slice(0, 80);
+    } else {
+      let skipDepth = null;
+      for (const r of rows) {
+        const d = Number(r.depth || 0);
+        if (skipDepth !== null) {
+          if (d > skipDepth) continue;
+          skipDepth = null;
+        }
+        if (ui.hierHideSelf && r.is_self) continue;
+        if (!q && d > ui.hierMaxDepth) continue;
+        if (q && !`${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q)) continue;
+        displayRows.push(r);
+        const pKey = r.path || r.instance;
+        if (!q && !r.is_self && ui.hierCollapsed.has(pKey)) {
+          skipDepth = d;
+        }
+      }
+      displayRows = displayRows.slice(0, 140);
+    }
+
+    const sortPills = [
+      ["lut", "LUT"],
+      ["ff", "FF"],
+      ["bram", "BRAM"],
+      ...(hasUram ? [["uram", "URAM"]] : []),
+      ["dsp", "DSP"],
+    ]
+      .map(
+        ([k, lbl]) =>
+          `<button type="button" class="hier-pill${sortKey === k ? " active" : ""}" data-hier-sort="${k}">${lbl}</button>`
+      )
+      .join("");
+
+    const depthPills =
+      ui.hierView === "tree"
+        ? [
+            [1, "L1"],
+            [2, "L2"],
+            [3, "L3"],
+            [4, "L4"],
+            [99, "全部"],
+          ]
+            .map(
+              ([d, lbl]) =>
+                `<button type="button" class="hier-pill${ui.hierMaxDepth === d ? " active" : ""}" data-hier-depth="${d}">${lbl}</button>`
+            )
+            .join("")
+        : "";
+
+    const trHtml = displayRows.length
+      ? displayRows
+          .map((r) => {
+            const d = Number(r.depth || 0);
+            const depthAttr = ui.hierView === "tree" ? Math.min(6, d) : 0;
+            const pKey = r.path || r.instance;
+            const collapsible = ui.hierView === "tree" && !q && !r.is_self && hasChild.has(pKey);
+            const collapsed = collapsible && ui.hierCollapsed.has(pKey);
+            const mv = metricVal(r);
+            const pct = metricDenom > 0 ? Math.min(100, (mv / metricDenom) * 100) : 0;
+            const lutTip = `Logic ${r.logic_lut ?? 0} · LUTRAM ${r.lutram ?? 0} · SRL ${r.srl ?? 0}`;
+            const bramTip = `RAMB36 ${r.ramb36 ?? 0} · RAMB18 ${r.ramb18 ?? 0}`;
+            const toggleBtn = collapsible
+              ? `<button type="button" class="hier-toggle" data-hier-toggle="${escapeHtml(pKey)}" aria-label="展开/折叠">${collapsed ? "▸" : "▾"}</button>`
+              : `<span class="hier-toggle-pad"></span>`;
+            return `
+              <tr class="${r.is_self ? "hier-self-row" : ""}">
+                <td class="hier-inst-cell" data-depth="${depthAttr}" title="${escapeHtml(r.path || r.instance)}">
+                  <div class="hier-inst-wrap">${toggleBtn}<span class="mono">${escapeHtml(r.instance)}</span></div>
+                </td>
+                <td class="hier-mod-cell mono" title="${escapeHtml(r.module)}">${escapeHtml(r.module)}</td>
+                <td class="hier-pct-cell">
+                  <div class="hier-bar-wrap">
+                    <div class="hier-bar-track"><div class="hier-bar-fill" data-pct="${pct.toFixed(1)}"></div></div>
+                    <span class="mono hier-pct-num">${pct.toFixed(1)}%</span>
+                  </div>
+                </td>
+                <td class="mono num" title="${escapeHtml(lutTip)}">${escapeHtml(r.lut)}</td>
+                <td class="mono num">${escapeHtml(r.ff)}</td>
+                <td class="mono num" title="${escapeHtml(bramTip)}">${escapeHtml(r.bram)}</td>
+                ${hasUram ? `<td class="mono num">${escapeHtml(r.uram)}</td>` : ""}
+                <td class="mono num">${escapeHtml(r.dsp)}</td>
+              </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="${hasUram ? 8 : 7}" class="muted">没有匹配当前筛选条件的模块。</td></tr>`;
+
+    bodyHtml = `
+      <div class="hier-toolbar">
+        <div class="hier-ctrl-group">
+          <button type="button" class="hier-pill${ui.hierView === "tree" ? " active" : ""}" data-hier-view="tree">层级树</button>
+          <button type="button" class="hier-pill${ui.hierView === "flat" ? " active" : ""}" data-hier-view="flat">消耗排行</button>
+        </div>
+        <div class="hier-ctrl-group">
+          <span class="hier-ctrl-lbl">占比/排序</span>
+          ${sortPills}
+        </div>
+        ${depthPills ? `<div class="hier-ctrl-group"><span class="hier-ctrl-lbl">深度</span>${depthPills}</div>` : ""}
+        <div class="hier-ctrl-group hier-ctrl-right">
+          <label class="hier-check"><input type="checkbox" id="hier-hide-self"${ui.hierHideSelf ? " checked" : ""} /> 隐藏 (self)</label>
+          <input type="search" class="hier-search" id="hier-search-input" placeholder="筛选模块/实例…" value="${escapeHtml(ui.hierSearch)}" />
+          ${entry.path ? `<button type="button" class="btn sm" data-open-log="${escapeHtml(entry.path)}">看原文</button>` : ""}
+        </div>
+      </div>
+      <div class="table-wrap hier-table-wrap">
+        <table class="hier-table">
+          <thead>
+            <tr>
+              <th>Instance</th>
+              <th>Module</th>
+              <th>${escapeHtml(sortKey.toUpperCase())} 占比</th>
+              <th class="num">LUT</th>
+              <th class="num">FF</th>
+              <th class="num">BRAM</th>
+              ${hasUram ? '<th class="num">URAM</th>' : ""}
+              <th class="num">DSP</th>
+            </tr>
+          </thead>
+          <tbody>${trHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  return `
+    <div>
+      <div class="group-head">
+        <span>按模块资源 · Utilization by Hierarchy</span>
+        <span class="group-head-sub">${escapeHtml(headSub)}</span>
+      </div>
+      <div class="group">${bodyHtml}</div>
+    </div>
+  `;
+}
+
+function bindHierUtilEvents(el, item) {
+  for (const btn of el.querySelectorAll("[data-hier-extract]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.hierExtract) void handleExtractHierUtil(btn.dataset.hierExtract);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-reload]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.hierReload) void handleLoadHierUtil(btn.dataset.hierReload, { force: true });
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-view]")) {
+    btn.addEventListener("click", () => {
+      ui.hierView = btn.dataset.hierView || "tree";
+      renderOverview(item);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-sort]")) {
+    btn.addEventListener("click", () => {
+      ui.hierSort = btn.dataset.hierSort || "lut";
+      renderOverview(item);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-depth]")) {
+    btn.addEventListener("click", () => {
+      const d = Number(btn.dataset.hierDepth);
+      if (Number.isFinite(d)) {
+        ui.hierMaxDepth = d;
+        renderOverview(item);
+      }
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-hier-toggle]")) {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.hierToggle;
+      if (!k) return;
+      if (ui.hierCollapsed.has(k)) ui.hierCollapsed.delete(k);
+      else ui.hierCollapsed.add(k);
+      renderOverview(item);
+    });
+  }
+  const hideCb = el.querySelector("#hier-hide-self");
+  if (hideCb) {
+    hideCb.addEventListener("change", () => {
+      ui.hierHideSelf = Boolean(hideCb.checked);
+      renderOverview(item);
+    });
+  }
+  const searchEl = el.querySelector("#hier-search-input");
+  if (searchEl) {
+    searchEl.addEventListener("input", () => {
+      const pos = searchEl.selectionStart;
+      ui.hierSearch = searchEl.value;
+      renderOverview(item);
+      const next = byId("hier-search-input");
+      if (next) {
+        next.focus();
+        if (typeof pos === "number") next.setSelectionRange(pos, pos);
       }
     });
   }
@@ -3173,10 +3503,15 @@ function renderSessionsTab() {
         .map((proc) => {
           const pid = Number(proc.pid);
           const isOrphan = Boolean(proc.is_orphan);
+          const isExtActive = Boolean(proc.external_active);
           const isPending = ui.pendingKillPid === pid;
           const isKilling = ui.killingPid === pid;
           const clientTag = proc.owner_client ? renderClientPill(proc.owner_client) : "";
-          const orphanTag = isOrphan ? `<span class="proc-tag" data-tone="orphan">疑似残留</span>` : "";
+          const orphanTag = isOrphan
+            ? `<span class="proc-tag" data-tone="orphan">疑似残留</span>`
+            : isExtActive
+              ? `<span class="proc-tag" data-tone="ext">外部运行中</span>`
+              : "";
           const assocTag =
             proc.associated_label && proc.associated_label !== proc.owner_client
               ? `<span class="kind-chip proc-assoc" title="${escapeHtml(proc.associated_label)}">${escapeHtml(proc.associated_label)}</span>`
@@ -3721,6 +4056,74 @@ async function handleOpenFolder(targetPath) {
   } catch (err) {
     showToast(`打开目录失败: ${err?.message || String(err)}`, "error");
   }
+}
+
+async function handleLoadHierUtil(reportPath, { force = false } = {}) {
+  if (!reportPath) return;
+  const existing = ui.hierCache[reportPath];
+  if (!force && existing && (existing.loading || existing.hier)) return;
+  ui.hierCache[reportPath] = { loading: true, path: reportPath, loadingText: `正在解析 ${basename(reportPath)}…` };
+  renderAll();
+  try {
+    const sc = await transportRunAction({
+      action: "read_hier_utilization",
+      report_path: reportPath,
+      max_lines: 400,
+    });
+    ui.hierCache[reportPath] = {
+      loading: false,
+      path: sc?.path || reportPath,
+      name: sc?.name || basename(reportPath),
+      hier: sc?.hier || null,
+      error: sc?.hier ? "" : "未解析出模块层级数据",
+    };
+  } catch (err) {
+    ui.hierCache[reportPath] = {
+      loading: false,
+      path: reportPath,
+      error: err?.message || String(err),
+      hier: null,
+    };
+  }
+  renderAll();
+}
+
+async function handleExtractHierUtil(dcpPath) {
+  if (!dcpPath) return;
+  const key = `dcp:${dcpPath}`;
+  if (ui.hierCache[key]?.loading) return;
+  ui.hierCache[key] = {
+    loading: true,
+    loadingText: `正在只读提取 ${basename(dcpPath)} 的模块级资源（约需 10–30 秒）…`,
+  };
+  renderAll();
+  try {
+    const sc = await transportRunAction({
+      action: "extract_hier_utilization",
+      path: dcpPath,
+    });
+    const entry = {
+      loading: false,
+      path: sc?.path || "",
+      name: sc?.name || basename(dcpPath),
+      hier: sc?.hier || null,
+      error: sc?.hier ? "" : "提取未产出模块层级数据",
+    };
+    ui.hierCache[key] = entry;
+    if (entry.path) ui.hierCache[entry.path] = entry;
+    showToast(
+      sc?.from_cache ? "已命中本地模块资源缓存" : "已完成模块级资源提取并缓存",
+      "success"
+    );
+  } catch (err) {
+    ui.hierCache[key] = {
+      loading: false,
+      error: err?.message || String(err),
+      hier: null,
+    };
+    showToast(`提取模块资源失败: ${err?.message || String(err)}`, "error");
+  }
+  renderAll();
 }
 
 async function handleCancelJob(jobId) {

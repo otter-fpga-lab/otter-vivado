@@ -21,7 +21,13 @@ from vivado_mcp.analysis.timing_parser import (
     parse_timing_summary,
     parse_violating_paths,
 )
-from vivado_mcp.analysis.util_parser import format_utilization_report, parse_utilization
+from vivado_mcp.analysis.util_parser import (
+    format_hierarchical_utilization,
+    format_utilization_report,
+    is_hierarchical_utilization_text,
+    parse_hierarchical_utilization,
+    parse_utilization,
+)
 from vivado_mcp.analysis.warning_parser import parse_diag_counts, parse_pre_bitstream
 from vivado_mcp.run_feedback import build_run_progress_report
 from vivado_mcp.server import _NO_SESSION, _require_session, mcp, sync_shared_session
@@ -41,16 +47,7 @@ async def get_io_report(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """获取结构化 IO 引脚报告（JSON）。
-
-    执行 report_io 并解析为结构化数据，包含：
-    - 每个端口的引脚、站点、方向、IO 标准、Bank
-    - GT / GPIO 类型自动判定
-    - 汇总统计（总数、GT 数、GPIO 数、未分配数）
-
-    Args:
-        session_id: 目标会话 ID。
-    """
+    """获取结构化 IO 引脚报告（JSON：引脚/方向/IOSTANDARD/Bank 及 GT/GPIO 统计）。"""
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)
@@ -79,14 +76,7 @@ async def get_timing_report(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """获取结构化时序报告。
-
-    执行 report_timing_summary 并解析为结构化摘要 + 关键路径详情。
-    返回人类可读的中文时序分析报告，包含 PASS/FAIL 状态判定。
-
-    Args:
-        session_id: 目标会话 ID。
-    """
+    """获取结构化时序报告（PASS/FAIL、WNS/TNS/WHS/THS；违例时附关键路径分析）。"""
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)
@@ -282,16 +272,49 @@ async def check_bitstream_readiness(
 @mcp.tool()
 async def get_utilization_report(
     detail: bool = False,
+    hierarchical: bool = False,
+    depth: int = 3,
+    rpt_path: str = "",
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """获取当前打开设计的资源占用摘要（LUT/FF/BRAM/DSP/IO），
-    高亮 >70%/90% 风险；detail=True 附 RAMB36/18 明细。"""
+    """查资源占用（LUT/FF/BRAM/DSP）；hierarchical=True 按模块分层，rpt_path 可离线读 .rpt。"""
+    if rpt_path and rpt_path.strip():
+        p = Path(rpt_path.strip()).expanduser()
+        if not p.is_file():
+            return f"[ERROR] 资源报告文件不存在: {rpt_path}"
+        try:
+            raw = p.read_bytes()[: 16 * 1024 * 1024].decode("utf-8-sig", errors="replace")
+        except OSError as e:
+            return f"[ERROR] 读取资源报告失败: {e}"
+        if hierarchical or is_hierarchical_utilization_text(raw):
+            hrep = parse_hierarchical_utilization(raw)
+            return format_hierarchical_utilization(
+                hrep, max_depth=max(0, min(int(depth), 12))
+            )
+        rep = parse_utilization(raw)
+        return format_utilization_report(rep, detail=detail)
+
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)
 
     try:
+        if hierarchical:
+            d = max(1, min(int(depth), 12))
+            result = await session.execute(
+                f"report_utilization -hierarchical -hierarchical_depth {d} -return_string",
+                timeout=90.0,
+            )
+            if result.is_error:
+                return (
+                    f"[ERROR] 获取分层资源占用失败（rc={result.return_code}）：\n"
+                    f"{result.output}\n\n"
+                    "提示: report_utilization -hierarchical 需要打开综合或实现后的设计。"
+                )
+            hrep = parse_hierarchical_utilization(result.output)
+            return format_hierarchical_utilization(hrep, max_depth=d)
+
         result = await session.execute(
             "report_utilization -return_string", timeout=60.0
         )
