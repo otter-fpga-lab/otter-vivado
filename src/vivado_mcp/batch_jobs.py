@@ -45,6 +45,12 @@ from vivado_mcp.analysis.warning_parser import (
     scan_nonstandard_errors,
 )
 from vivado_mcp.analysis.xpr_parser import parse_xpr
+from vivado_mcp.concurrency import (
+    extract_tcl_project_access,
+    release_project_lock,
+    try_acquire_project_lock,
+    update_project_lock_pid,
+)
 from vivado_mcp.config import find_vivado, get_vivado_variant_info, get_vivado_version
 from vivado_mcp.local_batch import build_command, validate_batch_paths
 from vivado_mcp.project_layout import user_cache_root
@@ -2765,6 +2771,8 @@ class BatchJob:
     owner_pid: int = 0
     client: str = ""
     goal: str = ""
+    project_root: str = ""
+    access_mode: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2779,6 +2787,8 @@ class BatchJob:
             "owner_pid": self.owner_pid,
             "client": self.client,
             "goal": self.goal,
+            "project_root": self.project_root,
+            "access_mode": self.access_mode,
             "is_local_owner": (self.owner_pid == os.getpid()),
             "top": self.top,
             "part": self.part,
@@ -2856,6 +2866,8 @@ class BatchJob:
             owner_pid=int(data.get("owner_pid") or 0),
             client=str(data.get("client") or ""),
             goal=str(data.get("goal") or ""),
+            project_root=str(data.get("project_root") or ""),
+            access_mode=str(data.get("access_mode") or ""),
         )
 
 
@@ -3420,6 +3432,11 @@ class BatchJobRegistry:
                     job.status = "failed"
                 job.error_message = f"任务监控异常: {exc}"
         finally:
+            if job.project_root and job.access_mode == "project_write":
+                with contextlib.suppress(OSError):
+                    release_project_lock(
+                        job.project_root, job_id=job.job_id, jobs_dir=self.jobs_dir
+                    )
             with self._lock:
                 self._processes.pop(job.job_id, None)
                 with contextlib.suppress(OSError):
@@ -3546,22 +3563,59 @@ class BatchJobRegistry:
         resolved_vivado = find_vivado(effective_vivado_arg)
         args_list = [str(arg) for arg in (tcl_args or [])]
 
+        raw_tcl_text = (
+            script_path.read_text(encoding="utf-8-sig", errors="replace")
+            if has_file
+            else str(tcl_content or "")
+        )
         if not allow_destructive_create_project:
-            guard_tcl = (
-                script_path.read_text(encoding="utf-8-sig", errors="replace")
-                if has_file
-                else str(tcl_content or "")
-            )
             explicit_out = resolved_out if (output_dir and output_dir.strip()) else None
             explicit_cwd = cwd_path if (cwd and cwd.strip()) else None
             hit = check_destructive_create_project(
-                guard_tcl,
+                raw_tcl_text,
                 cwd=explicit_cwd,
                 output_dir=explicit_out,
                 tcl_args=args_list,
             )
             if hit is not None:
                 raise ValueError(hit.format_error())
+
+        access = extract_tcl_project_access(
+            raw_tcl_text,
+            tcl_path=script_path if has_file else None,
+            cwd=cwd_path,
+            tcl_args=args_list,
+            kind=kind,
+        )
+        locked_project_root = ""
+        client_src = detect_client_source()
+        if access["access_mode"] == "project_write" and access["project_root"]:
+            acquired, holder = try_acquire_project_lock(
+                access["project_root"],
+                job_id=job_id,
+                client=client_src,
+                xpr_path=access["xpr_path"],
+                goal=str(goal or ""),
+                jobs_dir=self.jobs_dir,
+            )
+            if not acquired:
+                h_client = (holder or {}).get("client") or "其他线程"
+                h_jid = (holder or {}).get("job_id") or ""
+                h_pid = (holder or {}).get("pid")
+                h_proj = (holder or {}).get("project_root") or access["project_root"]
+                py = sys.executable or "python"
+                py_q = f'"{py}"' if " " in py else py
+                watch_tip = (
+                    f" 可先异步运行 `{py_q} -B -m vivado_mcp watch --job {h_jid}` 等待该工程空闲。"
+                    if h_jid
+                    else ""
+                )
+                raise RuntimeError(
+                    f"同工程写冲突：{h_client}（job={h_jid or '-'}, PID={h_pid or '-'}）"
+                    f"正在写入同一工程 {h_proj}；不同工程或只读 .dcp 分析可并行，"
+                    f"同工程写操作必须串行。{watch_tip}"
+                )
+            locked_project_root = access["project_root"]
 
         job_dir.mkdir(parents=True, exist_ok=True)
         resolved_out.mkdir(parents=True, exist_ok=True)
@@ -3584,10 +3638,13 @@ class BatchJobRegistry:
             status="running",
             started_at=now,
             owner_pid=os.getpid(),
-            client=detect_client_source(),
+            client=client_src,
             goal=str(goal or "").strip()[:160],
+            project_root=access["project_root"],
+            access_mode=access["access_mode"],
             top=top,
             part=part,
+            project=access["project_name"],
             tcl_path=str(script_path),
             tcl_args=list(args_list),
             output_dir=str(resolved_out),
@@ -3608,6 +3665,11 @@ class BatchJobRegistry:
                 merge_profile_env(sanitize_vivado_child_env(), resolved_profile),
             )
         except (OSError, FileNotFoundError) as exc:
+            if locked_project_root:
+                with contextlib.suppress(OSError):
+                    release_project_lock(
+                        locked_project_root, job_id=job_id, jobs_dir=self.jobs_dir
+                    )
             forensics = await self._collect_failure_forensics(job, [], [])
             with self._lock:
                 job.status = "failed"
@@ -3619,6 +3681,14 @@ class BatchJobRegistry:
             event.set()
             return job
 
+        if locked_project_root:
+            with contextlib.suppress(OSError):
+                update_project_lock_pid(
+                    locked_project_root,
+                    job_id=job_id,
+                    pid=getattr(proc, "pid", None),
+                    jobs_dir=self.jobs_dir,
+                )
         with self._lock:
             job.pid = getattr(proc, "pid", None)
             self._processes[job_id] = proc
@@ -3949,6 +4019,11 @@ class BatchJobRegistry:
         if task is not None and not task.done():
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(task), timeout=4.0)
+        if job.project_root and job.access_mode == "project_write":
+            with contextlib.suppress(OSError):
+                release_project_lock(
+                    job.project_root, job_id=job.job_id, jobs_dir=self.jobs_dir
+                )
         with self._lock:
             if job.finished_at is None:
                 job.finished_at = time.time()
@@ -4125,6 +4200,11 @@ class BatchJobRegistry:
             with self._lock:
                 job = self._jobs.get(jid)
                 if job is not None:
+                    if job.project_root and job.access_mode == "project_write":
+                        with contextlib.suppress(OSError):
+                            release_project_lock(
+                                job.project_root, job_id=job.job_id, jobs_dir=self.jobs_dir
+                            )
                     job.status = "cancelled"
                     job.finished_at = time.time()
                     job.elapsed_sec = round(max(0.0, job.finished_at - job.started_at), 2)

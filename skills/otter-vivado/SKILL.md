@@ -11,6 +11,13 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 **会话与编译（智能体易漏）**：`run_synthesis` / `run_implementation` 在**已有 session 的那一个 Vivado 进程**里 `launch_runs`，GUI 开着就是综合宿主，不是另占一份“编译名额”。不要为了编译再 `start_session(mode="tcl")` 开第二份。默认 `gui` 端口 9999：已有窗口则 attach 复用，换 `session_id` 也不会自动多开；要第二个独立 GUI 才用 `port=0`。同一 session 的 Tcl 串行，不同 session 才可并行。许可 seat 是 Xilinx 按 `vivado.exe` 进程计，插件不另设名额。
 
+**多线程 / 多工程并发与防误停（严禁看到 `vivado.exe` 就全局停摆）**：
+- **先查准入，不用 `Get-Process vivado*` 盲猜**：不要因 `Get-Process` 看到其他线程的 `vivado.exe`（含 `launch_runs` 派生的子 `vivado.exe`）就自行停工或放弃报表。先调只读 `get_build_summary()`（`<1 KB`），直接查看跨线程 `active_projects`（各在跑任务归属哪一个工程/worktree、读写模式、客户端与 PID）和 `concurrency` 裁决（`verdict`、`other_proj_ok`、`rec_jobs`）。
+- **同工程写操作互斥，不同工程/只读/OOC 直接并行**：
+  - **同一规范化 `.xpr` 工程目录写入**（`open_project`/`launch_runs`/`create_project`）：严禁并发写；`run_batch_tcl` 已内置跨进程原子单工程写锁，撞车时自动拦截并返回持有方 `job_id`/`watch_cmd`（可用该 `watch_cmd` 精确等它结束后再开工，无需手动 sleep 轮询）。
+  - **不同工程目录 / 不同 git worktree / 独立隔离 `run_ooc_synth` / 只读 `open_checkpoint` 报表**（`report_power`、`report_qor_suggestions`、`report_high_fanout_nets` 等）：只要 `concurrency.other_proj_ok` 为 `true`（本机物理与提交内存充裕），**直接发起并行执行**，按 `concurrency.rec_jobs` 限制 `launch_runs -jobs`（只读 `.dcp` 报表用单线程即可）；`run_batch_tcl` / `run_ooc_synth` 会自动核对同工程锁与内存红线，安全时附带 `parallel_info` 直接放行。
+- **已有报表直接用插件解析，不手写一次性 Python 正则**：从落盘 `*_utilization_*.rpt` 抽层级/模块资源用 `get_utilization_report(rpt_path=..., hierarchical=True, depth=4)`；读总览指标用 `get_build_summary(target=<.xpr/.runs>)`。
+
 **目录与产物（每个工程先做一次，智能体易漏）**：开工先 `get_project_layout(project=<.xpr>)` 取约定；新建持久工程（无论正式应用或调试板工程、无论是否开 GUI）优先用 `scaffold_vivado_project`（CLI `vivado-mcp init-project`），保证无头与 GUI 创建产出 100% 同构的原生 `.xpr`。
 
 - **完整工程 vs 临时单模块评估**：完整/调试工程必在工程根落盘原生 `<PRJ>.xpr`，`<PRJ>.srcs/sources_1/new/` 第一层放顶层 `<CHIP>_TOP.sv/.v`，子模块按功能分类；单模块资源/时序测试走 `run_ooc_synth` 临时隔离编译，测完仅保留脚本或指标摘要，不污染正式工程。

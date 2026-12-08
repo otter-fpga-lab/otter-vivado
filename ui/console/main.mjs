@@ -1415,10 +1415,19 @@ function renderSystemStatusBar(installsCount, sessionsCount) {
     sysWrap.hidden = false;
     sysWrap.dataset.level = level;
     ramFill.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
-    const fullText = `RAM ${used.toFixed(1)}/${totalFmt} GB (${Math.round(pct)}%) · ${vivCount} Vivado`;
+    const conc = ui.state?.concurrency || null;
+    const activeProjCount = Number(conc?.active_count || 0);
+    const parallelSuffix =
+      conc && activeProjCount > 0
+        ? conc.can_start_other_project
+          ? ` · 其他工程可并行 (-jobs ${conc.recommended_jobs || 2})`
+          : " · 内存偏紧暂缓双开"
+        : "";
+    const fullText = `RAM ${used.toFixed(1)}/${totalFmt} GB (${Math.round(pct)}%) · ${vivCount} Vivado${parallelSuffix}`;
     const compactText = `RAM ${Math.round(pct)}% · ${vivCount}V`;
     ramText.innerHTML = `<span class="sb-ram-full">${escapeHtml(fullText)}</span><span class="sb-ram-compact">${escapeHtml(compactText)}</span>`;
-    sysWrap.title = `主机内存 ${used.toFixed(1)} / ${total.toFixed(1)} GB (${pct.toFixed(1)}%) · 可用 ${avail.toFixed(1)} GB · ${vivCount} Vivado / ${edaCount} EDA`;
+    const concTip = conc?.reason ? ` · ${conc.reason}` : "";
+    sysWrap.title = `主机内存 ${used.toFixed(1)} / ${total.toFixed(1)} GB (${pct.toFixed(1)}%) · 可用 ${avail.toFixed(1)} GB · ${vivCount} Vivado / ${edaCount} EDA${concTip}`;
     if (sbVivado) sbVivado.hidden = true;
   } else {
     if (sysWrap) sysWrap.hidden = true;
@@ -3956,20 +3965,87 @@ function renderSessionsTab() {
     </div>
   `;
 
+  const conc = ui.state?.concurrency || null;
+  const concActive = Array.isArray(conc?.active_projects) ? conc.active_projects : [];
+  const concModeLabels = {
+    project_write: "工程写入锁",
+    project_read: "工程只读",
+    checkpoint_read: "DCP 只读报表",
+    ooc_isolated: "独立 OOC",
+    gui_session: "GUI 会话",
+    external_batch: "外部批处理",
+  };
+  const concBadgeText = !conc
+    ? "—"
+    : conc.verdict === "idle_clear"
+      ? `空闲可启动 · 建议 -jobs ${conc.recommended_jobs || 4}`
+      : conc.can_start_other_project
+        ? `其他工程可安全并行 · 建议 -jobs ${conc.recommended_jobs || 2}`
+        : "内存偏紧 · 暂缓双开";
+  const concTone = !conc
+    ? "ok"
+    : conc.can_start_other_project
+      ? "ok"
+      : "warn";
+  const concRowsHtml = concActive.length
+    ? concActive
+        .map((item) => {
+          const modeLabel = concModeLabels[item.mode] || item.mode || "运行中";
+          const pathLabel = item.path_short || item.project_root || "";
+          return `
+            <div class="proc-row" data-orphan="false">
+              <div class="proc-main">
+                <div class="proc-title-line">
+                  <span class="proc-name mono">${escapeHtml(item.proj || "Vivado")}</span>
+                  ${item.client ? renderClientPill(item.client) : ""}
+                  <span class="kind-chip">${escapeHtml(modeLabel)}</span>
+                  ${item.pid ? `<span class="kind-chip mono">PID ${escapeHtml(item.pid)}</span>` : ""}
+                </div>
+                <div class="proc-meta-line">
+                  ${pathLabel ? `<span class="mono" title="${escapeHtml(item.project_root || pathLabel)}">${escapeHtml(pathLabel)}</span>` : ""}
+                  ${item.phase ? `<span>${escapeHtml(item.phase)}</span>` : ""}
+                  ${item.job_id ? `<span class="mono">${escapeHtml(item.job_id)}</span>` : ""}
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("")
+    : `<p class="muted group-pad">当前无工程写锁占用，任意工程均可以直接启动（同一工程禁止双写，不同工程/worktree/OOC/只读 DCP 可自动并行）。</p>`;
+  const concurrencySectionHtml = conc
+    ? `
+      <div>
+        <div class="group-head">
+          <span>多线程并发准入与工程锁</span>
+          <div class="group-head-actions">
+            <span class="group-head-sub" data-tone="${concTone}">${escapeHtml(concBadgeText)}</span>
+          </div>
+        </div>
+        <div class="group">
+          ${conc.reason ? `<p class="muted group-pad">${escapeHtml(conc.reason)}${typeof conc.commit_avail_gb === "number" ? `（虚拟提交余量 ${conc.commit_avail_gb.toFixed(1)} GB）` : ""}</p>` : ""}
+          ${concRowsHtml}
+        </div>
+      </div>
+    `
+    : "";
+
   const procRowsHtml = procs.length
     ? procs
         .map((proc) => {
           const pid = Number(proc.pid);
           const isOrphan = Boolean(proc.is_orphan);
+          const isChildViv = Boolean(proc.is_child_vivado);
           const isExtActive = Boolean(proc.external_active);
           const isPending = ui.pendingKillPid === pid;
           const isKilling = ui.killingPid === pid;
           const clientTag = proc.owner_client ? renderClientPill(proc.owner_client) : "";
           const orphanTag = isOrphan
             ? `<span class="proc-tag" data-tone="orphan">疑似残留</span>`
-            : isExtActive
-              ? `<span class="proc-tag" data-tone="ext">外部运行中</span>`
-              : "";
+            : isChildViv
+              ? `<span class="kind-chip">子任务</span>`
+              : isExtActive
+                ? `<span class="proc-tag" data-tone="ext">外部运行中</span>`
+                : "";
           const assocTag =
             proc.associated_label && proc.associated_label !== proc.owner_client
               ? `<span class="kind-chip proc-assoc" title="${escapeHtml(proc.associated_label)}">${escapeHtml(proc.associated_label)}</span>`
@@ -4139,6 +4215,7 @@ function renderSessionsTab() {
   el.innerHTML = `
     <div class="stack">
       ${sysOverviewHtml}
+      ${concurrencySectionHtml}
 
       <div>
         <div class="group-head">

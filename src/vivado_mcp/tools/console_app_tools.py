@@ -41,6 +41,10 @@ from vivado_mcp.batch_jobs import (
 )
 from vivado_mcp.build_eta import compute_build_eta
 from vivado_mcp.build_pipeline import compute_build_pipeline
+from vivado_mcp.concurrency import (
+    collect_active_vivado_builds,
+    evaluate_vivado_admission,
+)
 from vivado_mcp.config import find_vivado, list_vivado_installations
 from vivado_mcp.console_http import (
     ConsoleHttpServer,
@@ -63,6 +67,7 @@ from vivado_mcp.server import (
 from vivado_mcp.shared_registry import detect_client_source, is_pid_alive
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
+    get_host_commit_memory,
     infer_pids_clients,
     kill_eda_process,
 )
@@ -420,6 +425,8 @@ def _synthesize_external_vivado_jobs(
 
     for proc in system.get("eda_processes") or []:
         if not isinstance(proc, dict) or not proc.get("external_active"):
+            continue
+        if proc.get("is_child_vivado"):
             continue
         pid = int(proc.get("pid") or 0)
         if pid <= 0 or pid in running_pids:
@@ -1464,6 +1471,61 @@ async def collect_console_state(
         _enrich_etas_sync, batch_jobs, remote_runs, run_monitors, inspected_targets
     )
 
+    def _compute_concurrency_sync() -> dict[str, Any]:
+        try:
+            jobs_dir = getattr(app_ctx.batch_jobs, "jobs_dir", None)
+            active_builds = collect_active_vivado_builds(
+                batch_jobs=batch_jobs,
+                remote_runs=remote_runs,
+                sessions=sessions,
+                telemetry=system,
+                jobs_dir=jobs_dir,
+            )
+            commit_mem = get_host_commit_memory()
+            ram_avail_gb = system.get("ram_avail_gb") if isinstance(system, dict) else None
+            commit_avail_gb = (
+                commit_mem.get("commit_avail_gb") if isinstance(commit_mem, dict) else None
+            )
+            cpu_count = int((system or {}).get("cpu_count") or os.cpu_count() or 8)
+            orphan_count = int((system or {}).get("orphan_count") or 0)
+            verdict = evaluate_vivado_admission(
+                active_builds=active_builds,
+                ram_avail_gb=(
+                    float(ram_avail_gb) if isinstance(ram_avail_gb, (int, float)) else None
+                ),
+                commit_avail_gb=(
+                    float(commit_avail_gb) if isinstance(commit_avail_gb, (int, float)) else None
+                ),
+                cpu_count=cpu_count,
+                orphan_count=orphan_count,
+            )
+            return {
+                "verdict": verdict["verdict"],
+                "can_start_other_project": bool(verdict["can_start"]),
+                "recommended_jobs": verdict["recommended_jobs"],
+                "reason": verdict["reason"],
+                "active_count": len(active_builds),
+                "active_projects": [
+                    {
+                        "proj": b.get("proj") or "",
+                        "path_short": b.get("path_short") or "",
+                        "project_root": b.get("project_root") or "",
+                        "mode": b.get("mode") or "",
+                        "client": b.get("client") or "",
+                        "pid": b.get("pid"),
+                        "job_id": b.get("job_id") or "",
+                        "phase": b.get("phase") or "",
+                        "ram_gb": b.get("ram_gb"),
+                    }
+                    for b in active_builds[:8]
+                ],
+                "commit_avail_gb": commit_avail_gb,
+            }
+        except Exception:
+            return {}
+
+    concurrency_state = await asyncio.to_thread(_compute_concurrency_sync)
+
     busy, busy_reason = compute_worker_busy_state(app_ctx)
     local_web = _local_web_info(app_ctx)
     write_worker_proxy_state(
@@ -1493,6 +1555,7 @@ async def collect_console_state(
         "local_web": local_web,
         "backend_status": backend_status,
         "system": system,
+        "concurrency": concurrency_state,
         "server_time": time.time(),
     }
     return _shrink_payload(state), inspected_entry, inspect_error

@@ -782,12 +782,33 @@ def scan_eda_processes(
     """扫描当前主机上的 Vivado / hw_server / xsim 等 EDA 进程并标记归属与疑似残留。"""
     known = known_pids or {}
     parent_map, raw_procs = _raw_eda_process_list()
+    raw_vivado_pids = {
+        int(p["pid"])
+        for p in raw_procs
+        if str(p.get("name") or "").lower() in {"vivado.exe", "vivado"}
+    }
+
+    def _has_vivado_ancestor(target_pid: int) -> bool:
+        cur = parent_map.get(target_pid, 0)
+        seen: set[int] = set()
+        for _ in range(16):
+            if not cur or cur <= 0 or cur in seen:
+                break
+            if cur in raw_vivado_pids:
+                return True
+            seen.add(cur)
+            cur = parent_map.get(cur, 0)
+        return False
+
     results: list[dict[str, Any]] = []
 
     for proc in raw_procs:
         pid = int(proc["pid"])
         name = str(proc["name"])
         name_low = name.lower()
+        is_child_vivado = (
+            name_low in {"vivado.exe", "vivado"} and _has_vivado_ancestor(pid)
+        )
         cmd_hint = str(proc.get("command_hint") or "")
         inferred_client = str(proc.get("inferred_client") or "")
         inferred_client_pid = proc.get("inferred_client_pid")
@@ -890,6 +911,12 @@ def scan_eda_processes(
                 owner_client = "Vivado GUI"
                 associated_label = project_hint or "Vivado GUI"
                 is_orphan = False
+            elif is_child_vivado:
+                # 由活跃父 Vivado (launch_runs synth_1/impl_1) 派生的子进程，不算孤儿
+                external_active = True
+                owner_client = inferred_client or "外部"
+                associated_label = project_hint or "Vivado 子任务"
+                is_orphan = False
             elif proc.get("killable", True):
                 is_orphan = True
                 if not associated_label and project_hint:
@@ -906,6 +933,7 @@ def scan_eda_processes(
                 "owner_client": owner_client,
                 "owner_pid": owner_pid,
                 "is_orphan": is_orphan,
+                "is_child_vivado": is_child_vivado,
                 "external_active": external_active,
                 "mode": mode,
                 "log_path": log_path,

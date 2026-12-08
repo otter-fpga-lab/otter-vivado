@@ -18,6 +18,11 @@ from vivado_mcp.batch_jobs import (
     compact_summary_from_record,
     summarize_build_target,
 )
+from vivado_mcp.concurrency import (
+    collect_active_vivado_builds,
+    evaluate_vivado_admission,
+    extract_tcl_project_access,
+)
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
@@ -154,6 +159,126 @@ def _build_watch_cmd(job_id: str) -> str:
     return f"{py_quoted} -B -m vivado_mcp watch --job {job_id}"
 
 
+async def _evaluate_start_admission(
+    ctx: Context | None,
+    *,
+    tcl_file: str | None = None,
+    tcl_content: str | None = None,
+    cwd: str | None = None,
+    tcl_args: list[str] | None = None,
+    kind: str = "batch_tcl",
+) -> dict[str, Any] | None:
+    """启动 Vivado 前评估同工程冲突与跨工程内存并发安全度（<25ms，出错时静默放行）。"""
+    try:
+        app_ctx = get_app_context(ctx)
+        registry = app_ctx.batch_jobs
+        shared_reg = getattr(app_ctx, "shared_registry", None)
+        from vivado_mcp.shared_registry import detect_client_source
+        from vivado_mcp.tools.console_app_tools import _build_known_eda_pids
+
+        access = await asyncio.to_thread(
+            extract_tcl_project_access,
+            tcl_content or "",
+            tcl_path=tcl_file,
+            cwd=cwd,
+            tcl_args=tcl_args,
+            kind=kind,
+        )
+        sessions: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            sessions = await app_ctx.session_manager.list_sessions(probe_external=False)
+        jobs = await asyncio.to_thread(registry.list_jobs, limit=12)
+        remote_runs = (
+            await asyncio.to_thread(shared_reg.list_remote_runs, exclude_owner_pid=None)
+            if shared_reg is not None
+            else []
+        )
+        known_pids, has_attached_gui = _build_known_eda_pids(
+            sessions, jobs, remote_runs, detect_client_source()
+        )
+        telemetry = await asyncio.to_thread(
+            collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
+        )
+        commit_mem = await asyncio.to_thread(get_host_commit_memory)
+        active_builds = await asyncio.to_thread(
+            collect_active_vivado_builds,
+            batch_jobs=jobs,
+            remote_runs=remote_runs,
+            sessions=sessions,
+            telemetry=telemetry,
+            jobs_dir=registry.jobs_dir,
+        )
+        admission = evaluate_vivado_admission(
+            active_builds=active_builds,
+            ram_avail_gb=telemetry.get("ram_avail_gb"),
+            commit_avail_gb=commit_mem.get("commit_avail_gb"),
+            cpu_count=int(telemetry.get("cpu_count") or 8),
+            orphan_count=int(telemetry.get("orphan_count") or 0),
+            target_project_root=access["project_root"],
+            access_mode=access["access_mode"],
+        )
+        admission["access"] = access
+        admission["ram_avail_gb"] = telemetry.get("ram_avail_gb")
+        admission["commit_avail_gb"] = commit_mem.get("commit_avail_gb")
+        return admission
+    except Exception:
+        return None
+
+
+def _format_admission_block_json(admission: dict[str, Any]) -> str:
+    blocker = admission.get("blocker") or {}
+    payload: dict[str, Any] = {
+        "error": admission.get("reason") or "并发准入检查未通过",
+        "verdict": admission.get("verdict") or "blocked",
+        "can_start": False,
+        "ram_avail_gb": admission.get("ram_avail_gb"),
+        "commit_avail_gb": admission.get("commit_avail_gb"),
+    }
+    if blocker:
+        payload["blocker"] = {
+            "proj": blocker.get("proj") or "",
+            "path": blocker.get("path_short") or blocker.get("project_root") or "",
+            "client": blocker.get("client") or "",
+            "pid": blocker.get("pid"),
+            "job_id": blocker.get("job_id") or "",
+            "phase": blocker.get("phase") or "",
+        }
+        if blocker.get("watch_cmd"):
+            payload["watch_cmd"] = blocker["watch_cmd"]
+            payload["next_action"] = (
+                "请先异步执行 watch_cmd 等待同工程任务完成后再重试；"
+                "若目标是不同工程或只读 .dcp 分析则可直接并行。"
+            )
+    return _json_compact(payload)
+
+
+def _attach_parallel_info(
+    summary: dict[str, Any],
+    admission: dict[str, Any] | None,
+    *,
+    max_bytes: int | None = None,
+) -> None:
+    if not admission:
+        return
+    if admission.get("verdict") != "safe_parallel":
+        return
+    others = [
+        f"{b.get('proj') or 'Vivado'}({b.get('client') or '外部'})"
+        for b in (admission.get("parallel_with") or [])[:2]
+    ]
+    info: dict[str, Any] = {
+        "verdict": "safe_parallel",
+        "rec_jobs": admission.get("recommended_jobs"),
+    }
+    if others:
+        info["others"] = others
+    summary["parallel_info"] = info
+    if max_bytes is not None and len(_json_compact(summary).encode("utf-8")) > max_bytes:
+        info.pop("others", None)
+        if len(_json_compact(summary).encode("utf-8")) > max_bytes:
+            summary.pop("parallel_info", None)
+
+
 @mcp.tool(meta={"ui": {"resourceUri": BUILD_CARD_URI}})
 async def run_batch_tcl(
     tcl_file: str | None = None,
@@ -186,6 +311,17 @@ async def run_batch_tcl(
         )
         wait_limit, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
         registry = _registry(ctx)
+        admission = await _evaluate_start_admission(
+            ctx,
+            tcl_file=tcl_file,
+            tcl_content=tcl_content,
+            cwd=cwd,
+            tcl_args=tcl_args,
+            kind="batch_tcl",
+        )
+        if admission and not admission.get("can_start", True):
+            if admission.get("verdict") == "conflict_same_project" or mem_guard:
+                return _format_admission_block_json(admission)
         job = await registry.start_batch_tcl(
             tcl_file=tcl_file,
             tcl_content=tcl_content,
@@ -232,6 +368,7 @@ async def run_batch_tcl(
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
+        _attach_parallel_info(summary, admission, max_bytes=2000)
         return _json_compact(summary)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
         return _error_json(exc)
@@ -268,6 +405,9 @@ async def run_ooc_synth(
         )
         wait_limit, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
         registry = _registry(ctx)
+        admission = await _evaluate_start_admission(ctx, kind="ooc_synth")
+        if admission and not admission.get("can_start", True) and mem_guard:
+            return _format_admission_block_json(admission)
         job = await registry.start_ooc_synth(
             top=top,
             part=part,
@@ -317,6 +457,7 @@ async def run_ooc_synth(
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
+        _attach_parallel_info(summary, admission, max_bytes=2000)
         return _json_compact(summary)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
         return _error_json(exc)
@@ -480,6 +621,22 @@ async def get_build_summary(
             known_pids,
             has_attached_gui=has_attached_gui,
         )
+        commit_mem = await asyncio.to_thread(get_host_commit_memory)
+        active_builds = await asyncio.to_thread(
+            collect_active_vivado_builds,
+            batch_jobs=jobs,
+            remote_runs=remote_runs,
+            sessions=sessions,
+            telemetry=telemetry,
+            jobs_dir=registry.jobs_dir,
+        )
+        admission = evaluate_vivado_admission(
+            active_builds=active_builds,
+            ram_avail_gb=telemetry.get("ram_avail_gb"),
+            commit_avail_gb=commit_mem.get("commit_avail_gb"),
+            cpu_count=int(telemetry.get("cpu_count") or 8),
+            orphan_count=int(telemetry.get("orphan_count") or 0),
+        )
 
         compact_runs = [
             {
@@ -508,17 +665,40 @@ async def get_build_summary(
             }
             for j in (jobs or [])[:8]
         ]
+        compact_active = [
+            {
+                "proj": b.get("proj") or "",
+                "path": b.get("path_short") or "",
+                "mode": b.get("mode") or "",
+                "client": b.get("client") or "",
+                "pid": b.get("pid"),
+                "job": b.get("job_id") or "",
+            }
+            for b in active_builds[:4]
+        ]
+        ram_info: dict[str, Any] = {
+            "used_gb": telemetry.get("ram_used_gb"),
+            "avail_gb": telemetry.get("ram_avail_gb"),
+            "pct": telemetry.get("ram_pct"),
+        }
+        if commit_mem.get("commit_avail_gb") is not None:
+            ram_info["commit_avail_gb"] = commit_mem.get("commit_avail_gb")
+
         overview: dict[str, Any] = {
-            "ram": {
-                "used_gb": telemetry.get("ram_used_gb"),
-                "avail_gb": telemetry.get("ram_avail_gb"),
-                "pct": telemetry.get("ram_pct"),
-            },
+            "ram": ram_info,
             "vivado": telemetry.get("vivado_count", 0),
             "orphans": telemetry.get("orphan_count", 0),
+            "concurrency": {
+                "verdict": admission["verdict"],
+                "rec_jobs": admission["recommended_jobs"],
+                "other_proj_ok": bool(admission["can_start"]),
+                "same_proj_ok": False,
+            },
             "runs": compact_runs,
             "jobs": compact_jobs,
         }
+        if compact_active:
+            overview["active_projects"] = compact_active
 
         def _bytes(obj: dict[str, Any]) -> int:
             return len(_json_compact(obj).encode("utf-8"))
@@ -528,6 +708,9 @@ async def get_build_summary(
                 overview["jobs"].pop()
             elif overview["runs"]:
                 overview["runs"].pop()
+        if _bytes(overview) >= 1000 and overview.get("active_projects"):
+            while _bytes(overview) >= 1000 and len(overview["active_projects"]) > 1:
+                overview["active_projects"].pop()
         return _json_compact(overview)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
         return _error_json(exc)
