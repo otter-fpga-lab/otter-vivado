@@ -44,8 +44,10 @@ from vivado_mcp.build_pipeline import compute_build_pipeline
 from vivado_mcp.config import find_vivado, list_vivado_installations
 from vivado_mcp.console_http import (
     ConsoleHttpServer,
+    is_standalone_console_mode,
     preferred_console_port,
     probe_existing_console_hub,
+    spawn_standalone_console_hub,
 )
 from vivado_mcp.mcp_proxy import (
     get_backend_reload_status,
@@ -610,6 +612,7 @@ def _sanitize_debug_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
 
 def _local_web_info(app_ctx: AppContext) -> dict[str, Any]:
     pref = preferred_console_port()
+    standalone = is_standalone_console_mode()
     srv = getattr(app_ctx, "console_http", None)
     url = getattr(srv, "url", "") if srv is not None else ""
     if isinstance(url, str) and url.startswith("http://127.0.0.1:"):
@@ -620,6 +623,7 @@ def _local_web_info(app_ctx: AppContext) -> dict[str, Any]:
             "host_port": host_port,
             "preferred_port": pref,
             "shared_hub": False,
+            "standalone": standalone,
         }
     shared_url = getattr(app_ctx, "console_shared_url", "")
     if isinstance(shared_url, str) and shared_url.startswith("http://127.0.0.1:"):
@@ -629,6 +633,7 @@ def _local_web_info(app_ctx: AppContext) -> dict[str, Any]:
             "host_port": urlsplit(shared_url).netloc,
             "preferred_port": pref,
             "shared_hub": True,
+            "standalone": True,
         }
     return {
         "running": False,
@@ -636,6 +641,7 @@ def _local_web_info(app_ctx: AppContext) -> dict[str, Any]:
         "host_port": "",
         "preferred_port": pref,
         "shared_hub": False,
+        "standalone": standalone,
     }
 
 
@@ -646,7 +652,7 @@ async def ensure_console_http(
     job_id: str | None = None,
     inspected_path: str | None = None,
 ) -> dict[str, Any]:
-    """确保轻量级本机回环控制台 HTTP 服务已启动（优先复用/绑定首选 18765 端口）。"""
+    """确保轻量级本机回环控制台 HTTP 服务已启动（优先复用或拉起独立常驻 18765 控制台）。"""
     loop = asyncio.get_running_loop()
     if app_ctx.console_http is not None and getattr(app_ctx.console_http, "is_running", False):
         app_ctx.console_http.set_loop(loop)
@@ -662,25 +668,41 @@ async def ensure_console_http(
             app_ctx.console_shared_url = existing
             url = existing
         else:
-            app_ctx.console_shared_url = ""
-            if app_ctx.console_http is None:
-                app_ctx.console_http = ConsoleHttpServer(app_ctx, loop=loop, port=pref)
+            spawned: str | None = None
+            allow_standalone_spawn = (
+                pref > 0
+                and not is_standalone_console_mode()
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+                and os.environ.get("OTTER_CONSOLE_IN_PROCESS", "").strip().lower()
+                not in {"1", "true", "yes"}
+            )
+            if allow_standalone_spawn:
+                spawned = await asyncio.to_thread(
+                    spawn_standalone_console_hub, pref, wait_ready_sec=3.0
+                )
+            if spawned:
+                app_ctx.console_shared_url = spawned
+                url = spawned
             else:
-                app_ctx.console_http.set_loop(loop)
-            try:
-                url = await asyncio.to_thread(app_ctx.console_http.start)
-            except OSError:
-                if pref == 0:
-                    raise
-                recheck = await asyncio.to_thread(probe_existing_console_hub, pref)
-                if recheck:
-                    app_ctx.console_http = None
-                    app_ctx.console_shared_url = recheck
-                    url = recheck
+                app_ctx.console_shared_url = ""
+                if app_ctx.console_http is None:
+                    app_ctx.console_http = ConsoleHttpServer(app_ctx, loop=loop, port=pref)
                 else:
-                    fallback_srv = ConsoleHttpServer(app_ctx, loop=loop, port=0)
-                    app_ctx.console_http = fallback_srv
-                    url = await asyncio.to_thread(fallback_srv.start)
+                    app_ctx.console_http.set_loop(loop)
+                try:
+                    url = await asyncio.to_thread(app_ctx.console_http.start)
+                except OSError:
+                    if pref == 0:
+                        raise
+                    recheck = await asyncio.to_thread(probe_existing_console_hub, pref)
+                    if recheck:
+                        app_ctx.console_http = None
+                        app_ctx.console_shared_url = recheck
+                        url = recheck
+                    else:
+                        fallback_srv = ConsoleHttpServer(app_ctx, loop=loop, port=0)
+                        app_ctx.console_http = fallback_srv
+                        url = await asyncio.to_thread(fallback_srv.start)
 
     if app_ctx.console_http is not None and (job_id or inspected_path):
         app_ctx.console_http.set_selection(
@@ -1430,6 +1452,9 @@ async def collect_console_state(
         ),
     )
     backend_status = get_backend_reload_status(busy=busy, busy_reason=busy_reason)
+    if is_standalone_console_mode():
+        backend_status["standalone"] = True
+        backend_status["can_reload_now"] = not busy
 
     state: dict[str, Any] = {
         "client": local_client,
@@ -1619,6 +1644,21 @@ def _allowed_folder_roots(app_ctx: AppContext) -> list[Path]:
             proj_stem = root.name[:-5]
             if (root.parent / f"{proj_stem}.xpr").is_file():
                 _push(root.parent)
+    # Explicitly allow known project root directories (parent of .xpr)
+    for job in app_ctx.batch_jobs.list_jobs(limit=30):
+        xp = str(job.get("xpr_path") or "").strip()
+        if xp:
+            _push(Path(xp).parent)
+    for insp in app_ctx.batch_jobs.list_inspected():
+        xp = str(insp.get("xpr_path") or "").strip()
+        if xp:
+            _push(Path(xp).parent)
+    if shared_reg is not None:
+        with contextlib.suppress(Exception):
+            for rr in shared_reg.list_remote_runs(exclude_owner_pid=None):
+                xp = str(rr.get("xpr_path") or "").strip()
+                if xp:
+                    _push(Path(xp).parent)
     for ext_r in _get_external_allowed_roots():
         _push(ext_r)
     return expanded
@@ -1786,7 +1826,7 @@ def _open_guarded_folder(app_ctx: AppContext, target_path: str) -> dict[str, Any
         if is_file:
             subprocess.Popen(["explorer", f"/select,{resolved}"])
         else:
-            os.startfile(str(resolved))
+            subprocess.Popen(["explorer", str(resolved)])
     elif sys.platform == "darwin":
         cmd = ["open", "-R", str(resolved)] if is_file else ["open", str(resolved)]
         subprocess.Popen(cmd)
@@ -1816,6 +1856,7 @@ async def execute_console_action(
         "cancel_job",
         "clear_finished",
         "kill_process",
+        "kill_all_orphans",
         "cleanup_stale_registry",
     }:
         invalidate_console_caches()
@@ -1914,6 +1955,61 @@ async def execute_console_action(
             "state": state,
         }
 
+    if act == "kill_all_orphans":
+        sessions = []
+        with contextlib.suppress(Exception):
+            sessions = await app_ctx.session_manager.list_sessions(probe_external=False)
+        batch_jobs = await asyncio.to_thread(app_ctx.batch_jobs.list_jobs, limit=30)
+        shared_reg = getattr(app_ctx, "shared_registry", None)
+        remote_runs = (
+            await asyncio.to_thread(shared_reg.list_remote_runs, os.getpid())
+            if shared_reg is not None
+            else []
+        )
+        known_pids, has_attached_gui = _build_known_eda_pids(
+            sessions, batch_jobs, remote_runs, detect_client_source()
+        )
+        fresh_tel = await asyncio.to_thread(
+            collect_system_telemetry, known_pids, has_attached_gui=has_attached_gui
+        )
+        orphans = [
+            p
+            for p in (fresh_tel.get("eda_processes") or [])
+            if isinstance(p, dict) and p.get("is_orphan") and p.get("killable") is not False
+        ]
+        killed_list: list[dict[str, Any]] = []
+        failed_list: list[dict[str, Any]] = []
+        reclaimed_mb = 0.0
+        for proc in orphans:
+            p_pid = int(proc.get("pid") or 0)
+            if p_pid <= 0:
+                continue
+            try:
+                res = await asyncio.to_thread(kill_eda_process, p_pid)
+                killed_list.append(res)
+                reclaimed_mb += float(proc.get("rss_mb") or 0.0)
+            except Exception as exc:
+                failed_list.append({"pid": p_pid, "name": proc.get("name", ""), "error": str(exc)})
+        invalidate_console_caches()
+        state, _, _ = await collect_console_state(app_ctx)
+        if killed_list:
+            msg = (
+                f"已清理 {len(killed_list)} 个残留进程"
+                + (f"（释放约 {round(reclaimed_mb)} MB 内存）" if reclaimed_mb >= 1.0 else "")
+                + (f"，{len(failed_list)} 个失败" if failed_list else "")
+            )
+        else:
+            msg = "当前没有需要清理的残留 EDA 进程"
+        return msg, {
+            "action": act,
+            "ok": not failed_list,
+            "killed": killed_list,
+            "failed": failed_list,
+            "reclaimed_mb": round(reclaimed_mb, 1),
+            "message": msg,
+            "state": state,
+        }
+
     if act == "cleanup_stale_registry":
         shared_reg = getattr(app_ctx, "shared_registry", None)
         removed = (
@@ -1931,6 +2027,42 @@ async def execute_console_action(
 
     if act == "reload_backend":
         busy, busy_reason = compute_worker_busy_state(app_ctx)
+        if is_standalone_console_mode():
+            if busy and not force:
+                return f"活跃任务中暂缓重启：{busy_reason}", {
+                    "action": act,
+                    "requested": False,
+                    "deferred": True,
+                    "standalone": True,
+                    "busy": True,
+                    "busy_reason": busy_reason,
+                    "message": f"当前存在活跃任务（{busy_reason}），暂缓重启独立控制台。",
+                }
+            srv = getattr(app_ctx, "console_http", None)
+            cur_port = preferred_console_port()
+            if srv is not None and getattr(srv, "url", ""):
+                p_val = urlsplit(srv.url).port
+                if isinstance(p_val, int) and p_val > 0:
+                    cur_port = p_val
+            spawn_standalone_console_hub(cur_port, wait_port=True, wait_ready_sec=0.0)
+
+            def _exit_soon() -> None:
+                with contextlib.suppress(Exception):
+                    if srv is not None:
+                        srv.close()
+                os._exit(0)
+
+            timer = threading.Timer(0.35, _exit_soon)
+            timer.daemon = True
+            timer.start()
+            msg = "独立常驻控制台正在重启以加载新版代码，页面将在 1~2 秒内自动恢复连接。"
+            return msg, {
+                "action": act,
+                "requested": True,
+                "standalone": True,
+                "busy": False,
+                "message": msg,
+            }
         res = request_backend_reload(
             busy=busy, busy_reason=busy_reason, force=bool(force)
         )

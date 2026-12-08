@@ -222,7 +222,11 @@ const ui = {
   pendingKillPid: null,
   pendingKillTimer: null,
   killingPid: null,
+  pendingCleanOrphans: false,
+  pendingCleanOrphansTimer: null,
+  cleaningOrphans: false,
   cleaningRegistry: false,
+  activityShowAll: false,
   hierCache: {}, // path or "dcp:<path>" -> { loading, error, path, name, hier }
   hierView: "tree", // "tree" | "flat"
   hierSort: "lut", // "lut" | "ff" | "bram" | "uram" | "dsp"
@@ -1332,18 +1336,23 @@ function renderBackendReloadPill() {
     btn.hidden = true;
     return;
   }
+  const canSelfRestart = Boolean(bs.proxy_managed || bs.standalone);
   btn.hidden = false;
-  btn.disabled = Boolean(bs.busy || !bs.proxy_managed);
+  btn.disabled = Boolean(bs.busy || !canSelfRestart);
   btn.textContent = bs.busy
     ? "待空闲重载"
-    : bs.proxy_managed
-      ? "后端已更新 · 重载"
-      : "已更新 · 需刷新MCP";
+    : bs.standalone
+      ? "新版可用 · 重启控制台"
+      : bs.proxy_managed
+        ? "后端已更新 · 重载"
+        : "已更新 · 需刷新MCP";
   btn.title = bs.busy
-    ? `活跃任务中暂缓重载：${bs.busy_reason || ""}`
-    : bs.proxy_managed
-      ? "点击无感热重载 Python 后端（无需重启宿主）"
-      : "当前直连模式，刷新一次客户端 MCP 后即可免重启热重载";
+    ? `活跃任务中暂缓重启：${bs.busy_reason || ""}`
+    : bs.standalone
+      ? "点击平滑重启独立常驻控制台并加载新版代码（不影响任何 AI 客户端）"
+      : bs.proxy_managed
+        ? "点击无感热重载 Python 后端（无需重启宿主）"
+        : "当前直连模式，刷新一次客户端 MCP 后即可免重启热重载";
 }
 
 function renderClientFilters(items) {
@@ -1427,6 +1436,47 @@ function renderSystemStatusBar(installsCount, sessionsCount) {
       orphanBtn.hidden = true;
     }
   }
+  renderOrphanAlertBar();
+}
+
+function getOrphanSummary() {
+  const procs = ui.state?.system?.eda_processes || [];
+  const orphans = procs.filter((p) => p && p.is_orphan && p.killable !== false);
+  const ramMb = orphans.reduce((acc, p) => acc + (Number(p.rss_mb) || 0), 0);
+  return { count: orphans.length, ramMb, orphans };
+}
+
+function renderOrphanAlertBar() {
+  const bar = byId("orphan-alert-bar");
+  if (!bar) return;
+  const { count, ramMb } = getOrphanSummary();
+  if (count <= 0) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const ramTxt = ramMb >= 1024 ? `${(ramMb / 1024).toFixed(1)} GB` : `${Math.round(ramMb)} MB`;
+  const btnLbl = ui.cleaningOrphans
+    ? "正在清理…"
+    : ui.pendingCleanOrphans
+      ? `确认清理这 ${count} 个残留?`
+      : "一键清理全部残留";
+  bar.hidden = false;
+  bar.innerHTML = `
+    <div class="orphan-alert-left">
+      <span class="led led-warn"></span>
+      <span>检测到 <strong>${count}</strong> 个后台疑似残留 Vivado / EDA 进程${ramMb >= 1 ? `（共占约 <strong class="mono">${escapeHtml(ramTxt)}</strong> 内存，长期堆积会拖慢系统）` : ""}</span>
+    </div>
+    <div class="orphan-alert-acts">
+      <button type="button" class="btn sm" id="btn-orphan-bar-view">查看明细</button>
+      <button type="button" class="btn sm destructive${ui.pendingCleanOrphans || ui.cleaningOrphans ? " confirming" : ""}" id="btn-orphan-bar-clean"${ui.cleaningOrphans ? " disabled" : ""}>${escapeHtml(btnLbl)}</button>
+    </div>
+  `;
+  byId("btn-orphan-bar-view")?.addEventListener("click", () => {
+    ui.activeTab = "sessions";
+    renderAll();
+  });
+  byId("btn-orphan-bar-clean")?.addEventListener("click", handleKillAllOrphansClick);
 }
 
 function getLocalWebInfo() {
@@ -1450,11 +1500,17 @@ function getLocalWebInfo() {
     }
   }
   const running = Boolean(url && (lw ? lw.running !== false : true));
+  const standalone = Boolean(lw?.standalone || ui.state?.backend_status?.standalone);
+  const sb = byId("sb-transport");
+  if (sb && ui.transportMode === "http") {
+    sb.textContent = standalone ? "独立常驻 Web" : "Local Web";
+  }
   return {
     running,
     url: running ? url : "",
     hostPort: running ? hostPort : "",
     sharedHub: Boolean(lw?.shared_hub),
+    standalone,
     preferredPort: lw?.preferred_port || null,
     error: lw?.error || "",
   };
@@ -1981,6 +2037,7 @@ function renderPaneBar(item) {
     (item.xprPath ? parentDirOf(item.xprPath) : "") ||
     item.outputDir ||
     "";
+  const openDirLabel = item.xprPath || item._projectGroup?.projectContext?.project_root ? "打开工程目录" : "打开输出目录";
   const copyTarget = item.xprPath || item.outputDir || item.logPath || item.targetPath || "";
   const isMcp = ui.transportMode === "mcp";
   const canSendMsg = isMcp && Boolean(ui.hostCaps?.message);
@@ -1990,11 +2047,11 @@ function renderPaneBar(item) {
     const extKillPending = canKillExt && ui.pendingKillPid === item.pid;
     const extKilling = canKillExt && ui.killingPid === item.pid;
     actsEl.innerHTML = `
-      ${canCancel ? `<button type="button" class="btn destructive" id="hero-cancel-btn">取消任务</button>` : ""}
+      ${canCancel ? `<button type="button" class="btn destructive" id="hero-cancel-btn">中止任务</button>` : ""}
       ${canKillExt ? `<button type="button" class="btn destructive${extKillPending || extKilling ? " confirming" : ""}" id="hero-kill-ext-btn"${extKilling ? " disabled" : ""}>${extKilling ? "终止中…" : extKillPending ? "确认终止?" : "终止进程"}</button>` : ""}
       ${canRemove ? `<button type="button" class="btn" id="hero-remove-btn">移除</button>` : ""}
-      ${openDirTarget ? `<button type="button" class="btn" id="hero-open-dir-btn">打开目录</button>` : ""}
-      ${copyTarget ? `<button type="button" class="btn" id="hero-copy-btn">复制路径</button>` : ""}
+      ${openDirTarget ? `<button type="button" class="btn" id="hero-open-dir-btn" title="${escapeHtml(`在资源管理器打开：${openDirTarget}`)}">${escapeHtml(openDirLabel)}</button>` : ""}
+      ${copyTarget ? `<button type="button" class="btn" id="hero-copy-btn" title="${escapeHtml(`复制路径：${copyTarget}`)}">复制路径</button>` : ""}
       ${canUpdateCtx ? `<button type="button" class="btn" id="hero-ctx-btn" title="附加上下文给下次对话">附加上下文</button>` : ""}
       ${canSendMsg ? `<button type="button" class="btn primary" id="hero-ask-btn">发到对话</button>` : ""}
     `;
@@ -2244,9 +2301,10 @@ function renderPipelineSection(item) {
     ? `<div class="pipe-stepper" aria-label="Vivado 构建流程">${stages
         .map((st, idx) => {
           const s = st.state || "not_run";
+          const notPlanned = st.planned === false && s === "not_run";
           const dot = s === "done" ? "✓" : s === "failed" ? "✕" : s === "active" ? "●" : s === "pending" ? String(idx + 1) : "—";
           return `
-            <div class="pipe-node" data-state="${escapeHtml(s)}" title="${escapeHtml(`${st.label}: ${st.detail || s}`)}">
+            <div class="pipe-node" data-state="${escapeHtml(s)}"${notPlanned ? ' data-planned="false"' : ""} title="${escapeHtml(`${st.label}: ${st.detail || s}`)}">
               <span class="pipe-dot" aria-hidden="true">${dot}</span>
               <span class="pipe-node-lbl">${escapeHtml(st.label)}</span>
               <span class="pipe-node-det mono">${escapeHtml(st.detail || "")}</span>
@@ -2329,11 +2387,21 @@ function renderPipelineSection(item) {
       </details>`;
   }
 
+  const intentLabel = pipe.intent?.target_label || "";
+  const etaRemTxt =
+    isRunning &&
+    item.eta?.has_history &&
+    !item.eta?.overrun &&
+    typeof item.eta?.remaining_min_sec === "number" &&
+    typeof item.eta?.remaining_max_sec === "number"
+      ? `预计剩余 ${fmtRange(item.eta.remaining_min_sec, item.eta.remaining_max_sec)}`
+      : "";
+
   return `
     <div>
       <div class="group-head">
         <span>构建流程 · Vivado Flow</span>
-        <span class="group-head-sub">${escapeHtml(item.project || item.top || "")}</span>
+        <span class="group-head-sub">${escapeHtml(intentLabel ? `原计划目标：${intentLabel}` : item.project || item.top || "")}</span>
       </div>
       <div class="group">
         <div class="pipe-card">
@@ -2344,7 +2412,8 @@ function renderPipelineSection(item) {
             </div>
             <div class="pipe-head-right mono">
               ${pctBadge}
-              <span>构建耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>
+              ${etaRemTxt ? `<span class="eta-badge">${escapeHtml(etaRemTxt)}</span>` : ""}
+              <span>耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>
             </div>
           </div>
           ${stepperHtml}
@@ -2352,6 +2421,154 @@ function renderPipelineSection(item) {
           ${probHtml}
           ${runsHtml}
         </div>
+      </div>
+    </div>`;
+}
+
+function renderLiveAgentCard(item) {
+  if (statusBucket(item.status) !== "running") return "";
+  const pipe = item.pipeline || {};
+  const eta = item.eta || {};
+  const who = item.clientSource || (item.isExternal ? "外部命令行" : "智能体");
+  const script = item.scriptLabel || basename(item.tclPath) || "Vivado 批处理";
+  const plan = pipe.intent?.target_label || "正在执行构建脚本";
+  const curStage = pipe.headline || item.currentPhase || "正在运行…";
+  const subPhase = pipe.active_subphase || pipe.detail || item.currentPhase || "";
+  const elTxt = item.buildElapsedText || item.elapsedText || "—";
+  let remTxt = "首次或估算中";
+  if (eta.has_history && !eta.overrun && typeof eta.remaining_min_sec === "number" && typeof eta.remaining_max_sec === "number") {
+    remTxt = `约 ${fmtRange(eta.remaining_min_sec, eta.remaining_max_sec)}`;
+  } else if (eta.has_history && eta.overrun) {
+    remTxt = `超出历史基准 +${fmtEtaDur(eta.overrun_sec || 0)}`;
+  } else if (typeof pipe.progress_pct === "number") {
+    remTxt = `进度 ~${Math.round(pipe.progress_pct)}%`;
+  }
+  const tailLines = (item.logTail || []).slice(-4);
+  const tailHtml = tailLines.length
+    ? `<div class="live-tail-box mono">${tailLines.map((l) => `<div class="live-tail-ln">${escapeHtml(l.text || "")}</div>`).join("")}</div>`
+    : "";
+  const canCancel = item.category === "batch_job" && !item.isExternal && item.jobId;
+  const canKillExt = Boolean(item.isExternal && typeof item.pid === "number" && item.pid > 0);
+  const stopBtn = canCancel
+    ? `<button type="button" class="btn sm destructive" data-live-cancel="${escapeHtml(item.jobId)}">中止本次任务</button>`
+    : canKillExt
+      ? `<button type="button" class="btn sm destructive" data-live-kill="${escapeHtml(item.pid)}">终止 Vivado 进程</button>`
+      : "";
+
+  return `
+    <div class="live-agent-card">
+      <div class="live-agent-top">
+        <div class="live-agent-title">
+          <span class="led led-running"></span>
+          <span><strong>${escapeHtml(who)}</strong> 正在操控 Vivado 执行 <code class="mono">${escapeHtml(script)}</code></span>
+          ${item.vivadoPid ? `<span class="kind-chip mono">PID ${escapeHtml(item.vivadoPid)}</span>` : ""}
+        </div>
+        <div class="live-agent-acts">
+          ${item.logPath ? `<button type="button" class="btn sm" data-open-log="${escapeHtml(item.logPath)}">看完整日志</button>` : ""}
+          ${stopBtn}
+        </div>
+      </div>
+      <div class="live-agent-grid">
+        <div class="live-kv"><span class="live-k">原计划目标</span><span class="live-v">${escapeHtml(plan)}</span></div>
+        <div class="live-kv"><span class="live-k">当前编译到</span><span class="live-v">${escapeHtml(curStage)}${subPhase && subPhase !== curStage ? ` · <span class="mono muted">${escapeHtml(subPhase)}</span>` : ""}</span></div>
+        <div class="live-kv"><span class="live-k">已耗时 / 预计还需</span><span class="live-v mono">${escapeHtml(elTxt)} / ${escapeHtml(remTxt)}</span></div>
+      </div>
+      ${tailHtml}
+    </div>`;
+}
+
+function renderResultVerdictStrip(item) {
+  const bucket = statusBucket(item.status);
+  const pipe = item.pipeline || {};
+  const t = item.timing || {};
+  const u = item.utilization || {};
+  const d = item.diagnostics || {};
+  const arts = item._projectGroup?.projectContext?.artifacts || [];
+
+  // 1. Execution verdict + planned target
+  const planLbl = pipe.intent?.target_label || "";
+  let execTitle = STATUS_LABELS[item.status] || item.status || "未知";
+  let execTone = "na";
+  if (bucket === "running") {
+    execTitle = pipe.headline || "编译进行中";
+    execTone = "running";
+  } else if (bucket === "failed") {
+    execTitle = pipe.problem?.summary || "构建失败";
+    execTone = "fail";
+  } else if (bucket === "completed") {
+    execTitle = pipe.headline || "执行完成";
+    execTone = "ok";
+  }
+  const execSub = planLbl ? `原计划：${planLbl}` : (item.scriptLabel || "Vivado 任务");
+
+  // 2. Timing verdict
+  const timingOk = t.parse_status === "ok" && typeof t.wns === "number";
+  let tTitle = "暂无时序报告";
+  let tSub = "未产出 timing_summary";
+  let tTone = "na";
+  if (timingOk) {
+    tTone = t.met ? "ok" : "fail";
+    tTitle = t.met ? `收敛 MET · ${fmtSlack(t.wns)} ns` : `违例 · WNS ${fmtSlack(t.wns)} ns`;
+    tSub =
+      typeof t.whs === "number"
+        ? `Hold WHS ${fmtSlack(t.whs)} ns${typeof t.failing_endpoints === "number" && t.failing_endpoints > 0 ? ` · 失败端点 ${t.failing_endpoints}` : ""}`
+        : `阶段 ${t.stage || "unknown"}`;
+  }
+
+  // 3. Resource pressure
+  const uParts = [];
+  let maxPct = -1;
+  for (const [k, lbl] of [
+    ["lut", "LUT"],
+    ["ff", "FF"],
+    ["bram", "BRAM"],
+    ["dsp", "DSP"],
+  ]) {
+    if (u[k] && typeof u[k].pct === "number") {
+      uParts.push(`${lbl} ${u[k].pct.toFixed(1)}%`);
+      if (u[k].pct > maxPct) maxPct = u[k].pct;
+    }
+  }
+  const uTone = maxPct >= 85 ? "fail" : maxPct >= 70 ? "warn" : maxPct >= 0 ? "ok" : "na";
+  const uTitle = uParts.length ? uParts.slice(0, 2).join(" · ") : "暂无资源数据";
+  const uSub = uParts.length > 2 ? uParts.slice(2).join(" · ") : (uParts.length ? "整片占用正常" : "综合完成后自动显示");
+
+  // 4. Errors + Deliverables
+  const errs = Number(d.errors || 0);
+  const cws = Number(d.critical_warnings || 0);
+  const freshBit = arts.find((a) => (a.kind === "bit" || a.kind === "pdi") && !a.stale);
+  const anyBit = arts.find((a) => a.kind === "bit" || a.kind === "pdi");
+  const dTone = errs > 0 ? "fail" : cws > 0 ? "warn" : freshBit ? "ok" : "na";
+  const dTitle = errs > 0 ? `${errs} 错误 · ${cws} 严重告警` : `0 错误 · ${cws} 严重告警`;
+  const dSub = freshBit
+    ? `产物就绪：${freshBit.name}`
+    : anyBit
+      ? `旧产物：${anyBit.name} (早于最新实现)`
+      : arts.length
+        ? `产物 ${arts.length} 项`
+        : "暂未发现 .bit / .xsa";
+
+  return `
+    <div class="verdict-strip" aria-label="本次结果结论速览">
+      <div class="verdict-card" data-tone="${execTone}">
+        <span class="verdict-k">执行结果</span>
+        <span class="verdict-v" title="${escapeHtml(execTitle)}">${escapeHtml(execTitle)}</span>
+        <span class="verdict-sub" title="${escapeHtml(execSub)}">${escapeHtml(execSub)}</span>
+      </div>
+      <div class="verdict-card" data-tone="${tTone}">
+        <span class="verdict-k">时序判定</span>
+        <span class="verdict-v mono">${escapeHtml(tTitle)}</span>
+        <span class="verdict-sub mono">${escapeHtml(tSub)}</span>
+      </div>
+      <div class="verdict-card" data-tone="${uTone}">
+        <span class="verdict-k">整片资源</span>
+        <span class="verdict-v mono">${escapeHtml(uTitle)}</span>
+        <span class="verdict-sub mono">${escapeHtml(uSub)}</span>
+      </div>
+      <div class="verdict-card" data-tone="${dTone}">
+        <span class="verdict-k">告警与交付</span>
+        <span class="verdict-v">${escapeHtml(dTitle)}</span>
+        <span class="verdict-sub" title="${escapeHtml(dSub)}">${escapeHtml(dSub)}</span>
       </div>
     </div>`;
 }
@@ -2378,11 +2595,12 @@ function renderNameplate(item) {
   }
   if (item.top) chips.push(`<span class="np-pill mono">顶层 ${escapeHtml(item.top)}</span>`);
   if (item.buildElapsedText && item.buildElapsedText !== "—") {
-    chips.push(`<span class="np-pill mono">构建 ${escapeHtml(item.buildElapsedText)}</span>`);
+    chips.push(`<span class="np-pill mono">耗时 ${escapeHtml(item.buildElapsedText)}</span>`);
   }
-  if (typeof item.sessionUptimeSec === "number" && item.sessionUptimeSec > 0) {
+  const liveGui = item._projectGroup?.liveSession;
+  if (liveGui && liveGui.alive) {
     chips.push(
-      `<span class="np-pill mono" data-tone="subtle" title="Vivado GUI 窗口持续打开时长（非单次编译耗时）">GUI 会话 ${escapeHtml(fmtUptime(item.sessionUptimeSec))}</span>`
+      `<button type="button" class="np-pill np-gui-live" data-select-run="${escapeHtml(liveGui.uid)}" title="当前已连接到本机运行中的 Vivado GUI（端口 ${escapeHtml(liveGui.port || "—")}），点击查看 GUI 实时状态"><span class="led led-ok"></span>GUI 已连接${liveGui.port ? ` :${escapeHtml(liveGui.port)}` : ""}</button>`
     );
   }
 
@@ -2413,11 +2631,10 @@ function renderProjectHistorySection(item) {
   if (!pg) return "";
   const fullBuilds = pg.fullBuilds || [];
   const auxScripts = pg.auxScripts || [];
-  const liveSess = pg.liveSession || null;
-  const totalEntries = fullBuilds.length + auxScripts.length + (liveSess ? 1 : 0);
-  if (totalEntries <= 1) return "";
+  const allRuns = [...fullBuilds, ...auxScripts].sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  if (allRuns.length <= 1) return "";
 
-  // WNS convergence trend (chronological oldest -> newest across fullBuilds with valid WNS)
+  // WNS convergence trend (chronological oldest -> newest across builds with valid WNS)
   const timedBuilds = [...fullBuilds]
     .filter((b) => b.timing?.parse_status === "ok" && typeof b.timing.wns === "number")
     .reverse()
@@ -2434,7 +2651,6 @@ function renderProjectHistorySection(item) {
       })
       .join("");
 
-    // Delta vs previous timed build relative to current (or latest)
     const curIdx = timedBuilds.findIndex((b) => b.uid === item._activeRunUid);
     const refIdx = curIdx >= 1 ? curIdx : timedBuilds.length - 1;
     const curB = timedBuilds[refIdx];
@@ -2462,63 +2678,69 @@ function renderProjectHistorySection(item) {
       }
     }
     trendHtml = `
-      <div class="trend-row">
-        <div class="trend-chain" aria-label="时序收敛轨迹"><span class="muted">收敛轨迹</span>${chainHtml}</div>
+      <div class="trend-row" title="历次完整实现的 WNS 时序裕量对比：负值表示时序违例，正值表示时序收敛">
+        <div class="trend-chain" aria-label="历次编译 WNS 时序变化"><span class="muted">历次 WNS 变化</span>${chainHtml}</div>
         ${deltas.length ? `<div class="delta-strip">${deltas.join("")}</div>` : ""}
       </div>`;
   }
 
-  const runBtns = fullBuilds.slice(0, 8).map((b) => {
-    const active = b.uid === item._activeRunUid ? "true" : "false";
-    const led = ledClass(b.status, b.timing);
-    const hasWns = b.timing?.parse_status === "ok" && typeof b.timing.wns === "number";
-    const wnsSpan = hasWns
-      ? `<span class="run-pill-wns" data-met="${b.timing.met ? "true" : "false"}">${escapeHtml(fmtSlack(b.timing.wns))}</span>`
-      : `<span class="muted">${escapeHtml(STATUS_LABELS[b.status] || b.status)}</span>`;
-    return `<button type="button" class="run-pill" data-select-run="${escapeHtml(b.uid)}" data-active="${active}" title="${escapeHtml(`${b.scriptLabel} · ${b.jobId || ""}`)}"><span class="led ${led}"></span><span class="mono">${escapeHtml(fmtTime(b.startedAt))}</span>${wnsSpan}<span class="muted mono">${escapeHtml(b.elapsedText)}</span></button>`;
-  });
+  const visibleRuns = ui.activityShowAll ? allRuns.slice(0, 20) : allRuns.slice(0, 6);
+  const rowsHtml = visibleRuns
+    .map((b) => {
+      const active = b.uid === item._activeRunUid ? "true" : "false";
+      const led = ledClass(b.status, b.timing);
+      const hasWns = b.timing?.parse_status === "ok" && typeof b.timing.wns === "number";
+      const planText =
+        b.pipeline?.intent?.target_label ||
+        (b.jobRole === "aux_script" ? "工程 / BD / 辅助脚本" : "Vivado 构建脚本");
+      const resultText =
+        statusBucket(b.status) === "running"
+          ? b.pipeline?.headline || "运行中"
+          : statusBucket(b.status) === "failed"
+            ? b.pipeline?.problem?.summary || "执行失败"
+            : hasWns
+              ? `${b.timing.met ? "通过" : "违例"} ${fmtSlack(b.timing.wns)} ns`
+              : b.pipeline?.headline?.replace(/^已完成：/, "完成 · ") || STATUS_LABELS[b.status] || "完成";
+      const resTone =
+        statusBucket(b.status) === "running"
+          ? "running"
+          : statusBucket(b.status) === "failed"
+            ? "fail"
+            : hasWns
+              ? b.timing.met
+                ? "ok"
+                : "warn"
+              : "ok";
+      const clientBadge = b.clientSource ? renderClientPill(b.clientSource) : "";
+      return `
+        <button type="button" class="act-row" data-select-run="${escapeHtml(b.uid)}" data-active="${active}" title="${escapeHtml(`${b.scriptLabel} · 原计划：${planText} · 点击切换查看该次执行详情`)}">
+          <span class="led ${led}"></span>
+          <span class="mono act-time">${escapeHtml(fmtTime(b.startedAt))}</span>
+          ${clientBadge}
+          <span class="mono act-script">${escapeHtml(b.scriptLabel || "script.tcl")}</span>
+          <span class="act-plan">计划：${escapeHtml(planText)}</span>
+          <span class="act-res mono" data-tone="${resTone}">${escapeHtml(resultText)}</span>
+          <span class="muted mono act-dur">${escapeHtml(b.elapsedText)}</span>
+        </button>`;
+    })
+    .join("");
 
-  if (liveSess) {
-    const active = liveSess.uid === item._activeRunUid ? "true" : "false";
-    const hasWns =
-      liveSess.timing?.parse_status === "ok" && typeof liveSess.timing.wns === "number";
-    const wnsSpan = hasWns
-      ? `<span class="run-pill-wns" data-met="${liveSess.timing.met ? "true" : "false"}">${escapeHtml(fmtSlack(liveSess.timing.wns))}</span>`
+  const moreBtn =
+    allRuns.length > 6
+      ? `<button type="button" class="ug-link-btn act-more-btn" id="btn-toggle-all-activity">${ui.activityShowAll ? "收起到最近 6 条" : `展开全部 ${Math.min(allRuns.length, 20)} 条操作记录`}</button>`
       : "";
-    const tip = liveSess.alive
-      ? "实时同步已挂载的 Vivado GUI 工程数据（时序、整片/按模块资源、告警与交付产物）"
-      : "上次 Vivado GUI 会话已关闭；点击可查看该工程 .runs 最新落盘时序、资源与检查点快照";
-    runBtns.push(
-      `<button type="button" class="run-pill" data-select-run="${escapeHtml(liveSess.uid)}" data-active="${active}" title="${escapeHtml(tip)}"><span class="led ${liveSess.alive ? "led-ok" : ""}"></span><span>GUI 实时视图${liveSess.alive ? "" : " (离线)"}</span>${wnsSpan}</button>`
-    );
-  }
-
-  let auxHtml = "";
-  if (auxScripts.length) {
-    const activeInAux = auxScripts.some((a) => a.uid === item._activeRunUid);
-    const auxBtns = auxScripts.slice(0, 12).map((a) => {
-      const active = a.uid === item._activeRunUid ? "true" : "false";
-      const led = ledClass(a.status, a.timing);
-      return `<button type="button" class="run-pill" data-select-run="${escapeHtml(a.uid)}" data-active="${active}" title="${escapeHtml(`${a.scriptLabel} · ${a.status}`)}"><span class="led ${led}"></span><span class="mono">${escapeHtml(a.scriptLabel)}</span><span class="muted mono">${escapeHtml(a.elapsedText)}</span></button>`;
-    });
-    auxHtml = `
-      <details class="aux-det"${activeInAux ? " open" : ""}>
-        <summary>辅助脚本记录 (${auxScripts.length} 条 · IP/BD/VIO 维护脚本，不计入主异常)</summary>
-        <div class="run-pills">${auxBtns.join("")}</div>
-      </details>`;
-  }
 
   return `
     <div>
       <div class="group-head">
-        <span>构建历史与收敛趋势</span>
-        <span class="group-head-sub">完整构建 ${fullBuilds.length} 次${auxScripts.length ? ` · 辅助脚本 ${auxScripts.length} 次` : ""}</span>
+        <span>智能体操作记录 · Agent Activity</span>
+        <span class="group-head-sub">共 ${allRuns.length} 次调用 · 点击任意一条查看当次详情与日志</span>
       </div>
       <div class="group">
         <div class="hist-card">
           ${trendHtml}
-          <div class="run-pills">${runBtns.join("")}</div>
-          ${auxHtml}
+          <div class="act-list">${rowsHtml}</div>
+          ${moreBtn}
         </div>
       </div>
     </div>`;
@@ -2813,15 +3035,13 @@ function renderOverview(item) {
       : "";
 
   const nameplateHtml = renderNameplate(item);
+  const liveAgentCard = renderLiveAgentCard(item);
+  const verdictStrip = renderResultVerdictStrip(item);
   const guiLiveBanner =
-    item.jobRole === "session"
-      ? `<div class="gui-live-banner" data-alive="${item.alive ? "true" : "false"}">
-           <span class="led ${item.alive ? "led-ok" : ""}"></span>
-           <span>${
-             item.alive
-               ? `已接入 Vivado GUI 会话${item.port ? ` (port ${escapeHtml(item.port)})` : ""} · 同步展示工程时序、整片与按模块资源、告警及交付产物（数据视图，非桌面投屏）。`
-               : "上次 Vivado GUI 会话已关闭 · 当前自动展示工程 .runs 最新落盘快照（时序、整片资源、检查点及按模块资源提取），重新挂载 GUI 后恢复实时同步。"
-           }</span>
+    item.jobRole === "session" && item.alive
+      ? `<div class="gui-live-banner" data-alive="true">
+           <span class="led led-ok"></span>
+           <span>已接入 Vivado GUI 会话${item.port ? ` (port ${escapeHtml(item.port)})` : ""} · 同步展示工程时序、整片与按模块资源、告警及交付产物。</span>
          </div>`
       : "";
   const historySection = renderProjectHistorySection(item);
@@ -2837,11 +3057,13 @@ function renderOverview(item) {
   el.innerHTML = `
     <div class="stack">
       ${errNote}
+      ${liveAgentCard}
       ${nameplateHtml}
+      ${verdictStrip}
       ${guiLiveBanner}
-      ${historySection}
       ${pipelineSection}
       ${!pipelineSection ? etaTopSection : ""}
+      ${historySection}
 
       <div>
         <div class="group-head">
@@ -2945,6 +3167,21 @@ function renderOverview(item) {
       }
     });
   }
+  for (const btn of el.querySelectorAll("[data-live-cancel]")) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.liveCancel) void handleCancelJob(btn.dataset.liveCancel);
+    });
+  }
+  for (const btn of el.querySelectorAll("[data-live-kill]")) {
+    btn.addEventListener("click", () => {
+      const p = Number(btn.dataset.liveKill);
+      if (Number.isFinite(p) && p > 0) handleProcKillClick(p);
+    });
+  }
+  byId("btn-toggle-all-activity")?.addEventListener("click", () => {
+    ui.activityShowAll = !ui.activityShowAll;
+    renderOverview(item);
+  });
   bindHierUtilEvents(el, item);
 }
 
@@ -3885,7 +4122,10 @@ function renderSessionsTab() {
       <div>
         <div class="group-head">
           <span>本机 Vivado / EDA 进程管理</span>
-          <span class="group-head-sub">${procs.length} 个活动进程${orphanCount > 0 ? ` · ${orphanCount} 个疑似残留` : ""}</span>
+          <span class="group-head-sub">
+            ${procs.length} 个活动进程${orphanCount > 0 ? ` · ${orphanCount} 个疑似残留` : ""}
+            ${orphanCount > 0 ? ` <button type="button" class="btn sm destructive${ui.pendingCleanOrphans || ui.cleaningOrphans ? " confirming" : ""}" id="btn-sess-clean-orphans"${ui.cleaningOrphans ? " disabled" : ""}>${ui.cleaningOrphans ? "清理中…" : ui.pendingCleanOrphans ? `确认清理 ${orphanCount} 个?` : "一键清理全部残留"}</button>` : ""}
+          </span>
         </div>
         <div class="group">${procRowsHtml}</div>
       </div>
@@ -3935,6 +4175,7 @@ function renderSessionsTab() {
   applyProgressWidths(el);
 
   byId("btn-cleanup-registry")?.addEventListener("click", handleCleanupStaleRegistry);
+  byId("btn-sess-clean-orphans")?.addEventListener("click", handleKillAllOrphansClick);
   for (const btn of el.querySelectorAll("[data-kill-pid]")) {
     btn.addEventListener("click", () => {
       handleProcKillClick(Number(btn.dataset.killPid));
@@ -4258,10 +4499,55 @@ async function handleRemoveInspected(targetPath) {
 
 async function handleOpenFolder(targetPath) {
   try {
-    await transportRunAction({ action: "open_folder", path: targetPath });
-    showToast(`已在文件管理器打开: ${basename(targetPath)}`, "success");
+    const sc = await transportRunAction({ action: "open_folder", path: targetPath });
+    const shown = sc?.opened || targetPath;
+    showToast(`已在资源管理器打开：${shown}`, "success");
   } catch (err) {
     showToast(`打开目录失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+function handleKillAllOrphansClick() {
+  if (ui.cleaningOrphans) return;
+  if (!ui.pendingCleanOrphans) {
+    if (ui.pendingCleanOrphansTimer) clearTimeout(ui.pendingCleanOrphansTimer);
+    ui.pendingCleanOrphans = true;
+    ui.pendingCleanOrphansTimer = setTimeout(() => {
+      ui.pendingCleanOrphans = false;
+      ui.pendingCleanOrphansTimer = null;
+      renderOrphanAlertBar();
+      if (ui.activeTab === "sessions") renderSessionsTab();
+    }, 4500);
+    renderOrphanAlertBar();
+    if (ui.activeTab === "sessions") renderSessionsTab();
+    return;
+  }
+  if (ui.pendingCleanOrphansTimer) {
+    clearTimeout(ui.pendingCleanOrphansTimer);
+    ui.pendingCleanOrphansTimer = null;
+  }
+  ui.pendingCleanOrphans = false;
+  void executeKillAllOrphans();
+}
+
+async function executeKillAllOrphans() {
+  ui.cleaningOrphans = true;
+  renderOrphanAlertBar();
+  if (ui.activeTab === "sessions") renderSessionsTab();
+  try {
+    const sc = await transportRunAction({ action: "kill_all_orphans" });
+    showToast(sc?.message || "已完成残留进程清理", sc?.ok === false ? "info" : "success");
+    if (sc?.state) {
+      applyIncomingState(sc.state);
+    } else {
+      await refreshState({ silent: true, force: true });
+    }
+  } catch (err) {
+    showToast(`批量清理残留失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.cleaningOrphans = false;
+    renderOrphanAlertBar();
+    if (ui.activeTab === "sessions") renderSessionsTab();
   }
 }
 
@@ -4936,6 +5222,9 @@ function bindEvents() {
   byId("btn-clear-finished")?.addEventListener("click", handleClearFinished);
   byId("btn-sb-copy-url")?.addEventListener("click", () => handleCopyLocalUrl("", { source: "status" }));
   byId("btn-sb-open-browser")?.addEventListener("click", () => handleOpenLocalUrl("", { isConsole: true }));
+  byId("btn-sb-vitis")?.addEventListener("click", () =>
+    handleOpenLocalUrl("http://127.0.0.1:18766/", { isConsole: false })
+  );
   byId("btn-sb-orphans")?.addEventListener("click", () => {
     ui.activeTab = "sessions";
     renderAll();

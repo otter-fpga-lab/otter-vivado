@@ -160,6 +160,16 @@ def main() -> None:
         default=None,
         help="回环 HTTP 端口（默认 18765，可通过 OTTER_VIVADO_CONSOLE_PORT 覆盖）。",
     )
+    p_console.add_argument(
+        "--daemon",
+        action="store_true",
+        help="后台独立常驻启动控制台并立即在浏览器打开，脱离当前终端与 AI 客户端生命周期。",
+    )
+    p_console.add_argument(
+        "--wait-port",
+        action="store_true",
+        help="重启切换时等待旧实例释放端口后再绑定。",
+    )
     p_debug = sub.add_parser("debug", help="人机共用 ILA/VIO 面板；连接已有 GUI 或显式演示。")
     p_debug.add_argument("--port", type=int, default=9999, help="已有 GUI 的协议端口。")
     p_debug.add_argument("--demo", action="store_true", help="合成演示，不连接 Vivado/板卡。")

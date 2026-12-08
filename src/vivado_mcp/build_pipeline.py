@@ -13,7 +13,9 @@ inspected projects):
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -63,6 +65,222 @@ def _fmt_duration(sec: float | None) -> str:
         return f"{m}m {rem:02d}s"
     h, m2 = divmod(m, 60)
     return f"{h}h {m2:02d}m"
+
+
+_TCL_INTENT_LOCK = threading.Lock()
+_TCL_INTENT_CACHE: dict[tuple[str, int, int, tuple[str, ...], str, str, str], dict[str, Any]] = {}
+
+_RE_TCL_BITSTREAM = re.compile(
+    r"\bwrite_bitstream\b|-to_step\s+write_bitstream|\bwrite_device_image\b",
+    re.IGNORECASE,
+)
+_RE_TCL_IMPL = re.compile(
+    r"\blaunch_runs\b[^\r\n]*\bimpl_\d+\b|\b(?:place_design|route_design|opt_design)\b",
+    re.IGNORECASE,
+)
+_RE_TCL_SYNTH = re.compile(
+    r"\blaunch_runs\b[^\r\n]*\bsynth_\d+\b|\bsynth_design\b",
+    re.IGNORECASE,
+)
+_RE_TCL_OOC_IP = re.compile(r"\bsynth_ip\b|\bgenerate_target\b", re.IGNORECASE)
+_RE_TCL_PROJ = re.compile(
+    r"\b(?:create_project|open_project|create_bd_design|open_bd_design|make_wrapper|"
+    r"update_compile_order|upgrade_ip|create_ip|validate_bd_design)\b",
+    re.IGNORECASE,
+)
+_RE_TCL_XSA = re.compile(r"\bwrite_hw_platform\b", re.IGNORECASE)
+_RE_TCL_REPORT = re.compile(
+    r"\breport_(?:utilization|timing_summary|clock_interaction|drc|power)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_tcl_intent(
+    tcl_path: str | Path | None = None,
+    *,
+    tcl_args: list[str] | None = None,
+    kind: str = "",
+    target_step: str = "",
+    run_name: str = "",
+) -> dict[str, Any]:
+    """静态解析批处理 Tcl 脚本原计划执行的目标阶段，让用户一眼看懂脚本本来要做到哪一步。"""
+    norm_args = tuple(str(a).strip().lower() for a in (tcl_args or []))
+    script_name = Path(str(tcl_path)).name if tcl_path else ""
+    synth_only_flag = _detect_synth_only_intent(
+        tcl_args=tcl_args,
+        target_step=target_step,
+        run_name=run_name,
+        kind=kind,
+    )
+
+    if kind in {"ooc_synth", "ooc_dir"}:
+        return {
+            "target_stage": "ooc_synth",
+            "target_label": "OOC 独立模块综合",
+            "planned_stages": ["ooc_synth"],
+            "has_xsa": False,
+            "script_name": script_name or "ooc_synth.tcl",
+            "source": "kind",
+        }
+
+    if target_step:
+        ts_low = target_step.lower()
+        if "bitstream" in ts_low or "device_image" in ts_low:
+            return {
+                "target_stage": "bitstream",
+                "target_label": "综合 → 布局布线 → 生成比特流",
+                "planned_stages": ["project", "synth", "impl", "bitstream"],
+                "has_xsa": False,
+                "script_name": script_name,
+                "source": "target_step",
+            }
+        if "route" in ts_low or "impl" in ts_low or "place" in ts_low:
+            return {
+                "target_stage": "impl",
+                "target_label": "综合 → 布局布线",
+                "planned_stages": ["project", "synth", "impl"],
+                "has_xsa": False,
+                "script_name": script_name,
+                "source": "target_step",
+            }
+        if "synth" in ts_low:
+            return {
+                "target_stage": "synth",
+                "target_label": "仅顶层综合 (synth_1)",
+                "planned_stages": ["project", "synth"],
+                "has_xsa": False,
+                "script_name": script_name,
+                "source": "target_step",
+            }
+
+    p: Path | None = None
+    st_mns = 0
+    st_sz = 0
+    if tcl_path:
+        cand = Path(str(tcl_path))
+        if cand.is_file() and not _is_link_or_junction(cand):
+            with contextlib.suppress(OSError):
+                st = cand.stat()
+                p = cand
+                st_mns = int(st.st_mtime_ns)
+                st_sz = int(st.st_size)
+
+    cache_key = (
+        os.path.normcase(str(p)) if p is not None else "",
+        st_mns,
+        st_sz,
+        norm_args,
+        kind,
+        target_step,
+        run_name,
+    )
+    with _TCL_INTENT_LOCK:
+        hit = _TCL_INTENT_CACHE.get(cache_key)
+        if hit is not None:
+            return dict(hit)
+
+    has_bit = False
+    has_impl = False
+    has_synth = False
+    has_proj = False
+    has_xsa = False
+    has_report = False
+    source = "inferred"
+
+    if p is not None:
+        source = "tcl_static"
+        try:
+            with p.open("rb") as fh:
+                raw = fh.read(32768)
+            text = _decode_utf8_or_fallback(raw)
+            code_lines = [
+                ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+            ]
+            code = "\n".join(code_lines)
+            has_bit = bool(_RE_TCL_BITSTREAM.search(code))
+            has_impl = bool(_RE_TCL_IMPL.search(code))
+            has_synth = bool(_RE_TCL_SYNTH.search(code))
+            has_proj = bool(_RE_TCL_PROJ.search(code) or _RE_TCL_OOC_IP.search(code))
+            has_xsa = bool(_RE_TCL_XSA.search(code))
+            has_report = bool(_RE_TCL_REPORT.search(code))
+        except OSError:
+            source = "inferred"
+
+    if synth_only_flag:
+        has_bit = False
+        has_impl = False
+        has_synth = True
+
+    xsa_suffix = " + 导出 XSA" if has_xsa else ""
+    if has_bit:
+        res = {
+            "target_stage": "bitstream",
+            "target_label": f"综合 → 布局布线 → 生成比特流{xsa_suffix}",
+            "planned_stages": ["project", "ip_ooc", "synth", "impl", "bitstream"],
+            "has_xsa": has_xsa,
+            "script_name": script_name,
+            "source": source,
+        }
+    elif has_impl:
+        res = {
+            "target_stage": "impl",
+            "target_label": f"综合 → 布局布线{xsa_suffix}",
+            "planned_stages": ["project", "ip_ooc", "synth", "impl"],
+            "has_xsa": has_xsa,
+            "script_name": script_name,
+            "source": source,
+        }
+    elif has_synth:
+        res = {
+            "target_stage": "synth",
+            "target_label": f"仅顶层综合 (synth_1){xsa_suffix}",
+            "planned_stages": ["project", "ip_ooc", "synth"],
+            "has_xsa": has_xsa,
+            "script_name": script_name,
+            "source": source,
+        }
+    elif has_xsa:
+        res = {
+            "target_stage": "project",
+            "target_label": "导出硬件平台 (.xsa)",
+            "planned_stages": ["project"],
+            "has_xsa": True,
+            "script_name": script_name,
+            "source": source,
+        }
+    elif has_proj:
+        res = {
+            "target_stage": "project",
+            "target_label": "工程 / BD / IP 维护脚本",
+            "planned_stages": ["project"],
+            "has_xsa": False,
+            "script_name": script_name,
+            "source": source,
+        }
+    elif has_report:
+        res = {
+            "target_stage": "project",
+            "target_label": "报告导出与检查脚本",
+            "planned_stages": ["project"],
+            "has_xsa": False,
+            "script_name": script_name,
+            "source": source,
+        }
+    else:
+        res = {
+            "target_stage": "unknown",
+            "target_label": f"Tcl 脚本 ({script_name})" if script_name else "Vivado 工程构建",
+            "planned_stages": [],
+            "has_xsa": False,
+            "script_name": script_name,
+            "source": source,
+        }
+
+    with _TCL_INTENT_LOCK:
+        if len(_TCL_INTENT_CACHE) >= 128:
+            _TCL_INTENT_CACHE.clear()
+        _TCL_INTENT_CACHE[cache_key] = dict(res)
+    return res
 
 
 def _detect_synth_only_intent(
@@ -493,6 +711,16 @@ def compute_build_pipeline(
         run_name=run_name,
         kind=kind,
     )
+    intent = parse_tcl_intent(
+        item.get("tcl_path"),
+        tcl_args=tcl_args,
+        kind=kind,
+        target_step=target_step,
+        run_name=run_name,
+    )
+    if intent.get("target_stage") == "synth":
+        synth_only = True
+    planned_set = set(intent.get("planned_stages") or [])
 
     runs_dir = _find_runs_dir_for_item(item)
 
@@ -571,6 +799,7 @@ def compute_build_pipeline(
             "ooc_summary": None,
             "sub_runs": [],
             "problem": problem,
+            "intent": intent,
         }
 
     # Case 2: Project build with discovered <PRJ>.runs/ directory
@@ -890,9 +1119,11 @@ def compute_build_pipeline(
                     if proj_st == "done"
                     else ("准备中" if proj_st == "active" else "失败")
                 ),
+                "planned": (not planned_set) or ("project" in planned_set),
             }
         ]
         if ooc_stage is not None:
+            ooc_stage["planned"] = (not planned_set) or ("ip_ooc" in planned_set)
             stages.append(ooc_stage)
         stages.extend(
             [
@@ -900,7 +1131,16 @@ def compute_build_pipeline(
                     "id": "synth",
                     "label": "顶层综合",
                     "state": synth_disp,
-                    "detail": synth_detail,
+                    "detail": (
+                        "本脚本不含"
+                        if (
+                            synth_disp == "not_run"
+                            and planned_set
+                            and "synth" not in planned_set
+                        )
+                        else synth_detail
+                    ),
+                    "planned": (not planned_set) or ("synth" in planned_set),
                     "elapsed_sec": synth_el,
                     "errors": int((synth_info or {}).get("errors") or 0),
                     "cw": int((synth_info or {}).get("cw") or 0),
@@ -910,7 +1150,16 @@ def compute_build_pipeline(
                     "id": "impl",
                     "label": "布局布线",
                     "state": impl_disp,
-                    "detail": impl_detail,
+                    "detail": (
+                        "本脚本不含"
+                        if (
+                            impl_disp == "not_run"
+                            and planned_set
+                            and "impl" not in planned_set
+                        )
+                        else impl_detail
+                    ),
+                    "planned": (not planned_set) or ("impl" in planned_set),
                     "elapsed_sec": impl_el,
                     "wns": wns,
                     "wns_ns": wns,
@@ -922,7 +1171,16 @@ def compute_build_pipeline(
                     "id": "bitstream",
                     "label": "生成比特流",
                     "state": bit_st,
-                    "detail": bit_detail,
+                    "detail": (
+                        "本脚本不含"
+                        if (
+                            bit_st == "not_run"
+                            and planned_set
+                            and "bitstream" not in planned_set
+                        )
+                        else bit_detail
+                    ),
+                    "planned": (not planned_set) or ("bitstream" in planned_set),
                     "artifacts": bit_artifacts,
                 },
             ]
@@ -1162,6 +1420,7 @@ def compute_build_pipeline(
             "ooc_summary": ooc_summary,
             "sub_runs": sub_runs,
             "problem": problem,
+            "intent": intent,
         }
 
     # Case 3: Generic batch Tcl / single run without discovered project .runs
@@ -1208,4 +1467,5 @@ def compute_build_pipeline(
         "ooc_summary": None,
         "sub_runs": [],
         "problem": problem,
+        "intent": intent,
     }

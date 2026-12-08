@@ -9,10 +9,13 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
 
 DEFAULT_CONSOLE_PORT = 18765
 _CONSOLE_APP_ID = "otter-vivado-console"
+ENV_STANDALONE_CONSOLE = "OTTER_STANDALONE_CONSOLE"
 _MAX_BODY = 64 * 1024
 _ALLOWED_ACTIONS = frozenset(
     {
@@ -33,6 +37,7 @@ _ALLOWED_ACTIONS = frozenset(
         "clear_finished",
         "ensure_local_web",
         "kill_process",
+        "kill_all_orphans",
         "cleanup_stale_registry",
         "reload_backend",
     }
@@ -53,6 +58,70 @@ def preferred_console_port() -> int:
         except ValueError:
             pass
     return DEFAULT_CONSOLE_PORT
+
+
+def is_standalone_console_mode() -> bool:
+    """返回当前进程是否以独立常驻控制台模式运行（脱离 AI 宿主生命周期）。"""
+    return os.environ.get(ENV_STANDALONE_CONSOLE, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _preferred_background_python() -> str:
+    """Windows 下优先选用同环境 pythonw.exe，避免后台常驻进程弹出黑窗。"""
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "python.exe":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return str(exe)
+
+
+def spawn_standalone_console_hub(
+    port: int,
+    *,
+    wait_port: bool = False,
+    wait_ready_sec: float = 4.0,
+) -> str | None:
+    """以独立脱离进程方式拉起常驻本地控制台，并在就绪后返回 URL。"""
+    if type(port) is not int or not (1 <= port <= 65535):
+        return None
+    py_exe = _preferred_background_python()
+    cmd = [py_exe, "-B", "-m", "vivado_mcp", "console", "--no-browser", "--port", str(port)]
+    if wait_port:
+        cmd.append("--wait-port")
+    env = dict(os.environ)
+    env[ENV_STANDALONE_CONSOLE] = "1"
+    env.pop("OTTER_MCP_PROXY_PID", None)
+    env.pop("OTTER_MCP_PROXY_STATE_FILE", None)
+    env.pop("OTTER_MCP_PROXY_RELOAD_FILE", None)
+    env.pop("OTTER_RESTORE_CONSOLE_PORT", None)
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+    except OSError:
+        return None
+    if wait_ready_sec <= 0:
+        return f"http://127.0.0.1:{port}/"
+    deadline = time.monotonic() + wait_ready_sec
+    while time.monotonic() < deadline:
+        url = probe_existing_console_hub(port, timeout=0.2)
+        if url:
+            return url
+        time.sleep(0.15)
+    return None
 
 
 def probe_existing_console_hub(port: int, *, timeout: float = 0.25) -> str | None:
@@ -377,6 +446,7 @@ class ConsoleHttpServer:
                                 "app": _CONSOLE_APP_ID,
                                 "pid": os.getpid(),
                                 "port": int(self.server.server_address[1]),
+                                "standalone": is_standalone_console_mode(),
                             },
                         )
                         return

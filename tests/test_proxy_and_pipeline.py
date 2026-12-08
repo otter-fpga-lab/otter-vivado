@@ -805,12 +805,19 @@ def test_built_console_html_includes_project_workbench_features():
     for token in (
         "我的工程",
         "单模块评估 (OOC)",
-        "构建历史与收敛趋势",
+        "智能体操作记录",
         "最差违例路径",
         "交付产物 · Artifacts",
         "open_folder",
+        "打开工程目录",
+        "一键清理全部残留",
+        "原计划目标",
+        "Vitis 控制台",
+        "orphan-alert-bar",
+        "verdict-strip",
     ):
         assert token in html, f"missing workbench token {token!r} in console.html"
+    assert "GUI 实时视图 (离线)" not in html
 
 
 async def test_console_open_folder_enforces_whitelist_guard(tmp_path: Path):
@@ -910,3 +917,167 @@ def test_vivado_proxy_state_dedup_and_console_html_upgrades(monkeypatch, tmp_pat
     ).read_text(encoding="utf-8")
     for tok in ("手册对照", "占整片", "仅看 ≥1%", "visibilitychange", "gui-live-banner"):
         assert tok in html, f"missing expected UI token {tok!r}"
+
+
+def test_parse_tcl_intent_and_pipeline_planned_stages(tmp_path: Path):
+    from vivado_mcp.build_pipeline import parse_tcl_intent
+
+    full_tcl = tmp_path / "build_debug.tcl"
+    full_tcl.write_text(
+        "# full build\n"
+        "open_project demo.xpr\n"
+        "launch_runs impl_1 -to_step write_bitstream -jobs 8\n"
+        "wait_on_run impl_1\n"
+        "write_hw_platform -fixed -include_bit -force demo.xsa\n",
+        encoding="utf-8",
+    )
+    intent_full = parse_tcl_intent(str(full_tcl))
+    assert intent_full["target_stage"] == "bitstream"
+    assert intent_full["has_xsa"] is True
+    assert intent_full["planned_stages"] == ["project", "ip_ooc", "synth", "impl", "bitstream"]
+
+    synth_tcl = tmp_path / "run_synth_only.tcl"
+    synth_tcl.write_text(
+        "open_project demo.xpr\n"
+        "# launch_runs impl_1 -to_step write_bitstream\n"
+        "launch_runs synth_1 -jobs 8\n"
+        "wait_on_run synth_1\n",
+        encoding="utf-8",
+    )
+    intent_synth = parse_tcl_intent(str(synth_tcl))
+    assert intent_synth["target_stage"] == "synth"
+    assert intent_synth["planned_stages"] == ["project", "ip_ooc", "synth"]
+
+    proj_dir = tmp_path / "demo_proj"
+    proj_dir.mkdir()
+    xpr_file = proj_dir / "demo.xpr"
+    xpr_file.write_text("<Project></Project>", encoding="utf-8")
+    (proj_dir / "demo.runs").mkdir()
+
+    bd_tcl = tmp_path / "rebuild_bd.tcl"
+    bd_tcl.write_text(
+        "open_project demo.xpr\n"
+        "generate_target all [get_files design_1.bd]\n",
+        encoding="utf-8",
+    )
+    bd_log = tmp_path / "vivado.log"
+    bd_log.write_text("INFO: [Common 17-206] Exiting Vivado\n", encoding="utf-8")
+    pipe_bd = compute_build_pipeline(
+        {
+            "status": "completed",
+            "xpr_path": str(xpr_file),
+            "tcl_path": str(bd_tcl),
+            "log_path": str(bd_log),
+        },
+        source="batch_job",
+    )
+    assert pipe_bd is not None
+    assert pipe_bd["intent"]["target_stage"] == "project"
+    by_id = {st["id"]: st for st in pipe_bd["stages"]}
+    assert by_id["project"]["planned"] is True
+    assert by_id["synth"]["planned"] is False
+    assert by_id["synth"]["detail"] == "本脚本不含"
+    assert by_id["bitstream"]["planned"] is False
+    assert by_id["bitstream"]["detail"] == "本脚本不含"
+
+
+async def test_console_kill_all_orphans_protects_active_and_gui(monkeypatch, tmp_path: Path):
+    from vivado_mcp.console_http import _ALLOWED_ACTIONS
+    from vivado_mcp.tools import console_app_tools
+
+    assert "kill_all_orphans" in _ALLOWED_ACTIONS
+
+    fake_telemetry = {
+        "host": {"ram_total_mb": 65536, "ram_used_mb": 30000, "ram_percent": 45.8},
+        "eda_processes": [
+            {
+                "pid": 41001,
+                "name": "vivado.exe",
+                "client": "CLI/Orphan",
+                "rss_mb": 1200.5,
+                "is_orphan": True,
+                "killable": True,
+                "is_gui": False,
+            },
+            {
+                "pid": 41002,
+                "name": "vivado.exe",
+                "client": "CodeBuddy",
+                "rss_mb": 3400.0,
+                "is_orphan": False,
+                "killable": True,
+                "is_gui": False,
+            },
+            {
+                "pid": 41003,
+                "name": "vivado.exe",
+                "client": "Vivado GUI",
+                "rss_mb": 2100.0,
+                "is_orphan": False,
+                "killable": False,
+                "is_gui": True,
+            },
+        ],
+        "orphan_count": 1,
+    }
+    killed_pids: list[int] = []
+
+    monkeypatch.setattr(
+        console_app_tools,
+        "collect_system_telemetry",
+        lambda *_a, **_kw: json.loads(json.dumps(fake_telemetry)),
+    )
+    monkeypatch.setattr(
+        console_app_tools,
+        "kill_eda_process",
+        lambda pid: killed_pids.append(pid) or {"pid": pid, "ok": True, "alive_after": False},
+    )
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    try:
+        msg, res = await console_app_tools.execute_console_action(
+            app_ctx, action="kill_all_orphans"
+        )
+        assert killed_pids == [41001]
+        assert len(res["killed"]) == 1
+        assert res["reclaimed_mb"] == 1200.5
+        assert "1" in msg
+    finally:
+        await app_ctx.batch_jobs.close()
+
+
+async def test_standalone_console_mode_and_health_flag(monkeypatch, tmp_path: Path):
+    from vivado_mcp.console_http import ENV_STANDALONE_CONSOLE, is_standalone_console_mode
+    from vivado_mcp.tools.console_app_tools import collect_console_state
+
+    monkeypatch.delenv(ENV_STANDALONE_CONSOLE, raising=False)
+    assert is_standalone_console_mode() is False
+    monkeypatch.setenv(ENV_STANDALONE_CONSOLE, "1")
+    assert is_standalone_console_mode() is True
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    srv = ConsoleHttpServer(app_ctx, port=0)
+    try:
+        url = srv.start()
+        app_ctx.console_http = srv
+        parsed = urlsplit(url)
+        conn = HTTPConnection(parsed.hostname, parsed.port, timeout=3)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert body["standalone"] is True
+
+        state, _, _ = await collect_console_state(app_ctx)
+        assert state["local_web"]["standalone"] is True
+        assert state["backend_status"]["standalone"] is True
+    finally:
+        srv.close()
+        await app_ctx.batch_jobs.close()

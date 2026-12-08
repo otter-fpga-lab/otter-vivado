@@ -82,9 +82,9 @@
           type="button"
           id="btn-auto-refresh"
           class="tool-btn on"
-          title="自动 5s 静默刷新（点击切换）"
+          title="自适应自动刷新（运行 4s / 空闲 15s · 后台标签自动暂停）"
           aria-pressed="true"
-          aria-label="自动 5s 静默刷新"
+          aria-label="自适应自动刷新"
         >
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
             <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35"/>
@@ -149,6 +149,7 @@
       </aside>
 
       <section class="pane main-pane" aria-label="详情工作区">
+        <div id="orphan-alert-bar" class="orphan-alert-bar" role="alert" hidden></div>
         <div id="toast-banner" class="toast-banner" role="status" aria-live="polite" hidden></div>
 
         <div id="empty-stage" class="detail-stage empty-stage-wrap" hidden></div>
@@ -206,6 +207,12 @@
           hidden
         >↗</button>
       </span>
+      <button
+        type="button"
+        id="btn-sb-vitis"
+        class="sb-vitis-link"
+        title="在新标签页打开 Otter Vitis 独立控制台 (127.0.0.1:18766)"
+      >Vitis 控制台 ↗</button>
       <span id="conn-badge" class="sb-item sb-conn" data-state="connecting">连接中</span>
       <div class="right">
         <span id="sb-sys-wrap" class="sb-sys-wrap" data-level="normal" hidden>
