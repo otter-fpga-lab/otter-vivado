@@ -13,6 +13,8 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 
 def main() -> int:
+    import threading
+
     from vivado_mcp.console_http import (
         ENV_CONSOLE_APP_WINDOW,
         open_console_app_window,
@@ -29,14 +31,36 @@ def main() -> int:
         "no",
         "off",
     }
+    use_desktop = (
+        not prefer_browser and not app_window_disabled and is_desktop_shell_available()
+    )
     port = preferred_console_port()
-    url = probe_existing_console_hub(port)
-    if not url:
-        url = spawn_standalone_console_hub(port, wait_ready_sec=6.0)
+    url_box: list[str | None] = [None]
+
+    def _ensure_hub() -> None:
+        found = probe_existing_console_hub(port)
+        if not found:
+            found = spawn_standalone_console_hub(port, wait_ready_sec=6.0)
+        url_box[0] = found
+
+    if use_desktop:
+        # Overlap HTTP hub check/spawn with pywebview/pythonnet cold import.
+        t = threading.Thread(target=_ensure_hub, daemon=True)
+        t.start()
+        try:
+            import webview  # noqa: F401
+        except Exception:
+            pass
+        t.join()
+        url = url_box[0]
+        if not url:
+            return 1
+        return run_desktop_window(url)
+
+    _ensure_hub()
+    url = url_box[0]
     if not url:
         return 1
-    if not prefer_browser and not app_window_disabled and is_desktop_shell_available():
-        return run_desktop_window(url)
     open_console_app_window(url, prefer_browser=prefer_browser)
     return 0
 

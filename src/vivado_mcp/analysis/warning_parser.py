@@ -288,6 +288,10 @@ _NONSTANDARD_PATTERNS: tuple[tuple[re.Pattern, str, str], ...] = (
     (re.compile(r"command not found", re.IGNORECASE), "cmd_not_found", "high"),
     (re.compile(r"permission denied", re.IGNORECASE), "permission_denied", "medium"),
 )
+_NONSTANDARD_ANY_RE = re.compile(
+    "|".join(f"(?:{p.pattern})" for p, _, _ in _NONSTANDARD_PATTERNS),
+    re.IGNORECASE,
+)
 
 # 匹配 VMCP_PRE_BIT 状态行
 _RE_PRE_BIT = re.compile(r"VMCP_PRE_BIT:status=([^,]+),critical_warnings=(-?\d+)")
@@ -729,8 +733,12 @@ def scan_nonstandard_errors(
         带 ``ERROR:`` / ``CRITICAL WARNING:`` 前缀的行会被跳过 —— 那些走
         ``parse_errors`` / ``parse_critical_warnings``。
     """
+    if not text or not _NONSTANDARD_ANY_RE.search(text):
+        return []
     results: list[NonStandardError] = []
     for idx, line in enumerate(text.splitlines()):
+        if not _NONSTANDARD_ANY_RE.search(line):
+            continue
         stripped = line.lstrip()
         # 跳过有明确标准前缀的行 —— 那些由 parse_errors/parse_critical_warnings 处理
         if stripped.startswith(("ERROR:", "CRITICAL WARNING:")):

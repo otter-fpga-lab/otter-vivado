@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -358,6 +360,40 @@ def probe_existing_console_hub(port: int, *, timeout: float = 0.25) -> str | Non
     return None
 
 
+def _etag_state_digest(state: dict[str, Any]) -> str:
+    """生成忽略秒级时钟与微小 OS 内存抖动的弱 ETag，避免空闲轮询反复重绘 DOM。"""
+    snap = dict(state)
+    snap.pop("server_time", None)
+    sys_obj = snap.get("system")
+    if isinstance(sys_obj, dict):
+        sys_clean = dict(sys_obj)
+        mem = sys_clean.get("memory")
+        if isinstance(mem, dict):
+            sys_clean["memory"] = {
+                "total_gb": round(float(mem.get("total_gb") or 0.0), 1),
+                "used_bucket": int(float(mem.get("used_gb") or 0.0) * 2),
+                "commit_bucket": int(float(mem.get("commit_used_gb") or 0.0) * 2),
+                "level": mem.get("level"),
+            }
+        procs = sys_clean.get("eda_processes")
+        if isinstance(procs, list):
+            sys_clean["eda_processes"] = [
+                {
+                    "pid": p.get("pid"),
+                    "name": p.get("name"),
+                    "is_orphan": p.get("is_orphan"),
+                    "external_active": p.get("external_active"),
+                    "owner_client": p.get("owner_client"),
+                    "rss_bucket": int(float(p.get("rss_mb") or 0.0) // 64),
+                }
+                for p in procs
+                if isinstance(p, dict)
+            ]
+        snap["system"] = sys_clean
+    raw = json.dumps(snap, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return f'W/"{hashlib.sha1(raw).hexdigest()[:16]}"'
+
+
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """拒绝重复 JSON 键，避免解析歧义。"""
     result: dict[str, Any] = {}
@@ -481,6 +517,12 @@ class ConsoleHttpServer:
         self._selection_seq = 0
         self._selected_job_id: str | None = None
         self._selected_inspected_path: str | None = None
+        self._state_cache: tuple[float, bytes, bytes, str] | None = None
+        self._html_cache: tuple[str, str] | None = None
+
+    def invalidate_state_cache(self) -> None:
+        with self._lock:
+            self._state_cache = None
 
     @property
     def url(self) -> str:
@@ -521,6 +563,7 @@ class ConsoleHttpServer:
             self._selection_seq += 1
             self._selected_job_id = clean_job
             self._selected_inspected_path = clean_insp
+            self._state_cache = None
 
     def _run_coro(self, coro_fn: Callable[[], Any], *, timeout: float = 20.0) -> Any:
         with self._lock:
@@ -571,9 +614,25 @@ class ConsoleHttpServer:
                     content_type: str = "text/plain; charset=utf-8",
                     *,
                     csp_header: str = base_csp,
+                    extra_headers: dict[str, str] | None = None,
+                    allow_gzip: bool = False,
+                    precompressed_gzip: bytes | None = None,
                 ) -> None:
                     try:
                         self.send_response(status)
+                        send_body = body
+                        content_encoding = ""
+                        if (
+                            status not in {204, 304}
+                            and (allow_gzip or precompressed_gzip is not None)
+                            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                        ):
+                            if precompressed_gzip is not None:
+                                send_body = precompressed_gzip
+                                content_encoding = "gzip"
+                            elif len(body) >= 1024:
+                                send_body = gzip.compress(body, compresslevel=4)
+                                content_encoding = "gzip"
                         headers_map = {
                             "Cache-Control": "no-store",
                             "Content-Security-Policy": csp_header,
@@ -583,14 +642,19 @@ class ConsoleHttpServer:
                             "Cross-Origin-Resource-Policy": "same-origin",
                             "Connection": "close",
                         }
-                        if status != 204:
+                        if extra_headers:
+                            headers_map.update(extra_headers)
+                        if content_encoding:
+                            headers_map["Content-Encoding"] = content_encoding
+                            headers_map["Vary"] = "Accept-Encoding"
+                        if status not in {204, 304}:
                             headers_map["Content-Type"] = content_type
-                            headers_map["Content-Length"] = str(len(body))
+                            headers_map["Content-Length"] = str(len(send_body))
                         for key, value in headers_map.items():
                             self.send_header(key, value)
                         self.end_headers()
-                        if status != 204 and self.command != "HEAD":
-                            self.wfile.write(body)
+                        if status not in {204, 304} and self.command != "HEAD":
+                            self.wfile.write(send_body)
                     except (BrokenPipeError, ConnectionResetError, TimeoutError):
                         pass
                     self.close_connection = True
@@ -599,7 +663,12 @@ class ConsoleHttpServer:
                     body = json.dumps(
                         value, ensure_ascii=False, allow_nan=False
                     ).encode("utf-8")
-                    self._respond(status, body, "application/json; charset=utf-8")
+                    self._respond(
+                        status,
+                        body,
+                        "application/json; charset=utf-8",
+                        allow_gzip=True,
+                    )
 
                 def send_error(self, code, message=None, explain=None):
                     self._respond(code, b"Request rejected")
@@ -626,9 +695,20 @@ class ConsoleHttpServer:
                         return
                     req_path = urlsplit(self.path).path
                     if req_path == "/":
+                        from vivado_mcp.tools.console_app_tools import _console_html_fingerprint
+
                         req_nonce = secrets.token_urlsafe(24)
-                        page_html = _inject_web_app_head(read_console_html())
-                        page_bytes = _inject_csp_nonce(page_html, req_nonce).encode("utf-8")
+                        fp = _console_html_fingerprint()
+                        with parent._lock:
+                            cached_html = parent._html_cache
+                        if cached_html is not None and fp and cached_html[0] == fp:
+                            base_html = cached_html[1]
+                        else:
+                            base_html = _inject_web_app_head(read_console_html())
+                            if fp:
+                                with parent._lock:
+                                    parent._html_cache = (fp, base_html)
+                        page_bytes = _inject_csp_nonce(base_html, req_nonce).encode("utf-8")
                         req_csp = (
                             "default-src 'none'; "
                             f"script-src 'nonce-{req_nonce}'; "
@@ -644,6 +724,7 @@ class ConsoleHttpServer:
                             page_bytes,
                             "text/html; charset=utf-8",
                             csp_header=req_csp,
+                            allow_gzip=True,
                         )
                         return
                     if req_path == "/icon.png":
@@ -680,20 +761,60 @@ class ConsoleHttpServer:
                         return
                     if req_path == "/api/state":
                         try:
-                            state, _, _ = parent._run_coro(
-                                lambda: collect_console_state(app_ctx)
+                            use_ttl = not os.environ.get("PYTEST_CURRENT_TEST")
+                            now_m = time.monotonic()
+                            cached_entry: tuple[float, bytes, bytes, str] | None = None
+                            if use_ttl:
+                                with parent._lock:
+                                    if (
+                                        parent._state_cache is not None
+                                        and (now_m - parent._state_cache[0]) < 1.2
+                                    ):
+                                        cached_entry = parent._state_cache
+                            if cached_entry is not None:
+                                _, raw_bytes, gz_bytes, etag = cached_entry
+                            else:
+                                state, _, _ = parent._run_coro(
+                                    lambda: collect_console_state(app_ctx)
+                                )
+                                with parent._lock:
+                                    seq = parent._selection_seq
+                                    sel_job = parent._selected_job_id
+                                    sel_insp = parent._selected_inspected_path
+                                if seq:
+                                    state["selection_seq"] = seq
+                                    if sel_job:
+                                        state["selected_job_id"] = sel_job
+                                    if sel_insp:
+                                        state["selected_inspected_path"] = sel_insp
+                                raw_bytes = json.dumps(
+                                    state, ensure_ascii=False, allow_nan=False
+                                ).encode("utf-8")
+                                etag = _etag_state_digest(state)
+                                gz_bytes = gzip.compress(raw_bytes, compresslevel=4)
+                                if use_ttl:
+                                    with parent._lock:
+                                        parent._state_cache = (
+                                            time.monotonic(),
+                                            raw_bytes,
+                                            gz_bytes,
+                                            etag,
+                                        )
+                            inm = (self.headers.get("If-None-Match") or "").strip()
+                            if inm and inm == etag:
+                                self._respond(
+                                    304,
+                                    b"",
+                                    extra_headers={"ETag": etag},
+                                )
+                                return
+                            self._respond(
+                                200,
+                                raw_bytes,
+                                "application/json; charset=utf-8",
+                                extra_headers={"ETag": etag},
+                                precompressed_gzip=gz_bytes,
                             )
-                            with parent._lock:
-                                seq = parent._selection_seq
-                                sel_job = parent._selected_job_id
-                                sel_insp = parent._selected_inspected_path
-                            if seq:
-                                state["selection_seq"] = seq
-                                if sel_job:
-                                    state["selected_job_id"] = sel_job
-                                if sel_insp:
-                                    state["selected_inspected_path"] = sel_insp
-                            self._json(200, state)
                         except Exception:
                             self._json(503, {"error": "State unavailable"})
                         return
@@ -753,6 +874,7 @@ class ConsoleHttpServer:
                             ),
                             timeout=act_timeout,
                         )
+                        parent.invalidate_state_cache()
                         self._json(200, structured)
                     except KeyError:
                         self._json(404, {"error": f"未找到任务: {req.get('job_id')}"})

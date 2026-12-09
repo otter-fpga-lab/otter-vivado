@@ -1631,6 +1631,11 @@ def _collect_artifact_files(
     return collected
 
 
+_DIR_REPORTS_CACHE_LOCK = threading.Lock()
+_DIR_REPORTS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_DIR_REPORTS_CACHE_MAX = 64
+
+
 def parse_directory_reports(
     output_dir: Path,
     *,
@@ -1646,6 +1651,26 @@ def parse_directory_reports(
         output_dir, extra_log=log_path, priority_dirs=priority_dirs
     )
     check_nonstandard = is_failed if scan_nonstandard is None else bool(scan_nonstandard)
+    art_sig_items: list[tuple[str, int, int]] = []
+    for path, _ in artifacts:
+        try:
+            st = path.stat()
+            art_sig_items.append(
+                (os.path.normcase(str(path)), int(st.st_mtime_ns), int(st.st_size))
+            )
+        except OSError:
+            art_sig_items.append((os.path.normcase(str(path)), 0, 0))
+    dir_cache_key: tuple[Any, ...] = (
+        tuple(art_sig_items),
+        os.path.normcase(str(log_path)) if log_path is not None else "",
+        check_nonstandard,
+        int(max_issues),
+        int(log_tail_lines),
+    )
+    with _DIR_REPORTS_CACHE_LOCK:
+        cached_dir_rep = _DIR_REPORTS_CACHE.get(dir_cache_key)
+    if cached_dir_rep is not None:
+        return copy.deepcopy(cached_dir_rep)
     dirs_with_runme = {
         os.path.normcase(str(path.parent))
         for path, _ in artifacts
@@ -2022,7 +2047,7 @@ def parse_directory_reports(
         max(drc_log_errors, drc_rpt_errors) if (has_log_evidence or saw_drc_rpt) else None
     )
 
-    return {
+    result_dict = {
         "timing": timing,
         "utilization": utilization,
         "utilization_source": utilization_source,
@@ -2052,6 +2077,11 @@ def parse_directory_reports(
         "inferred_part": inferred_part,
         "inferred_version": inferred_version,
     }
+    with _DIR_REPORTS_CACHE_LOCK:
+        if len(_DIR_REPORTS_CACHE) >= _DIR_REPORTS_CACHE_MAX:
+            _DIR_REPORTS_CACHE.clear()
+        _DIR_REPORTS_CACHE[dir_cache_key] = copy.deepcopy(result_dict)
+    return result_dict
 
 
 def _infer_ooc_metadata_from_tcl(directory: Path) -> tuple[str, str]:

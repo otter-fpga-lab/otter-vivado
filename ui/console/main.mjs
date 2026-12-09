@@ -142,6 +142,7 @@ const THEMES = [
 ];
 
 const THEME_STORAGE_KEY = "otter_vivado_console_theme";
+const LAST_STATE_CACHE_KEY = "otter_vivado_console_last_state_v1";
 
 const RESOURCE_KEYS = {
   lut: ["Slice LUTs", "CLB LUTs"],
@@ -218,6 +219,7 @@ const ui = {
   clockOffsetSec: 0,
   loadedHtmlFp: "",
   loadedWorkerPid: null,
+  lastStateEtag: "",
   silentErrStreak: 0,
   reloadingPage: false,
   toastTimer: null,
@@ -4822,18 +4824,53 @@ function applyIncomingState(payload) {
     }
   }
   setConnState("ready", "已同步", fmtTime(payload.server_time));
+  if (ui.transportMode === "http") {
+    try {
+      const compact = JSON.stringify(payload);
+      if (compact.length < 320000) {
+        window.localStorage?.setItem(LAST_STATE_CACHE_KEY, compact);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
   renderAll();
   tickLiveTimers();
   processAutoNotify(buildItems(ui.state));
 }
 
-async function transportGetState() {
+function hydrateCachedHttpState() {
+  if (ui.state) return;
+  try {
+    const raw = window.localStorage?.getItem(LAST_STATE_CACHE_KEY);
+    if (!raw) return;
+    const cached = JSON.parse(raw);
+    if (!cached || typeof cached !== "object") return;
+    ui.state = cached;
+    setConnState("connecting", "同步中");
+    renderAll();
+    tickLiveTimers();
+  } catch {
+    // ignore corrupt cache
+  }
+}
+
+async function transportGetState({ force = false } = {}) {
   if (ui.transportMode === "http") {
-    const resp = await fetch("/api/state", { cache: "no-store" });
+    const headers = {};
+    if (!force && ui.lastStateEtag) {
+      headers["If-None-Match"] = ui.lastStateEtag;
+    }
+    const resp = await fetch("/api/state", { cache: "no-store", headers });
+    if (resp.status === 304) {
+      return { __notModified: true };
+    }
+    const etag = resp.headers?.get?.("ETag") || "";
     const data = await resp.json().catch(() => null);
     if (!resp.ok) {
       throw new Error(data?.error || `HTTP ${resp.status}`);
     }
+    if (etag) ui.lastStateEtag = etag;
     return data;
   }
   const res = await app.callServerTool({
@@ -4883,8 +4920,12 @@ async function refreshState({ silent = false, force = false } = {}) {
   ui.inFlightState = true;
   const task = (async () => {
     try {
-      const state = await transportGetState();
-      if (state) {
+      const state = await transportGetState({ force });
+      if (state?.__notModified) {
+        ui.silentErrStreak = 0;
+        setConnState("ready", "已同步", fmtTime(Date.now() / 1000));
+        tickLiveTimers();
+      } else if (state) {
         applyIncomingState(state);
       }
     } catch (err) {
@@ -5926,7 +5967,8 @@ async function initHttpMode() {
   } catch {
     // Ignore malformed query string
   }
-  await refreshState({ silent: false });
+  hydrateCachedHttpState();
+  await refreshState({ silent: Boolean(ui.state), force: true });
   syncAutoRefresh();
 }
 

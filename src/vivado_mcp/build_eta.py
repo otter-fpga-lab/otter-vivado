@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import re
@@ -270,6 +271,11 @@ def _infer_impl_step_from_phase(line_low: str) -> str:
     return ""
 
 
+_PARSE_RUNME_CACHE_LOCK = threading.Lock()
+_PARSE_RUNME_CACHE: dict[tuple[str, int, int, str, str, int], dict[str, Any]] = {}
+_PARSE_RUNME_CACHE_MAX = 256
+
+
 def parse_runme_step_timings(
     log_path: Path,
     *,
@@ -296,7 +302,26 @@ def parse_runme_step_timings(
         "last_cmd": "",
         "route_phase_num": None,
     }
-    loaded = _read_log_session_text(Path(log_path), max_bytes=max_bytes)
+    p_log = Path(log_path)
+    cache_key: tuple[str, int, int, str, str, int] | None = None
+    try:
+        st = p_log.stat()
+        cache_key = (
+            os.path.normcase(os.path.abspath(p_log)),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            str(run_name or ""),
+            str(target_step or ""),
+            int(max_bytes),
+        )
+        with _PARSE_RUNME_CACHE_LOCK:
+            hit = _PARSE_RUNME_CACHE.get(cache_key)
+        if hit is not None:
+            return copy.deepcopy(hit)
+    except OSError:
+        pass
+
+    loaded = _read_log_session_text(p_log, max_bytes=max_bytes)
     if loaded is None:
         return empty
     session_text, sample_sig = loaded
@@ -342,187 +367,219 @@ def parse_runme_step_timings(
         line = raw_line.strip()
         if not line:
             continue
+        c0 = line[0]
 
-        if _RE_ERROR_LINE.match(line) or _RE_NONSTANDARD_FATAL.search(line):
+        if (c0 == "E" and line.startswith("ERROR:")) or (
+            (
+                "Abnormal" in line
+                or "EXCEPTION" in line
+                or "Segmentation" in line
+                or "memory" in line
+            )
+            and _RE_NONSTANDARD_FATAL.search(line)
+        ):
             has_error = True
-        if "Exiting Vivado" in line:
+        if c0 == "E" and "Exiting Vivado" in line:
             exited_vivado = True
 
-        m_el = _RE_ANY_ELAPSED.search(line)
-        if m_el:
-            el_val = _parse_elapsed_sec(m_el.group(1))
-            if el_val is not None:
-                latest_elapsed = el_val
+        has_time_s = "Time (s):" in line or "Time(s):" in line
+        if has_time_s or "elapsed" in line or "ELAPSED" in line:
+            m_el = _RE_ANY_ELAPSED.search(line)
+            if m_el:
+                el_val = _parse_elapsed_sec(m_el.group(1))
+                if el_val is not None:
+                    latest_elapsed = el_val
 
-        m_mem = _RE_PEAK_MEM.search(line)
-        if m_mem:
-            with contextlib.suppress(ValueError):
-                mem_val = round(float(m_mem.group(1)), 1)
-                if peak_mem_mb is None or mem_val > peak_mem_mb:
-                    peak_mem_mb = mem_val
+        if "peak" in line or "Peak" in line:
+            m_mem = _RE_PEAK_MEM.search(line)
+            if m_mem:
+                with contextlib.suppress(ValueError):
+                    mem_val = round(float(m_mem.group(1)), 1)
+                    if peak_mem_mb is None or mem_val > peak_mem_mb:
+                        peak_mem_mb = mem_val
 
-        m_it = _RE_INTERMEDIATE_TIMING.search(line)
-        if m_it:
-            with contextlib.suppress(ValueError):
-                intermediate_timing = {
-                    "wns": float(m_it.group(1)),
-                    "tns": float(m_it.group(2)),
-                    "whs": float(m_it.group(3)),
-                    "ths": float(m_it.group(4)),
-                }
+        if "WNS=" in line or "WNS =" in line or "Intermediate" in line:
+            m_it = _RE_INTERMEDIATE_TIMING.search(line)
+            if m_it:
+                with contextlib.suppress(ValueError):
+                    intermediate_timing = {
+                        "wns": float(m_it.group(1)),
+                        "tns": float(m_it.group(2)),
+                        "whs": float(m_it.group(3)),
+                        "ths": float(m_it.group(4)),
+                    }
 
-        # 1. Impl command / timing / completion
-        m_icmd = _RE_IMPL_CMD.match(line)
-        if m_icmd:
-            step = m_icmd.group(1).lower()
-            saw_impl = True
-            impl_saw_cmd = True
-            last_cmd = step
-            _add_unique(impl_seen, step)
-            if impl_active != step:
-                active_subphase = ""
-                if step == "route_design":
-                    route_phase_num = None
-            impl_active = step
-            continue
+        # 1. Impl / Synth / Generic Command lines
+        if c0 in "Cc" and ("Command:" in line or "command:" in line.lower()):
+            m_icmd = _RE_IMPL_CMD.match(line)
+            if m_icmd:
+                step = m_icmd.group(1).lower()
+                saw_impl = True
+                impl_saw_cmd = True
+                last_cmd = step
+                _add_unique(impl_seen, step)
+                if impl_active != step:
+                    active_subphase = ""
+                    if step == "route_design":
+                        route_phase_num = None
+                impl_active = step
+                continue
 
-        m_itime = _RE_IMPL_TIME.match(line)
-        if m_itime:
-            step = m_itime.group(1).lower()
-            sec = _parse_elapsed_sec(m_itime.group(2))
-            saw_impl = True
-            _add_unique(impl_seen, step)
-            _add_unique(impl_done_order, step)
-            if sec is not None:
-                impl_sec[step] = round(sec, 2)
-            if impl_active == step:
-                impl_active = ""
-                active_subphase = ""
-            continue
-
-        m_idone = _RE_IMPL_DONE.search(line)
-        if m_idone:
-            step = m_idone.group(1).lower()
-            saw_impl = True
-            _add_unique(impl_seen, step)
-            _add_unique(impl_done_order, step)
-            if impl_active == step:
-                impl_active = ""
-                active_subphase = ""
-            continue
-
-        # 2. Synth command / sub-stages / completion
-        if _RE_SYNTH_CMD.match(line) or line.lower().startswith("starting synth_design"):
-            saw_synth = True
-            if not synth_active:
-                synth_active = "elaborate"
-                _add_unique(synth_seen, "elaborate")
-            continue
-
-        m_stime = _RE_SYNTH_TIME.match(line)
-        if m_stime:
-            saw_synth = True
-            sec = _parse_elapsed_sec(m_stime.group(1))
-            if sec is not None:
-                synth_total = round(sec, 2)
-            synth_done_set.add("netlist")
-            _add_unique(synth_seen, "netlist")
-            if synth_active == "netlist":
-                synth_active = ""
-                active_subphase = ""
-            continue
-
-        if _RE_SYNTH_DONE.search(line) or "finished synth_design" in line.lower():
-            saw_synth = True
-            synth_completed_flag = True
-            synth_done_set.update(_SYNTH_ORDER)
-            for sid in _SYNTH_ORDER:
-                _add_unique(synth_seen, sid)
-            synth_active = ""
-            active_subphase = ""
-            continue
-
-        matched_synth_stage = False
-        for sid, pat in _SYNTH_START_PATTERNS:
-            if pat.match(line):
+            if _RE_SYNTH_CMD.match(line):
                 saw_synth = True
-                _add_unique(synth_seen, sid)
-                synth_done_set.discard(sid)
-                synth_cum.pop(sid, None)
-                idx = _SYNTH_INDEX[sid]
-                for prev_sid in _SYNTH_ORDER[:idx]:
-                    synth_done_set.add(prev_sid)
-                    _add_unique(synth_seen, prev_sid)
-                synth_active = sid
-                active_subphase = _clean_subphase(line)
-                matched_synth_stage = True
-                break
-        if matched_synth_stage:
-            continue
+                if not synth_active:
+                    synth_active = "elaborate"
+                    _add_unique(synth_seen, "elaborate")
+                continue
 
-        for sid, pat in _SYNTH_FINISH_PATTERNS:
-            m_sfin = pat.match(line)
-            if m_sfin:
+            m_gcmd = _RE_GENERIC_CMD.match(line)
+            if m_gcmd:
+                cmd_name = m_gcmd.group(1)
+                last_cmd = cmd_name
+                _add_unique(batch_order, cmd_name)
+                batch_active = cmd_name
+                active_subphase = ""
+                if impl_active and impl_active in impl_done_order:
+                    impl_active = ""
+                continue
+
+        if has_time_s:
+            m_itime = _RE_IMPL_TIME.match(line)
+            if m_itime:
+                step = m_itime.group(1).lower()
+                sec = _parse_elapsed_sec(m_itime.group(2))
+                saw_impl = True
+                _add_unique(impl_seen, step)
+                _add_unique(impl_done_order, step)
+                if sec is not None:
+                    impl_sec[step] = round(sec, 2)
+                if impl_active == step:
+                    impl_active = ""
+                    active_subphase = ""
+                continue
+
+            m_stime = _RE_SYNTH_TIME.match(line)
+            if m_stime:
                 saw_synth = True
-                _add_unique(synth_seen, sid)
-                idx = _SYNTH_INDEX[sid]
-                for prev_sid in _SYNTH_ORDER[: idx + 1]:
-                    synth_done_set.add(prev_sid)
-                    _add_unique(synth_seen, prev_sid)
-                el_raw = m_sfin.group(1)
-                if el_raw:
-                    el_sec = _parse_elapsed_sec(el_raw)
-                    if el_sec is not None:
-                        synth_cum[sid] = max(synth_cum.get(sid, 0.0), el_sec)
-                if synth_active == sid:
+                sec = _parse_elapsed_sec(m_stime.group(1))
+                if sec is not None:
+                    synth_total = round(sec, 2)
+                synth_done_set.add("netlist")
+                _add_unique(synth_seen, "netlist")
+                if synth_active == "netlist":
                     synth_active = ""
                     active_subphase = ""
-                matched_synth_stage = True
-                break
-        if matched_synth_stage:
-            continue
+                continue
 
-        # 3. Generic Command / Phase lines
-        m_gcmd = _RE_GENERIC_CMD.match(line)
-        if m_gcmd:
-            cmd_name = m_gcmd.group(1)
-            last_cmd = cmd_name
-            _add_unique(batch_order, cmd_name)
-            batch_active = cmd_name
-            active_subphase = ""
-            # Non-impl command after impl step completed clears active subphase
-            if impl_active and impl_active in impl_done_order:
-                impl_active = ""
-            continue
+            m_gtime = _RE_GENERIC_CMD_TIME.match(line)
+            if m_gtime:
+                cmd_name = m_gtime.group(1)
+                sec = _parse_elapsed_sec(m_gtime.group(2))
+                if cmd_name in batch_order:
+                    batch_done_set.add(cmd_name)
+                    if sec is not None:
+                        batch_sec[cmd_name] = round(sec, 2)
+                    if batch_active == cmd_name:
+                        batch_active = ""
+                continue
 
-        m_gtime = _RE_GENERIC_CMD_TIME.match(line)
-        if m_gtime:
-            cmd_name = m_gtime.group(1)
-            sec = _parse_elapsed_sec(m_gtime.group(2))
-            if cmd_name in batch_order:
-                batch_done_set.add(cmd_name)
-                if sec is not None:
-                    batch_sec[cmd_name] = round(sec, 2)
-                if batch_active == cmd_name:
-                    batch_active = ""
-            continue
+        if "completed" in line or "COMPLETED" in line or "Finished" in line or "finished" in line:
+            m_idone = _RE_IMPL_DONE.search(line)
+            if m_idone:
+                step = m_idone.group(1).lower()
+                saw_impl = True
+                _add_unique(impl_seen, step)
+                _add_unique(impl_done_order, step)
+                if impl_active == step:
+                    impl_active = ""
+                    active_subphase = ""
+                continue
 
-        m_phase = _RE_PHASE_LINE.match(line)
-        if m_phase:
-            cleaned = _clean_subphase(m_phase.group(1))
-            if cleaned:
-                active_subphase = cleaned
-            if impl_active == "route_design":
-                m_pnum = _RE_PHASE_NUM.match(line)
-                if m_pnum:
-                    with contextlib.suppress(ValueError):
-                        route_phase_num = float(m_pnum.group(1))
-            if not impl_saw_cmd and not saw_synth:
-                inferred_step = _infer_impl_step_from_phase(line.lower())
-                if inferred_step:
-                    saw_impl = True
-                    _add_unique(impl_seen, inferred_step)
-                    impl_active = inferred_step
+            if _RE_SYNTH_DONE.search(line) or "finished synth_design" in line.lower():
+                saw_synth = True
+                synth_completed_flag = True
+                synth_done_set.update(_SYNTH_ORDER)
+                for sid in _SYNTH_ORDER:
+                    _add_unique(synth_seen, sid)
+                synth_active = ""
+                active_subphase = ""
+                continue
+
+        if c0 in "Ss":
+            if line.lower().startswith("starting synth_design"):
+                saw_synth = True
+                if not synth_active:
+                    synth_active = "elaborate"
+                    _add_unique(synth_seen, "elaborate")
+                continue
+
+            matched_synth_stage = False
+            for sid, pat in _SYNTH_START_PATTERNS:
+                if pat.match(line):
+                    saw_synth = True
+                    _add_unique(synth_seen, sid)
+                    synth_done_set.discard(sid)
+                    synth_cum.pop(sid, None)
+                    idx = _SYNTH_INDEX[sid]
+                    for prev_sid in _SYNTH_ORDER[:idx]:
+                        synth_done_set.add(prev_sid)
+                        _add_unique(synth_seen, prev_sid)
+                    synth_active = sid
+                    active_subphase = _clean_subphase(line)
+                    matched_synth_stage = True
+                    break
+            if matched_synth_stage:
+                continue
+
+        if c0 in "Ff":
+            matched_synth_fin = False
+            for sid, pat in _SYNTH_FINISH_PATTERNS:
+                m_sfin = pat.match(line)
+                if m_sfin:
+                    saw_synth = True
+                    _add_unique(synth_seen, sid)
+                    idx = _SYNTH_INDEX[sid]
+                    for prev_sid in _SYNTH_ORDER[: idx + 1]:
+                        synth_done_set.add(prev_sid)
+                        _add_unique(synth_seen, prev_sid)
+                    el_raw = m_sfin.group(1)
+                    if el_raw:
+                        el_sec = _parse_elapsed_sec(el_raw)
+                        if el_sec is not None:
+                            synth_cum[sid] = max(synth_cum.get(sid, 0.0), el_sec)
+                    if synth_active == sid:
+                        synth_active = ""
+                        active_subphase = ""
+                    matched_synth_fin = True
+                    break
+            if matched_synth_fin:
+                continue
+
+        if c0 in "PpSs":
+            m_phase = _RE_PHASE_LINE.match(line)
+            if m_phase:
+                cleaned = _clean_subphase(m_phase.group(1))
+                if cleaned:
+                    active_subphase = cleaned
+                if impl_active == "route_design":
+                    m_pnum = _RE_PHASE_NUM.match(line)
+                    if m_pnum:
+                        with contextlib.suppress(ValueError):
+                            route_phase_num = float(m_pnum.group(1))
+                if not impl_saw_cmd and not saw_synth:
+                    inferred_step = _infer_impl_step_from_phase(line.lower())
+                    if inferred_step:
+                        saw_impl = True
+                        _add_unique(impl_seen, inferred_step)
+                        impl_active = inferred_step
+
+    def _store_and_return(result: dict[str, Any]) -> dict[str, Any]:
+        if cache_key is not None:
+            with _PARSE_RUNME_CACHE_LOCK:
+                if len(_PARSE_RUNME_CACHE) >= _PARSE_RUNME_CACHE_MAX:
+                    _PARSE_RUNME_CACHE.clear()
+                _PARSE_RUNME_CACHE[cache_key] = copy.deepcopy(result)
+        return result
 
     # Determine flow
     flow = ""
@@ -576,25 +633,27 @@ def parse_runme_step_timings(
             or ("write_bitstream" in done_set)
             or ("route_design" in done_set and target_low in {"", "route_design"})
         )
-        return {
-            "flow": "impl",
-            "active_step_id": "" if is_completed and not impl_active else impl_active,
-            "active_subphase": "" if is_completed and not impl_active else active_subphase,
-            "completed_step_ids": impl_done_order,
-            "completed_steps_sec": impl_sec,
-            "seen_steps": impl_seen,
-            "total_sec": total_sec,
-            "latest_log_elapsed_sec": latest_elapsed,
-            "exited_vivado": exited_vivado,
-            "is_completed": is_completed,
-            "has_error": has_error,
-            "sample_sig": sample_sig,
-            "batch_steps": [],
-            "peak_mem_mb": peak_mem_mb,
-            "intermediate_timing": intermediate_timing,
-            "last_cmd": last_cmd,
-            "route_phase_num": route_phase_num,
-        }
+        return _store_and_return(
+            {
+                "flow": "impl",
+                "active_step_id": "" if is_completed and not impl_active else impl_active,
+                "active_subphase": "" if is_completed and not impl_active else active_subphase,
+                "completed_step_ids": impl_done_order,
+                "completed_steps_sec": impl_sec,
+                "seen_steps": impl_seen,
+                "total_sec": total_sec,
+                "latest_log_elapsed_sec": latest_elapsed,
+                "exited_vivado": exited_vivado,
+                "is_completed": is_completed,
+                "has_error": has_error,
+                "sample_sig": sample_sig,
+                "batch_steps": [],
+                "peak_mem_mb": peak_mem_mb,
+                "intermediate_timing": intermediate_timing,
+                "last_cmd": last_cmd,
+                "route_phase_num": route_phase_num,
+            }
+        )
 
     if flow == "synth":
         completed_steps_sec: dict[str, float] = {}
@@ -630,25 +689,27 @@ def parse_runme_step_timings(
         elif synth_total is not None:
             total_sec_synth = round(synth_total, 2)
 
-        return {
-            "flow": "synth",
-            "active_step_id": synth_active,
-            "active_subphase": "" if is_completed else active_subphase,
-            "completed_step_ids": completed_ids,
-            "completed_steps_sec": completed_steps_sec,
-            "seen_steps": synth_seen,
-            "total_sec": total_sec_synth,
-            "latest_log_elapsed_sec": latest_elapsed,
-            "exited_vivado": exited_vivado,
-            "is_completed": is_completed,
-            "has_error": has_error,
-            "sample_sig": sample_sig,
-            "batch_steps": [],
-            "peak_mem_mb": peak_mem_mb,
-            "intermediate_timing": intermediate_timing,
-            "last_cmd": last_cmd,
-            "route_phase_num": route_phase_num,
-        }
+        return _store_and_return(
+            {
+                "flow": "synth",
+                "active_step_id": synth_active,
+                "active_subphase": "" if is_completed else active_subphase,
+                "completed_step_ids": completed_ids,
+                "completed_steps_sec": completed_steps_sec,
+                "seen_steps": synth_seen,
+                "total_sec": total_sec_synth,
+                "latest_log_elapsed_sec": latest_elapsed,
+                "exited_vivado": exited_vivado,
+                "is_completed": is_completed,
+                "has_error": has_error,
+                "sample_sig": sample_sig,
+                "batch_steps": [],
+                "peak_mem_mb": peak_mem_mb,
+                "intermediate_timing": intermediate_timing,
+                "last_cmd": last_cmd,
+                "route_phase_num": route_phase_num,
+            }
+        )
 
     if flow == "batch":
         completed_ids = [c for c in batch_order if c in batch_done_set]
@@ -657,27 +718,29 @@ def parse_runme_step_timings(
             completed_ids = list(batch_order)
             batch_active = ""
         total_sec_batch = round(sum(batch_sec.values()), 2) if batch_sec else None
-        return {
-            "flow": "batch",
-            "active_step_id": batch_active,
-            "active_subphase": "" if is_completed else active_subphase,
-            "completed_step_ids": completed_ids,
-            "completed_steps_sec": batch_sec,
-            "seen_steps": batch_order,
-            "total_sec": total_sec_batch,
-            "latest_log_elapsed_sec": latest_elapsed,
-            "exited_vivado": exited_vivado,
-            "is_completed": is_completed,
-            "has_error": has_error,
-            "sample_sig": sample_sig,
-            "batch_steps": batch_order,
-            "peak_mem_mb": peak_mem_mb,
-            "intermediate_timing": intermediate_timing,
-            "last_cmd": last_cmd,
-            "route_phase_num": route_phase_num,
-        }
+        return _store_and_return(
+            {
+                "flow": "batch",
+                "active_step_id": batch_active,
+                "active_subphase": "" if is_completed else active_subphase,
+                "completed_step_ids": completed_ids,
+                "completed_steps_sec": batch_sec,
+                "seen_steps": batch_order,
+                "total_sec": total_sec_batch,
+                "latest_log_elapsed_sec": latest_elapsed,
+                "exited_vivado": exited_vivado,
+                "is_completed": is_completed,
+                "has_error": has_error,
+                "sample_sig": sample_sig,
+                "batch_steps": batch_order,
+                "peak_mem_mb": peak_mem_mb,
+                "intermediate_timing": intermediate_timing,
+                "last_cmd": last_cmd,
+                "route_phase_num": route_phase_num,
+            }
+        )
 
-    return empty
+    return _store_and_return(empty)
 
 
 def _has_step_signals(parsed: dict[str, Any]) -> bool:

@@ -1483,3 +1483,57 @@ def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
     )
     assert "desktop-win-controls" in built_html
     assert "win-resize-edge" in built_html
+    assert "If-None-Match" in built_html
+
+
+def test_detached_mid_impl_failure_promotes_impl_stage_and_stops_sub_runs(tmp_path):
+    from vivado_mcp.build_pipeline import compute_build_pipeline
+
+    proj_dir = tmp_path / "PRJ_DEMO"
+    runs_dir = proj_dir / "PRJ_DEMO.runs"
+    synth_dir = runs_dir / "synth_1"
+    impl_dir = runs_dir / "impl_1"
+    synth_dir.mkdir(parents=True)
+    impl_dir.mkdir(parents=True)
+    (proj_dir / "PRJ_DEMO.xpr").write_text("<Project/>", encoding="utf-8")
+    (synth_dir / "runme.log").write_text(
+        "# Start of session at: Wed Dec  9 14:00:00 2026\n"
+        "Command: synth_design -top TOP -part xczu7ev-ffvc1156-2-i\n"
+        "synth_design: Time (s): cpu = 00:01:00 ; elapsed = 00:01:10 . Memory (MB): peak = 2100.0\n"
+        "INFO: [Common 17-206] Exiting Vivado\n",
+        encoding="utf-8",
+    )
+    (synth_dir / ".vivado.end.rst").write_text("done", encoding="utf-8")
+    (impl_dir / "runme.log").write_text(
+        "# Start of session at: Wed Dec  9 14:02:00 2026\n"
+        "Command: init_design\n"
+        "init_design: Time (s): cpu = 00:00:10 ; elapsed = 00:00:10 . Memory (MB): peak = 3000.0\n"
+        "Command: opt_design\n"
+        "opt_design: Time (s): cpu = 00:00:20 ; elapsed = 00:00:20 . Memory (MB): peak = 4200.0\n"
+        "Command: place_design\n"
+        "Phase 2.5.2 Physical Synthesis In Placer\n"
+        "Memory (MB): peak = 9634.0\n",
+        encoding="utf-8",
+    )
+    item = {
+        "job_id": "20261209_140000_tcl_deadbeef",
+        "kind": "batch_tcl",
+        "status": "failed",
+        "project": "PRJ_DEMO",
+        "xpr_path": str(proj_dir / "PRJ_DEMO.xpr"),
+        "runs_dir": str(runs_dir),
+        "error_message": "MCP 服务重启后历史进程已脱离托管，结果未确认",
+        "diagnostics": {"errors": 0, "critical_warnings": 0, "warnings": 0},
+        "elapsed_sec": 1800.0,
+    }
+    pipe = compute_build_pipeline(item, source="batch_job")
+    assert pipe is not None
+    assert "工程与 BD" not in pipe["headline"]
+    assert "布局布线" in pipe["headline"]
+    assert "中断" in pipe["headline"]
+    assert pipe["problem"]["category"] == "detached"
+    assert pipe["problem"]["stage_id"] == "impl"
+    impl_stage = next(s for s in pipe["stages"] if s["id"] == "impl")
+    assert impl_stage["state"] == "failed"
+    impl_sub = next(r for r in pipe["sub_runs"] if r["name"] == "impl_1")
+    assert impl_sub["state"] == "failed"

@@ -172,6 +172,14 @@ async def run_console_cli(args) -> None:
             reload_task = asyncio.create_task(
                 _standalone_auto_reload_loop(app_ctx, server, actual_port)
             )
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            async def _prewarm_state() -> None:
+                from vivado_mcp.tools.console_app_tools import collect_console_state
+
+                with contextlib.suppress(Exception):
+                    await collect_console_state(app_ctx)
+
+            asyncio.create_task(_prewarm_state())
         print(url, flush=True)
         if not no_browser:
             await asyncio.to_thread(

@@ -590,6 +590,13 @@ def _inspect_run_subdir_fast(
             info["state"] = "failed"
         elif parsed.get("is_completed") and not parsed.get("has_error") and state != "active":
             info["state"] = "done"
+        elif (
+            e_mt is None
+            and not parsed.get("is_completed")
+            and bool(parsed.get("active_step_id"))
+            and state != "active"
+        ):
+            info["state"] = "active" if job_running else "failed"
 
         errs, cws, phase = _count_log_diags_fast(log_f)
         info["errors"] = errs
@@ -865,7 +872,19 @@ def _build_problem(
         if cp and not cp.startswith("[child]"):
             sub_disp = cp[:72]
 
-    if crash_cat == "windows_heap_oom":
+    is_detached = (
+        is_failed
+        and not code
+        and not is_crash
+        and errors == 0
+        and ("脱离托管" in message or "监控中断" in message)
+    )
+    if is_detached:
+        suggestions.append(
+            "该记录源于原宿主/MCP 重启后失去对历史进程的托管监控，通常不是 RTL 或时序设计报错；"
+            "请核对对应阶段日志或进程页，确认原 Vivado 已退出后再重新发起构建。"
+        )
+    elif crash_cat == "windows_heap_oom":
         if (
             step_disp == "route_design"
             or "route" in sub_disp.lower()
@@ -909,7 +928,10 @@ def _build_problem(
         loc_part = f"{stage_label} · {step_disp}"
 
     if is_failed:
-        if crash_cat == "windows_heap_oom":
+        if is_detached:
+            summary = f"原构建会话在「{loc_part}」中断（宿主重启脱离托管）"
+            short_tag = f"托管中断 · {step_disp or stage_label}"
+        elif crash_cat == "windows_heap_oom":
             summary = f"在「{loc_part}」发生 0xC0000374 堆/内存崩溃"
             short_tag = f"崩溃 0xC0000374 · {step_disp or stage_label}"
         elif exit_hex:
@@ -940,7 +962,9 @@ def _build_problem(
         "failed_subphase": sub_disp,
         "summary": summary,
         "short_tag": short_tag,
-        "category": crash_cat or ("tcl_error" if code else "error"),
+        "category": (
+            "detached" if is_detached else (crash_cat or ("tcl_error" if code else "error"))
+        ),
         "is_crash": is_crash,
         "exit_code": exit_code,
         "exit_code_hex": exit_hex,
@@ -1671,6 +1695,24 @@ def compute_build_pipeline(
                         failed_log_path = first_bad_ooc.get("log_path") or ""
                 break
 
+        # If the overall job failed/cancelled while a stage was still marked "active"
+        # (e.g., process killed or detached mid-place/route before .vivado.end.rst),
+        # promote that active stage to "failed" instead of falsely blaming "工程与 BD".
+        if norm_status in {"failed", "cancelled"} and not failed_stage_id:
+            target_st = next((s for s in stages if s["state"] == "active"), None)
+            if target_st is not None:
+                target_st["state"] = "failed"
+                failed_stage_id = target_st["id"]
+                failed_stage_label = target_st["label"]
+                failed_log_path = str(target_st.get("log_path") or "")
+                if failed_stage_id == "impl":
+                    impl_disp = "failed"
+                elif failed_stage_id == "synth":
+                    synth_disp = "failed"
+                elif failed_stage_id == "bitstream":
+                    bit_st = "failed"
+                active_stage_id = ""
+
         focus_run_elapsed: float | None = None
         if active_stage_id == "impl" or (not active_stage_id and impl_disp in {"done", "failed"}):
             focus_flow = "impl"
@@ -1816,8 +1858,17 @@ def compute_build_pipeline(
             )
             exit_hex_hdr, crash_cat_hdr, _ = _decode_crash_exit_code(item.get("exit_code"))
             loc_hdr = f"{f_lbl} · {failed_step_hint}" if failed_step_hint else f_lbl
+            raw_err_msg = str(item.get("error_message") or "")
+            is_detached_hdr = (
+                not exit_hex_hdr
+                and not crash_cat_hdr
+                and int((item.get("diagnostics") or {}).get("errors") or 0) == 0
+                and ("脱离托管" in raw_err_msg or "监控中断" in raw_err_msg)
+            )
             if norm_status == "cancelled":
                 headline = f"任务已取消（停在 {loc_hdr}）"
+            elif is_detached_hdr:
+                headline = f"构建会话在「{loc_hdr}」中断（宿主重启脱离托管）"
             elif crash_cat_hdr == "windows_heap_oom":
                 headline = f"构建在「{loc_hdr}」发生 0xC0000374 堆/内存崩溃"
             elif exit_hex_hdr:
@@ -1977,15 +2028,20 @@ def compute_build_pipeline(
                     key=lambda o: (0 if o["state"] == "failed" else 1, o["name"].lower()),
                 )
                 for o in attn_oocs[:6]:
+                    o_state = (
+                        "failed"
+                        if (norm_status in {"failed", "cancelled"} and o["state"] == "active")
+                        else o["state"]
+                    )
                     sub_runs.append(
                         {
                             "name": f"  └ {o['name']}",
                             "kind": "ooc",
-                            "state": o["state"],
-                            "phase": o["phase"] or ("失败" if o["state"] == "failed" else "综合中"),
+                            "state": o_state,
+                            "phase": o["phase"] or ("失败" if o_state == "failed" else "综合中"),
                             "elapsed_sec": o["elapsed_sec"],
                             "started_at": _active_started_at(
-                                o["state"], o.get("started_at"), o["elapsed_sec"]
+                                o_state, o.get("started_at"), o["elapsed_sec"]
                             ),
                             "errors": o["errors"],
                             "cw": o["cw"],
@@ -2000,6 +2056,8 @@ def compute_build_pipeline(
                 if main_info is not None:
                     fallback_phase = synth_detail if kind_lbl == "synth" else impl_detail
                     m_state = synth_disp if kind_lbl == "synth" else impl_disp
+                    if norm_status in {"failed", "cancelled"} and m_state == "active":
+                        m_state = "failed"
                     sub_runs.append(
                         {
                             "name": main_info["name"],

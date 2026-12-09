@@ -90,10 +90,12 @@ _EXTERNAL_ALLOWED_ROOTS: list[Path] = []
 _STATE_CACHE_LOCK = threading.Lock()
 _INSTALLS_CACHE: tuple[float, tuple[str, str], dict[str, Any]] | None = None
 _TELEMETRY_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
+_SESSIONS_CACHE: tuple[float, int, list[dict[str, Any]]] | None = None
 _PROJECT_CTX_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
 _ENRICH_ITEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _INSTALLS_TTL_SEC = 60.0
 _TELEMETRY_TTL_SEC = 1.5
+_SESSIONS_TTL_SEC = 3.0
 _PROJECT_CTX_TTL_SEC = 5.0
 _ORIG_LIST_VIVADO_INSTALLATIONS = list_vivado_installations
 _ORIG_COLLECT_SYSTEM_TELEMETRY = collect_system_telemetry
@@ -133,9 +135,10 @@ _ENRICH_CACHED_FIELDS = (
 
 def invalidate_console_caches() -> None:
     """清空控制台短期聚合缓存（任务变更、提取模块资源或进程清理后立即生效）。"""
-    global _TELEMETRY_CACHE
+    global _TELEMETRY_CACHE, _SESSIONS_CACHE
     with _STATE_CACHE_LOCK:
         _TELEMETRY_CACHE = None
+        _SESSIONS_CACHE = None
         _PROJECT_CTX_CACHE.clear()
         _ENRICH_ITEM_CACHE.clear()
 
@@ -1441,13 +1444,29 @@ async def collect_console_state(
                 await ensure_console_http(app_ctx, open_browser=False)
 
     async def _safe_sessions() -> list[dict[str, Any]]:
+        global _SESSIONS_CACHE
+        use_sess_cache = not os.environ.get("PYTEST_CURRENT_TEST")
+        sm_id = id(app_ctx.session_manager)
+        if use_sess_cache:
+            now_s = time.monotonic()
+            with _STATE_CACHE_LOCK:
+                if (
+                    _SESSIONS_CACHE is not None
+                    and _SESSIONS_CACHE[1] == sm_id
+                    and (now_s - _SESSIONS_CACHE[0]) < _SESSIONS_TTL_SEC
+                ):
+                    return copy.deepcopy(_SESSIONS_CACHE[2])
         try:
-            return await app_ctx.session_manager.list_sessions(probe_external=True)
+            res = await app_ctx.session_manager.list_sessions(probe_external=True)
         except Exception:
             try:
-                return await app_ctx.session_manager.list_sessions(probe_external=False)
+                res = await app_ctx.session_manager.list_sessions(probe_external=False)
             except Exception:
-                return []
+                res = []
+        if use_sess_cache:
+            with _STATE_CACHE_LOCK:
+                _SESSIONS_CACHE = (time.monotonic(), sm_id, copy.deepcopy(res))
+        return res
 
     def _safe_remote_runs() -> list[dict[str, Any]]:
         shared_reg = getattr(app_ctx, "shared_registry", None)
