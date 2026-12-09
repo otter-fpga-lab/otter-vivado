@@ -2358,6 +2358,21 @@ function renderPipelineSection(item) {
   if (prob) {
     const codeTag = prob.code ? `[${prob.code}] ` : "";
     const fileTag = prob.file_hint ? ` · ${prob.file_hint}` : "";
+    const hexTag = prob.exit_code_hex ? `<span class="pipe-clue-chip">${escapeHtml(prob.exit_code_hex)}</span>` : "";
+    const subTag = prob.failed_subphase ? `<span class="pipe-clue-chip">停在 ${escapeHtml(prob.failed_subphase)}</span>` : "";
+    const clueChips = [
+      hexTag,
+      subTag,
+      ...(Array.isArray(prob.env_clues) ? prob.env_clues : []).map(
+        (c) => `<span class="pipe-clue-chip">${escapeHtml(c)}</span>`
+      ),
+    ]
+      .filter(Boolean)
+      .join("");
+    const sugs = Array.isArray(prob.suggestions) ? prob.suggestions.filter(Boolean) : [];
+    const sugsHtml = sugs.length
+      ? `<ul class="pipe-problem-sugs">${sugs.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>`
+      : "";
     probHtml = `
       <div class="pipe-problem" role="alert">
         <div class="pipe-problem-top">
@@ -2368,7 +2383,31 @@ function renderPipelineSection(item) {
           </div>
         </div>
         <div class="pipe-problem-msg">${escapeHtml(codeTag + (prob.message || ""))}</div>
+        ${clueChips ? `<div class="pipe-problem-clues">${clueChips}</div>` : ""}
+        ${sugsHtml}
       </div>`;
+  }
+
+  let prevCrashHtml = "";
+  const projRuns = item._projectGroup?.allRuns || [];
+  if (projRuns.length > 1 && item._activeRunUid) {
+    const curIdx = projRuns.findIndex((r) => r.uid === item._activeRunUid);
+    const prevRun = curIdx >= 0 && curIdx + 1 < projRuns.length ? projRuns[curIdx + 1] : null;
+    if (prevRun && statusBucket(prevRun.status) === "failed") {
+      const pProb = prevRun.pipeline?.problem || {};
+      const pTag = pProb.short_tag || pProb.summary || "上次运行失败";
+      const pWhere = pProb.failed_subphase ? `（停在 ${pProb.failed_subphase}）` : "";
+      const pGoal = item.goal ? ` → 本次策略：${item.goal}` : "";
+      prevCrashHtml = `
+        <div class="prev-crash-banner">
+          <div class="prev-crash-body">
+            <span class="prev-crash-tag">↩ 上次复盘关联</span>
+            <span class="mono muted">${escapeHtml(fmtTime(prevRun.startedAt))}</span>
+            <span>${escapeHtml(pTag + pWhere + pGoal)}</span>
+          </div>
+          <button type="button" class="btn sm" data-select-run="${escapeHtml(prevRun.uid)}">查看上次原因</button>
+        </div>`;
+    }
   }
 
   let runsHtml = "";
@@ -2428,6 +2467,7 @@ function renderPipelineSection(item) {
           </div>
           ${stepperHtml}
           ${subBoxHtml}
+          ${prevCrashHtml}
           ${probHtml}
           ${runsHtml}
         </div>
@@ -2518,8 +2558,9 @@ function renderResultVerdictStrip(item) {
       ? `原计划：${planLbl}`
       : item.scriptLabel || "Vivado 任务";
 
-  // 2. Timing verdict
+  // 2. Timing verdict (show live intermediate WNS while routing before final report)
   const timingOk = t.parse_status === "ok" && typeof t.wns === "number";
+  const interT = pipe.intermediate_timing || null;
   let tTitle = "暂无时序报告";
   let tSub = "未产出 timing_summary";
   let tTone = "na";
@@ -2530,6 +2571,13 @@ function renderResultVerdictStrip(item) {
       typeof t.whs === "number"
         ? `Hold WHS ${fmtSlack(t.whs)} ns${typeof t.failing_endpoints === "number" && t.failing_endpoints > 0 ? ` · 失败端点 ${t.failing_endpoints}` : ""}`
         : `阶段 ${t.stage || "unknown"}`;
+  } else if (interT && typeof interT.wns === "number") {
+    tTone = interT.wns >= 0 ? "ok" : "warn";
+    tTitle = `实时中间 WNS ${fmtSlack(interT.wns)} ns`;
+    tSub =
+      typeof interT.whs === "number"
+        ? `中间 Hold ${fmtSlack(interT.whs)} ns · 布线收敛中`
+        : "布线中间估测，终值见完结报告";
   }
 
   // 3. Resource pressure
@@ -2715,7 +2763,7 @@ function renderProjectHistorySection(item) {
         statusBucket(b.status) === "running"
           ? b.pipeline?.headline || "运行中"
           : statusBucket(b.status) === "failed"
-            ? b.pipeline?.problem?.summary || "执行失败"
+            ? b.pipeline?.problem?.short_tag || b.pipeline?.problem?.summary || "执行失败"
             : hasWns
               ? `${b.timing.met ? "通过" : "违例"} ${fmtSlack(b.timing.wns)} ns`
               : b.pipeline?.headline?.replace(/^已完成：/, "完成 · ") || STATUS_LABELS[b.status] || "完成";

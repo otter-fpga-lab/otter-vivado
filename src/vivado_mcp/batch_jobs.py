@@ -3242,10 +3242,30 @@ class BatchJobRegistry:
             if not has_exiting:
                 forensics["silent_exit_suspected"] = True
                 if job.exit_code in (3221226356, -1073740940, 0xC0000374):
+                    forensics["exit_code_hex"] = "0xC0000374"
                     forensics["reason"] = (
                         "命中 Windows 堆/虚拟内存提交上限崩溃 (0xC0000374)："
-                        "物理内存可能仍有余量，但可用虚拟提交不足；"
-                        "建议将 launch_runs -jobs 降至 2 并设置 set_param general.maxThreads 4。"
+                        "物理内存可能仍有余量，但多线程路由或可用虚拟提交触发堆损坏；"
+                        "建议将 launch_runs -jobs 降至 2、设置 set_param general.maxThreads 4，"
+                        "并在 route_design 前挂单线程钩子 (set_param general.maxThreads 1)。"
+                    )
+                elif job.exit_code in (3221225477, -1073741819, 0xC0000005):
+                    forensics["exit_code_hex"] = "0xC0000005"
+                    forensics["reason"] = (
+                        "命中 Windows 非法内存访问崩溃 (0xC0000005 ACCESS_VIOLATION)："
+                        "常见于增量检查点/ILA 重布线或多线程冲突；建议关闭多线程 (maxThreads=1) "
+                        "或更换干净检查点后重试。"
+                    )
+                elif job.exit_code in (3221225725, -1073741571, 0xC00000FD):
+                    forensics["exit_code_hex"] = "0xC00000FD"
+                    forensics["reason"] = (
+                        "命中 Windows 堆栈溢出崩溃 (0xC00000FD STACK_OVERFLOW)："
+                        "请检查深度递归约束/网表展开或降低并发线程数。"
+                    )
+                elif job.exit_code in (3221225786, -1073741510, 0xC000013A):
+                    forensics["exit_code_hex"] = "0xC000013A"
+                    forensics["reason"] = (
+                        "进程收到外部控制台中断 (0xC000013A STATUS_CONTROL_C_EXIT) 而中止。"
                     )
                 elif not (log_file and log_file.is_file() and log_file.stat().st_size > 0):
                     forensics["reason"] = (
@@ -3472,7 +3492,8 @@ class BatchJobRegistry:
                 tcl_args=targs,
             )
             if rdirs:
-                cres = scan_child_runs_progress(rdirs)
+                min_mt = (started_at - 15.0) if started_at > 0 else 0.0
+                cres = scan_child_runs_progress(rdirs, min_mtime=min_mt)
                 if cres and cres[0]:
                     child_phase = cres[0]
         with self._lock:
@@ -3888,7 +3909,10 @@ class BatchJobRegistry:
                     tcl_args=list(job.tcl_args),
                 )
             if child_runs_dirs:
-                child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
+                min_mt = (job.started_at - 15.0) if job.started_at > 0 else 0.0
+                child_res = await asyncio.to_thread(
+                    scan_child_runs_progress, child_runs_dirs, min_mtime=min_mt
+                )
                 if child_res is not None:
                     c_text, c_mtime = child_res
                     if c_text:

@@ -172,6 +172,15 @@ _RE_ANY_ELAPSED = re.compile(
     re.IGNORECASE,
 )
 _RE_PHASE_LINE = re.compile(r"^\s*(Phase\s+\d+(?:\.\d+)?\b[^|]*|Starting\s+[^:]+)", re.IGNORECASE)
+_RE_PHASE_NUM = re.compile(r"^\s*Phase\s+(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_RE_PEAK_MEM = re.compile(r"Memory\s*\(MB\)\s*:\s*peak\s*=\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RE_INTERMEDIATE_TIMING = re.compile(
+    r"Intermediate\s+Timing\s+Summary\s*\|\s*WNS\s*=\s*([-+]?\d+(?:\.\d+)?)\s*"
+    r"\|\s*TNS\s*=\s*([-+]?\d+(?:\.\d+)?)\s*"
+    r"\|\s*WHS\s*=\s*([-+]?\d+(?:\.\d+)?)\s*"
+    r"\|\s*THS\s*=\s*([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 _RE_ERROR_LINE = re.compile(r"^\s*ERROR:\s*")
 _RE_NONSTANDARD_FATAL = re.compile(
     r"Abnormal program termination|EXCEPTION_ACCESS_VIOLATION|Segmentation fault|Out of memory",
@@ -282,6 +291,10 @@ def parse_runme_step_timings(
         "has_error": False,
         "sample_sig": "",
         "batch_steps": [],
+        "peak_mem_mb": None,
+        "intermediate_timing": None,
+        "last_cmd": "",
+        "route_phase_num": None,
     }
     loaded = _read_log_session_text(Path(log_path), max_bytes=max_bytes)
     if loaded is None:
@@ -316,6 +329,10 @@ def parse_runme_step_timings(
 
     active_subphase = ""
     latest_elapsed: float | None = None
+    peak_mem_mb: float | None = None
+    intermediate_timing: dict[str, float] | None = None
+    last_cmd = ""
+    route_phase_num: float | None = None
 
     def _add_unique(lst: list[str], item: str) -> None:
         if item and item not in lst:
@@ -337,15 +354,35 @@ def parse_runme_step_timings(
             if el_val is not None:
                 latest_elapsed = el_val
 
+        m_mem = _RE_PEAK_MEM.search(line)
+        if m_mem:
+            with contextlib.suppress(ValueError):
+                mem_val = round(float(m_mem.group(1)), 1)
+                if peak_mem_mb is None or mem_val > peak_mem_mb:
+                    peak_mem_mb = mem_val
+
+        m_it = _RE_INTERMEDIATE_TIMING.search(line)
+        if m_it:
+            with contextlib.suppress(ValueError):
+                intermediate_timing = {
+                    "wns": float(m_it.group(1)),
+                    "tns": float(m_it.group(2)),
+                    "whs": float(m_it.group(3)),
+                    "ths": float(m_it.group(4)),
+                }
+
         # 1. Impl command / timing / completion
         m_icmd = _RE_IMPL_CMD.match(line)
         if m_icmd:
             step = m_icmd.group(1).lower()
             saw_impl = True
             impl_saw_cmd = True
+            last_cmd = step
             _add_unique(impl_seen, step)
             if impl_active != step:
                 active_subphase = ""
+                if step == "route_design":
+                    route_phase_num = None
             impl_active = step
             continue
 
@@ -449,6 +486,7 @@ def parse_runme_step_timings(
         m_gcmd = _RE_GENERIC_CMD.match(line)
         if m_gcmd:
             cmd_name = m_gcmd.group(1)
+            last_cmd = cmd_name
             _add_unique(batch_order, cmd_name)
             batch_active = cmd_name
             active_subphase = ""
@@ -474,6 +512,11 @@ def parse_runme_step_timings(
             cleaned = _clean_subphase(m_phase.group(1))
             if cleaned:
                 active_subphase = cleaned
+            if impl_active == "route_design":
+                m_pnum = _RE_PHASE_NUM.match(line)
+                if m_pnum:
+                    with contextlib.suppress(ValueError):
+                        route_phase_num = float(m_pnum.group(1))
             if not impl_saw_cmd and not saw_synth:
                 inferred_step = _infer_impl_step_from_phase(line.lower())
                 if inferred_step:
@@ -547,6 +590,10 @@ def parse_runme_step_timings(
             "has_error": has_error,
             "sample_sig": sample_sig,
             "batch_steps": [],
+            "peak_mem_mb": peak_mem_mb,
+            "intermediate_timing": intermediate_timing,
+            "last_cmd": last_cmd,
+            "route_phase_num": route_phase_num,
         }
 
     if flow == "synth":
@@ -597,6 +644,10 @@ def parse_runme_step_timings(
             "has_error": has_error,
             "sample_sig": sample_sig,
             "batch_steps": [],
+            "peak_mem_mb": peak_mem_mb,
+            "intermediate_timing": intermediate_timing,
+            "last_cmd": last_cmd,
+            "route_phase_num": route_phase_num,
         }
 
     if flow == "batch":
@@ -620,6 +671,10 @@ def parse_runme_step_timings(
             "has_error": has_error,
             "sample_sig": sample_sig,
             "batch_steps": batch_order,
+            "peak_mem_mb": peak_mem_mb,
+            "intermediate_timing": intermediate_timing,
+            "last_cmd": last_cmd,
+            "route_phase_num": route_phase_num,
         }
 
     return empty

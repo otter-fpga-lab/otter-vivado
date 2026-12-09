@@ -3372,6 +3372,62 @@ td.mono {
   gap: 8px;
   flex-wrap: wrap;
 }
+.pipe-problem-clues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.pipe-clue-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: color-mix(in srgb, var(--red) 14%, var(--group));
+  color: var(--label-2);
+  border: 1px solid color-mix(in srgb, var(--red) 28%, transparent);
+}
+.pipe-problem-sugs {
+  margin: 4px 0 0;
+  padding: 6px 10px 6px 22px;
+  border-radius: 6px;
+  background: var(--group);
+  border: 1px solid var(--hairline);
+  font-size: 11.5px;
+  color: var(--label-2);
+  line-height: 1.5;
+}
+.pipe-problem-sugs li + li {
+  margin-top: 3px;
+}
+.prev-crash-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--tx) 40%, transparent);
+  background: color-mix(in srgb, var(--tx) 10%, transparent);
+  font-size: 11.5px;
+  color: var(--label);
+}
+.prev-crash-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.prev-crash-tag {
+  font-weight: 650;
+  color: var(--tx);
+  white-space: nowrap;
+}
 
 .pipe-runs-det {
   border-top: 1px solid var(--hairline);

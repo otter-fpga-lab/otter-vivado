@@ -88,6 +88,17 @@ _RE_TCL_PROJ = re.compile(
     r"update_compile_order|upgrade_ip|create_ip|validate_bd_design)\b",
     re.IGNORECASE,
 )
+_RE_TCL_LAUNCH_RUNS = re.compile(r"\blaunch_runs\b", re.IGNORECASE)
+_RE_TCL_OPEN_DCP = re.compile(r"\bopen_checkpoint\b", re.IGNORECASE)
+_RE_TCL_DEBUG_CORE = re.compile(
+    r"\b(?:create_debug_core|implement_debug_core|write_debug_probes)\b",
+    re.IGNORECASE,
+)
+_RE_TCL_INCR = re.compile(r"\bread_checkpoint\b[^\r\n]*-incremental\b", re.IGNORECASE)
+_RE_TCL_MAX_THREADS = re.compile(
+    r"\bset_param\s+general\.maxThreads\s+(\d+)\b",
+    re.IGNORECASE,
+)
 _RE_TCL_XSA = re.compile(r"\bwrite_hw_platform\b", re.IGNORECASE)
 _RE_TCL_REPORT = re.compile(
     r"\breport_(?:utilization|timing_summary|clock_interaction|drc|power)\b",
@@ -185,6 +196,11 @@ def parse_tcl_intent(
     has_proj = False
     has_xsa = False
     has_report = False
+    has_open_dcp = False
+    has_launch_runs = False
+    has_debug_core = False
+    has_incr = False
+    script_max_threads: int | None = None
     source = "inferred"
 
     if p is not None:
@@ -203,6 +219,14 @@ def parse_tcl_intent(
             has_proj = bool(_RE_TCL_PROJ.search(code) or _RE_TCL_OOC_IP.search(code))
             has_xsa = bool(_RE_TCL_XSA.search(code))
             has_report = bool(_RE_TCL_REPORT.search(code))
+            has_open_dcp = bool(_RE_TCL_OPEN_DCP.search(code))
+            has_launch_runs = bool(_RE_TCL_LAUNCH_RUNS.search(code))
+            has_debug_core = bool(_RE_TCL_DEBUG_CORE.search(code))
+            has_incr = bool(_RE_TCL_INCR.search(code))
+            mt_matches = _RE_TCL_MAX_THREADS.findall(code)
+            if mt_matches:
+                with contextlib.suppress(ValueError):
+                    script_max_threads = max(int(v) for v in mt_matches)
         except OSError:
             source = "inferred"
 
@@ -212,12 +236,66 @@ def parse_tcl_intent(
         has_synth = True
 
     xsa_suffix = " + 导出 XSA" if has_xsa else ""
-    if has_bit:
+    is_checkpoint_flow = has_open_dcp and not has_proj and not has_launch_runs and not has_synth
+    if is_checkpoint_flow:
+        if has_bit:
+            if has_debug_core:
+                lbl = f"检查点插 ILA → 布局布线 → 生成比特流{xsa_suffix}"
+            elif has_incr:
+                lbl = f"检查点增量实现 → 生成比特流{xsa_suffix}"
+            else:
+                lbl = f"检查点实现 → 布局布线 → 生成比特流{xsa_suffix}"
+            res = {
+                "target_stage": "bitstream",
+                "target_label": lbl,
+                "planned_stages": ["project", "impl", "bitstream"],
+                "flow_mode": "checkpoint_impl",
+                "has_xsa": has_xsa,
+                "has_debug_core": has_debug_core,
+                "has_incremental": has_incr,
+                "script_max_threads": script_max_threads,
+                "script_name": script_name,
+                "source": source,
+            }
+        elif has_impl:
+            lbl = (
+                f"检查点增量实现 → 布局布线{xsa_suffix}"
+                if has_incr
+                else f"检查点实现 → 布局布线{xsa_suffix}"
+            )
+            res = {
+                "target_stage": "impl",
+                "target_label": lbl,
+                "planned_stages": ["project", "impl"],
+                "flow_mode": "checkpoint_impl",
+                "has_xsa": has_xsa,
+                "has_debug_core": has_debug_core,
+                "has_incremental": has_incr,
+                "script_max_threads": script_max_threads,
+                "script_name": script_name,
+                "source": source,
+            }
+        else:
+            res = {
+                "target_stage": "project",
+                "target_label": "检查点只读分析 / 导出报告",
+                "planned_stages": ["project"],
+                "flow_mode": "checkpoint_read",
+                "has_xsa": has_xsa,
+                "has_debug_core": has_debug_core,
+                "has_incremental": has_incr,
+                "script_max_threads": script_max_threads,
+                "script_name": script_name,
+                "source": source,
+            }
+    elif has_bit:
         res = {
             "target_stage": "bitstream",
             "target_label": f"综合 → 布局布线 → 生成比特流{xsa_suffix}",
             "planned_stages": ["project", "ip_ooc", "synth", "impl", "bitstream"],
+            "flow_mode": "project",
             "has_xsa": has_xsa,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -226,7 +304,9 @@ def parse_tcl_intent(
             "target_stage": "impl",
             "target_label": f"综合 → 布局布线{xsa_suffix}",
             "planned_stages": ["project", "ip_ooc", "synth", "impl"],
+            "flow_mode": "project",
             "has_xsa": has_xsa,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -235,7 +315,9 @@ def parse_tcl_intent(
             "target_stage": "synth",
             "target_label": f"仅顶层综合 (synth_1){xsa_suffix}",
             "planned_stages": ["project", "ip_ooc", "synth"],
+            "flow_mode": "project",
             "has_xsa": has_xsa,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -244,7 +326,9 @@ def parse_tcl_intent(
             "target_stage": "project",
             "target_label": "导出硬件平台 (.xsa)",
             "planned_stages": ["project"],
+            "flow_mode": "project",
             "has_xsa": True,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -253,7 +337,9 @@ def parse_tcl_intent(
             "target_stage": "project",
             "target_label": "工程 / BD / IP 维护脚本",
             "planned_stages": ["project"],
+            "flow_mode": "project",
             "has_xsa": False,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -262,7 +348,9 @@ def parse_tcl_intent(
             "target_stage": "project",
             "target_label": "报告导出与检查脚本",
             "planned_stages": ["project"],
+            "flow_mode": "project",
             "has_xsa": False,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -271,7 +359,9 @@ def parse_tcl_intent(
             "target_stage": "unknown",
             "target_label": f"Tcl 脚本 ({script_name})" if script_name else "Vivado 工程构建",
             "planned_stages": [],
+            "flow_mode": "project",
             "has_xsa": False,
+            "script_max_threads": script_max_threads,
             "script_name": script_name,
             "source": source,
         }
@@ -554,6 +644,81 @@ def _build_substeps_from_eta_or_parsed(
     return out, str(parsed.get("active_subphase") or "")
 
 
+def _decode_crash_exit_code(exit_code: Any) -> tuple[str, str, str]:
+    """Decode Windows NTSTATUS / POSIX crash exit codes into (hex_str, category, label)."""
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code == 0:
+        return "", "", ""
+    u32 = exit_code & 0xFFFFFFFF
+    if exit_code in (3221226356, -1073740940, 0xC0000374) or u32 == 0xC0000374:
+        return (
+            "0xC0000374",
+            "windows_heap_oom",
+            "Windows 堆损坏 / 虚拟内存提交不足崩溃 (0xC0000374)",
+        )
+    if exit_code in (3221225477, -1073741819, 0xC0000005) or u32 == 0xC0000005:
+        return (
+            "0xC0000005",
+            "access_violation",
+            "非法内存访问崩溃 / Access Violation (0xC0000005)",
+        )
+    if exit_code in (3221225725, -1073741571, 0xC00000FD) or u32 == 0xC00000FD:
+        return (
+            "0xC00000FD",
+            "stack_overflow",
+            "堆栈溢出崩溃 (0xC00000FD)",
+        )
+    if exit_code in (3221225786, -1073741510, 0xC000013A) or u32 == 0xC000013A:
+        return (
+            "0xC000013A",
+            "interrupted",
+            "外部中断终止 / Ctrl+C (0xC000013A)",
+        )
+    if exit_code < 0 or u32 >= 0xC0000000:
+        return (
+            f"0x{u32:08X}" if u32 >= 0x80000000 else str(exit_code),
+            "crash",
+            f"进程异常终止 (exit={exit_code})",
+        )
+    return "", "", ""
+
+
+def _estimate_log_impl_progress_pct(
+    parsed: dict[str, Any],
+    *,
+    has_bitstream_target: bool,
+) -> int:
+    """Compute smooth weighted progress % for log-driven impl (checkpoint / non-project)."""
+    done = set(parsed.get("completed_step_ids") or [])
+    active = str(parsed.get("active_step_id") or "")
+    rphase = parsed.get("route_phase_num")
+    if "write_bitstream" in done:
+        return 100
+    if active == "write_bitstream":
+        return 95
+    if "route_design" in done:
+        return 92 if has_bitstream_target else 98
+    if active == "route_design":
+        base = 62
+        span = 28 if has_bitstream_target else 34
+        if isinstance(rphase, (int, float)) and rphase > 0:
+            frac = min(0.95, max(0.05, float(rphase) / 10.0))
+            return min(92, base + int(round(span * frac)))
+        return 66
+    if "phys_opt_design" in done:
+        return 60
+    if active == "phys_opt_design":
+        return 55
+    if "place_design" in done:
+        return 52
+    if active == "place_design":
+        return 36
+    if "opt_design" in done:
+        return 25
+    if active == "opt_design":
+        return 16
+    return 8
+
+
 def _build_problem(
     *,
     status: str,
@@ -561,6 +726,10 @@ def _build_problem(
     stage_label: str,
     item: dict[str, Any],
     failed_log_path: str = "",
+    failed_step: str = "",
+    failed_subphase: str = "",
+    peak_mem_mb: float | None = None,
+    intent: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     diags = item.get("diagnostics") or {}
     errors = int(diags.get("errors") or 0)
@@ -595,10 +764,14 @@ def _build_problem(
                     file_hint = m_f.group(1)
                 break
 
+    forensics = item.get("forensics") if isinstance(item.get("forensics"), dict) else {}
+    exit_code = item.get("exit_code")
+    exit_hex, crash_cat, crash_lbl = _decode_crash_exit_code(exit_code)
+    is_crash = bool(crash_cat or forensics.get("silent_exit_suspected"))
+
     # 3. Fallback to forensics / error_message / primary vivado.log
     if not message:
-        forensics = item.get("forensics")
-        if isinstance(forensics, dict) and forensics.get("reason"):
+        if forensics.get("reason"):
             message = str(forensics["reason"])[:260]
     if not message and item.get("error_message"):
         message = str(item["error_message"])[:260]
@@ -609,25 +782,126 @@ def _build_problem(
             message = hit2["message"]
             file_hint = hit2["file_hint"]
             log_path = hit2["log_path"]
-
+    if not message and crash_lbl:
+        message = crash_lbl
     if not message:
         message = "构建异常中止，请查看对应阶段日志定位具体错误。"
 
-    if is_failed:
-        summary = (
-            f"在「{stage_label}」阶段失败"
-            + (f"（共 {errors} 处错误）" if errors > 0 else "")
+    # Collect environment clues & actionable retrospective suggestions
+    env_clues: list[str] = []
+    suggestions: list[str] = []
+    init_max_threads = ""
+    for fitem in forensics.get("vivado_init") or []:
+        if isinstance(fitem, dict) and fitem.get("exists") and fitem.get("max_threads"):
+            init_max_threads = str(fitem["max_threads"])
+            env_clues.append(
+                f"Vivado_init.tcl 设了 general.maxThreads={init_max_threads}"
+            )
+            break
+    script_mt = (intent or {}).get("script_max_threads")
+    if isinstance(script_mt, int) and script_mt > 0:
+        env_clues.append(f"Tcl 脚本设了 general.maxThreads={script_mt}")
+    if isinstance(peak_mem_mb, (int, float)) and peak_mem_mb > 0:
+        env_clues.append(f"峰值进程内存 {peak_mem_mb / 1024.0:.2f} GB ({int(peak_mem_mb)} MB)")
+    for ev in (forensics.get("crash_events") or [])[:2]:
+        if isinstance(ev, dict):
+            fm = ev.get("faulting_module") or ""
+            ec = ev.get("exception_code") or ""
+            if fm or ec:
+                env_clues.append(f"Windows WER: {ec} {fm}".strip())
+
+    step_disp = failed_step or ""
+    sub_disp = failed_subphase or ""
+    if not sub_disp and item.get("current_phase"):
+        cp = str(item["current_phase"]).strip()
+        if cp and not cp.startswith("[child]"):
+            sub_disp = cp[:72]
+
+    if crash_cat == "windows_heap_oom":
+        if (
+            step_disp == "route_design"
+            or "route" in sub_disp.lower()
+            or "topology" in sub_disp.lower()
+        ):
+            suggestions.append(
+                "在 route_design 前挂单线程钩子（set_param general.maxThreads 1），"
+                "布线完成后恢复，可有效规避 Vivado 2024.2 Windows 多线程路由 0xC0000374 堆崩溃。"
+            )
+        if init_max_threads and int(init_max_threads) >= 6:
+            suggestions.append(
+                f"检查全局 Vivado_init.tcl（当前 maxThreads={init_max_threads}），"
+                "大型器件或增量实现建议降至 4 以下并在布线前强制降为 1。"
+            )
+        suggestions.append(
+            "检查 Windows 虚拟内存提交余量与后台高内存进程；"
+            "避免同机多路重型布局布线同时争抢提交上限。"
         )
+    elif crash_cat == "access_violation":
+        suggestions.append(
+            "Vivado 内部触发 0xC0000005 内存访问异常，常见于增量检查点/ILA 网表重布线或多线程并发；"
+            "建议关闭多线程（maxThreads=1）或清理增量参考检查点后重试。"
+        )
+    elif code.lower().startswith("chipscope") or code.lower().startswith("ip_flow 19-3458"):
+        suggestions.append(
+            "ILA / Debug Core 插入失败：核对 dbg_hub 时钟、探针位宽/深度参数"
+            "（如 ALL_PROBE_SAME_MU_CNT / C_PROBE*_WIDTH）及网表未被优化裁剪。"
+        )
+    elif code.lower().startswith("common 17-162") or "invalid option value" in message.lower():
+        suggestions.append(
+            "Tcl 命令参数为空或网表未命中：在 connect_debug_port / get_nets 前"
+            "检查集合非空并改用 -hierarchical 精确匹配。"
+        )
+    elif is_crash:
+        suggestions.append(
+            "子进程未见 'Exiting Vivado' 即退出：请核对最后阶段日志、内存峰值及线程数配置。"
+        )
+
+    loc_part = stage_label
+    if step_disp:
+        loc_part = f"{stage_label} · {step_disp}"
+
+    if is_failed:
+        if crash_cat == "windows_heap_oom":
+            summary = f"在「{loc_part}」发生 0xC0000374 堆/内存崩溃"
+            short_tag = f"崩溃 0xC0000374 · {step_disp or stage_label}"
+        elif exit_hex:
+            summary = f"在「{loc_part}」异常崩溃 ({exit_hex})"
+            short_tag = f"崩溃 {exit_hex} · {step_disp or stage_label}"
+        else:
+            summary = (
+                f"在「{loc_part}」阶段失败"
+                + (f"（共 {errors} 处错误）" if errors > 0 else "")
+            )
+            short_tag = (
+                f"报错 [{code}] · {step_disp or stage_label}"
+                if code
+                else (
+                    f"{step_disp or stage_label} 失败 ({errors} 错误)"
+                    if errors > 0
+                    else f"{step_disp or stage_label} 失败"
+                )
+            )
     else:
-        summary = f"检测到 {errors} 处错误（{stage_label}）"
+        summary = f"检测到 {errors} 处错误（{loc_part}）"
+        short_tag = f"{errors} 处错误 · {step_disp or stage_label}"
 
     return {
         "stage_id": stage_id,
         "stage_label": stage_label,
+        "failed_step": step_disp,
+        "failed_subphase": sub_disp,
         "summary": summary,
+        "short_tag": short_tag,
+        "category": crash_cat or ("tcl_error" if code else "error"),
+        "is_crash": is_crash,
+        "exit_code": exit_code,
+        "exit_code_hex": exit_hex,
+        "peak_mem_mb": peak_mem_mb,
         "code": code,
         "message": message,
         "file_hint": file_hint,
+        "env_clues": env_clues,
+        "suggestions": suggestions,
         "errors": errors,
         "critical_warnings": cws,
         "log_path": log_path,
@@ -888,6 +1162,106 @@ def compute_build_pipeline(
                 ooc_summary["running"] = 0
                 ooc_summary["active_names"] = []
 
+        # Direct log-driven flow detection for non-project / checkpoint batch jobs
+        # (running, failed, cancelled, OR completed) when .runs/synth_1 & impl_1 were
+        # NOT touched by this job (e.g. open_checkpoint + opt/place/route_design + write_bitstream).
+        is_checkpoint_flow = intent.get("flow_mode") == "checkpoint_impl"
+        log_driven_impl = False
+        log_driven_synth = False
+        log_parsed: dict[str, Any] | None = None
+        peak_mem_mb: float | None = None
+        intermediate_timing: dict[str, float] | None = None
+        raw_log_path = str(item.get("log_path") or "").strip()
+
+        if (
+            source == "batch_job"
+            and raw_log_path
+            and (is_checkpoint_flow or (synth_st == "not_run" and impl_st == "not_run"))
+        ):
+            lp_cand = Path(raw_log_path)
+            if lp_cand.is_file() and not _is_link_or_junction(lp_cand):
+                log_parsed = parse_runme_step_timings(lp_cand)
+                peak_mem_mb = log_parsed.get("peak_mem_mb")
+                intermediate_timing = log_parsed.get("intermediate_timing")
+                if log_parsed.get("flow") == "impl":
+                    log_driven_impl = True
+                    if not is_checkpoint_flow and intent.get("flow_mode") != "project":
+                        is_checkpoint_flow = True
+                    lp_active = str(log_parsed.get("active_step_id") or "")
+                    lp_done = set(log_parsed.get("completed_step_ids") or [])
+                    lp_elapsed = item.get("elapsed_sec")
+                    if not isinstance(lp_elapsed, (int, float)):
+                        lp_elapsed = log_parsed.get("total_sec")
+                    if norm_status == "running":
+                        impl_st = "done" if lp_active == "write_bitstream" else "active"
+                    elif norm_status == "completed":
+                        impl_st = "done"
+                    else:
+                        impl_st = "done" if lp_active == "write_bitstream" else "failed"
+                    impl_info = {
+                        "name": "checkpoint_impl (非工程流)"
+                        if is_checkpoint_flow
+                        else "batch_impl (vivado.log)",
+                        "kind": "impl",
+                        "state": impl_st,
+                        "elapsed_sec": lp_elapsed,
+                        "phase": (
+                            f"{lp_active} · {log_parsed['active_subphase']}"
+                            if lp_active and log_parsed.get("active_subphase")
+                            else (
+                                log_parsed.get("active_subphase")
+                                or lp_active
+                                or ("已完成" if impl_st == "done" else "运行中")
+                            )
+                        ),
+                        "errors": int((item.get("diagnostics") or {}).get("errors") or 0),
+                        "cw": int((item.get("diagnostics") or {}).get("critical_warnings") or 0),
+                        "log_path": raw_log_path,
+                        "dir_path": str(lp_cand.parent),
+                        "latest_mtime": 0.0,
+                        "stale_for_job": False,
+                        "fresh_in_job": True,
+                        "parsed": log_parsed,
+                        "artifacts": [
+                            str(r.get("name") or "")
+                            for r in (item.get("reports") or [])
+                            if isinstance(r, dict)
+                            and str(r.get("name") or "").lower().endswith(
+                                (".bit", ".ltx", ".bin", ".pdi")
+                            )
+                        ][:6],
+                    }
+                    if not is_checkpoint_flow and synth_st == "not_run" and "synth" in planned_set:
+                        synth_st = "done"
+                    if "write_bitstream" in lp_done and not impl_info["artifacts"]:
+                        impl_info["artifacts"] = []
+                elif log_parsed.get("flow") == "synth":
+                    log_driven_synth = True
+                    lp_elapsed = item.get("elapsed_sec")
+                    if not isinstance(lp_elapsed, (int, float)):
+                        lp_elapsed = log_parsed.get("total_sec")
+                    synth_st = (
+                        "active"
+                        if norm_status == "running"
+                        else ("done" if norm_status == "completed" else "failed")
+                    )
+                    synth_info = {
+                        "name": "batch_synth (vivado.log)",
+                        "kind": "synth",
+                        "state": synth_st,
+                        "elapsed_sec": lp_elapsed,
+                        "phase": str(log_parsed.get("active_subphase") or "synth_design"),
+                        "errors": int((item.get("diagnostics") or {}).get("errors") or 0),
+                        "cw": int((item.get("diagnostics") or {}).get("critical_warnings") or 0),
+                        "log_path": raw_log_path,
+                        "dir_path": str(lp_cand.parent),
+                        "latest_mtime": 0.0,
+                        "stale_for_job": False,
+                        "fresh_in_job": True,
+                        "parsed": log_parsed,
+                        "artifacts": [],
+                    }
+
         # Historical batch_job fallback: when a subsequent build/GUI session overwrote
         # .runs/synth_1 & impl_1 (mtime > max_mt -> stale_for_job), recover stage completion
         # from the job's own recorded timing/utilization/phases instead of misreporting "BD only".
@@ -897,6 +1271,7 @@ def compute_build_pipeline(
             and norm_status == "completed"
             and synth_st == "not_run"
             and impl_st == "not_run"
+            and not is_checkpoint_flow
         ):
             t_rec = item.get("timing") or {}
             u_rec = item.get("utilization") or {}
@@ -938,6 +1313,10 @@ def compute_build_pipeline(
         # Infer bitstream stage state
         bit_artifacts = list((impl_info or {}).get("artifacts") or [])
         impl_parsed = (impl_info or {}).get("parsed") or {}
+        if peak_mem_mb is None and impl_parsed.get("peak_mem_mb") is not None:
+            peak_mem_mb = impl_parsed.get("peak_mem_mb")
+        if intermediate_timing is None and impl_parsed.get("intermediate_timing"):
+            intermediate_timing = impl_parsed.get("intermediate_timing")
         impl_done_steps = set(impl_parsed.get("completed_step_ids") or [])
         impl_active_step = str(impl_parsed.get("active_step_id") or "")
         saw_bit_in_job = inferred_from_job_log and (
@@ -958,7 +1337,7 @@ def compute_build_pipeline(
                 if isinstance(r, dict)
             )
         )
-        if impl_st == "active" and impl_active_step == "write_bitstream":
+        if norm_status == "running" and impl_active_step == "write_bitstream":
             bit_st = "active"
         elif (
             "write_bitstream" in impl_done_steps
@@ -966,9 +1345,11 @@ def compute_build_pipeline(
             or any(a.lower().endswith((".bit", ".pdi")) for a in bit_artifacts)
         ):
             bit_st = "done"
-        elif impl_st == "failed" and impl_active_step == "write_bitstream":
+        elif norm_status in {"failed", "cancelled"} and impl_active_step == "write_bitstream":
             bit_st = "failed"
-        elif norm_status == "running" and not synth_only:
+        elif norm_status == "running" and not synth_only and (
+            not planned_set or "bitstream" in planned_set
+        ):
             bit_st = "pending"
         else:
             bit_st = "not_run"
@@ -977,7 +1358,8 @@ def compute_build_pipeline(
         # For a concrete batch job, cached OOC IP runs from an earlier build do NOT count
         # as downstream progress unless this job actually triggered OOC/synth/impl.
         has_ooc_activity_in_job = bool(
-            ooc_summary
+            not is_checkpoint_flow
+            and ooc_summary
             and (
                 ooc_summary["running"] > 0
                 or (ooc_fresh_count > 0)
@@ -987,6 +1369,7 @@ def compute_build_pipeline(
         any_downstream = (
             synth_st != "not_run"
             or impl_st != "not_run"
+            or bit_st in {"active", "done", "failed"}
             or has_ooc_activity_in_job
         )
         if any_downstream:
@@ -998,9 +1381,9 @@ def compute_build_pipeline(
         else:
             proj_st = "done"
 
-        # Determine OOC stage state
+        # Determine OOC stage state (omit irrelevant historical OOC IP stage on checkpoint flows)
         ooc_stage: dict[str, Any] | None = None
-        if ooc_summary is not None:
+        if ooc_summary is not None and not is_checkpoint_flow:
             if ooc_summary["running"] > 0:
                 o_st = "active"
             elif ooc_summary["failed"] > 0 and (ooc_fresh_count > 0 or source != "batch_job"):
@@ -1047,12 +1430,22 @@ def compute_build_pipeline(
         # Normalize synth/impl states for display when job is still running
         synth_disp = (
             "pending"
-            if (synth_st == "not_run" and norm_status == "running")
+            if (
+                synth_st == "not_run"
+                and norm_status == "running"
+                and not is_checkpoint_flow
+                and (not planned_set or "synth" in planned_set)
+            )
             else synth_st
         )
         impl_disp = (
             "pending"
-            if (impl_st == "not_run" and norm_status == "running" and not synth_only)
+            if (
+                impl_st == "not_run"
+                and norm_status == "running"
+                and not synth_only
+                and (not planned_set or "impl" in planned_set)
+            )
             else impl_st
         )
 
@@ -1112,14 +1505,17 @@ def compute_build_pipeline(
         stages = [
             {
                 "id": "project",
-                "label": "工程与 BD",
+                "label": "检查点准备" if is_checkpoint_flow else "工程与 BD",
                 "state": proj_st,
                 "detail": (
                     "已就绪"
                     if proj_st == "done"
-                    else ("准备中" if proj_st == "active" else "失败")
+                    else ("打开检查点中" if is_checkpoint_flow and proj_st == "active" else (
+                        "准备中" if proj_st == "active" else "失败"
+                    ))
                 ),
                 "planned": (not planned_set) or ("project" in planned_set),
+                "log_path": raw_log_path if is_checkpoint_flow else "",
             }
         ]
         if ooc_stage is not None:
@@ -1132,13 +1528,17 @@ def compute_build_pipeline(
                     "label": "顶层综合",
                     "state": synth_disp,
                     "detail": (
-                        "本脚本不含"
-                        if (
-                            synth_disp == "not_run"
-                            and planned_set
-                            and "synth" not in planned_set
+                        "复用检查点"
+                        if (is_checkpoint_flow and synth_disp == "not_run")
+                        else (
+                            "本脚本不含"
+                            if (
+                                synth_disp == "not_run"
+                                and planned_set
+                                and "synth" not in planned_set
+                            )
+                            else synth_detail
                         )
-                        else synth_detail
                     ),
                     "planned": (not planned_set) or ("synth" in planned_set),
                     "elapsed_sec": synth_el,
@@ -1223,7 +1623,16 @@ def compute_build_pipeline(
             focus_stage_state = synth_disp
 
         # Only reuse eta substeps if eta's flow matches our focused stage
-        eta_match = eta if (eta and eta.get("flow") == focus_flow) else None
+        eta_match = (
+            eta
+            if (
+                eta
+                and eta.get("flow") == focus_flow
+                and not log_driven_impl
+                and not log_driven_synth
+            )
+            else None
+        )
         active_substeps, active_subphase = _build_substeps_from_eta_or_parsed(
             flow=focus_flow,
             parsed=focus_parsed,
@@ -1233,11 +1642,33 @@ def compute_build_pipeline(
 
         # Compute honest headline, detail, and macro progress %
         progress_pct: int | None = None
+        live_extras: list[str] = []
+        if isinstance(intermediate_timing, dict) and intermediate_timing.get("wns") is not None:
+            live_extras.append(f"中间时序 WNS {intermediate_timing['wns']:+.3f} ns")
+        if isinstance(peak_mem_mb, (int, float)) and peak_mem_mb > 0:
+            live_extras.append(f"峰值内存 {peak_mem_mb / 1024.0:.1f} GB")
+        live_suffix = f" · {' · '.join(live_extras)}" if live_extras else ""
+
         if norm_status == "running":
             if active_stage_id == "project":
-                headline = "正在准备工程与 Block Design"
-                detail = str(item.get("current_phase") or "读取源文件、创建或刷新工程/IP")
-                progress_pct = 5
+                headline = (
+                    "正在打开检查点与插入调试核"
+                    if is_checkpoint_flow
+                    else "正在准备工程与 Block Design"
+                )
+                raw_cp = str(item.get("current_phase") or "")
+                if raw_cp.startswith("[child]") and is_checkpoint_flow:
+                    raw_cp = ""
+                detail = (
+                    (log_parsed or {}).get("active_subphase")
+                    or raw_cp
+                    or (
+                        "加载 .dcp 检查点并连接探针"
+                        if is_checkpoint_flow
+                        else "读取源文件、创建或刷新工程/IP"
+                    )
+                ) + live_suffix
+                progress_pct = 8 if is_checkpoint_flow else 5
             elif active_stage_id == "ip_ooc" and ooc_summary:
                 d_n, t_n = ooc_summary["done"], ooc_summary["total"]
                 headline = f"正在执行：IP 预综合 ({d_n}/{t_n})"
@@ -1249,7 +1680,9 @@ def compute_build_pipeline(
                 progress_pct = min(45, 8 + int(round(35 * d_n / max(1, t_n))))
             elif active_stage_id == "synth":
                 headline = f"正在执行：顶层综合 · {synth_detail}"
-                detail = active_subphase or str((synth_info or {}).get("phase") or "synth_1 运行中")
+                detail = (
+                    active_subphase or str((synth_info or {}).get("phase") or "synth_1 运行中")
+                ) + live_suffix
                 if eta_match and eta_match.get("estimated_pct") is not None:
                     base = 40 if ooc_summary else 10
                     span = 55 if synth_only else 35
@@ -1259,47 +1692,91 @@ def compute_build_pipeline(
                     progress_pct = 55 if ooc_summary else 30
             elif active_stage_id == "impl":
                 headline = f"正在执行：布局布线 · {impl_detail}"
-                detail = active_subphase or str((impl_info or {}).get("phase") or "impl_1 运行中")
-                if eta_match and eta_match.get("estimated_pct") is not None:
+                detail = (
+                    active_subphase or str((impl_info or {}).get("phase") or "impl_1 运行中")
+                ) + live_suffix
+                if log_driven_impl and impl_parsed:
+                    progress_pct = _estimate_log_impl_progress_pct(
+                        impl_parsed,
+                        has_bitstream_target=(not planned_set or "bitstream" in planned_set),
+                    )
+                elif eta_match and eta_match.get("estimated_pct") is not None:
                     est = float(eta_match["estimated_pct"])
                     progress_pct = min(98, 55 + int(round(40 * est / 100.0)))
+                elif impl_parsed:
+                    progress_pct = _estimate_log_impl_progress_pct(
+                        impl_parsed,
+                        has_bitstream_target=(not planned_set or "bitstream" in planned_set),
+                    )
                 else:
                     progress_pct = 70
             elif active_stage_id == "bitstream":
                 headline = "正在生成比特流 (write_bitstream)"
-                detail = active_subphase or "写出 .bit 与调试探针 .ltx"
+                detail = (active_subphase or "写出 .bit 与调试探针 .ltx") + live_suffix
                 progress_pct = 95
             else:
                 headline = "Vivado 批处理运行中"
-                detail = str(item.get("current_phase") or "等待下一阶段启动")
+                detail = str(item.get("current_phase") or "等待下一阶段启动") + live_suffix
                 progress_pct = eta.get("estimated_pct") if eta else 15
         elif norm_status in {"failed", "cancelled"}:
             stage_labels = {s["id"]: s["label"] for s in stages}
             fallback_id = (
-                "impl"
-                if impl_disp == "failed"
-                else ("synth" if synth_disp == "failed" else "project")
+                "bitstream"
+                if bit_st == "failed"
+                else (
+                    "impl"
+                    if impl_disp == "failed"
+                    else ("synth" if synth_disp == "failed" else "project")
+                )
             )
             f_id = failed_stage_id or fallback_id
             f_lbl = failed_stage_label or stage_labels.get(f_id, "批处理脚本")
-            headline = (
-                f"任务已取消（停在 {f_lbl}）"
-                if norm_status == "cancelled"
-                else f"构建在「{f_lbl}」阶段失败"
+            failed_step_hint = (
+                impl_active_step
+                if f_id in {"impl", "bitstream"}
+                else (
+                    str((log_parsed or {}).get("last_cmd") or "")
+                    if f_id == "project"
+                    else str(synth_parsed.get("active_step_id") or "")
+                )
             )
-            detail = str(item.get("error_message") or "请查看下方问题诊断与出错日志")
+            exit_hex_hdr, crash_cat_hdr, _ = _decode_crash_exit_code(item.get("exit_code"))
+            loc_hdr = f"{f_lbl} · {failed_step_hint}" if failed_step_hint else f_lbl
+            if norm_status == "cancelled":
+                headline = f"任务已取消（停在 {loc_hdr}）"
+            elif crash_cat_hdr == "windows_heap_oom":
+                headline = f"构建在「{loc_hdr}」发生 0xC0000374 堆/内存崩溃"
+            elif exit_hex_hdr:
+                headline = f"构建在「{loc_hdr}」异常崩溃 ({exit_hex_hdr})"
+            else:
+                headline = f"构建在「{loc_hdr}」阶段失败"
+            detail = (
+                (
+                    f"停在 {active_subphase}" + live_suffix
+                    if active_subphase
+                    else str(item.get("error_message") or "请查看下方问题诊断与出错日志")
+                )
+            )
             active_stage_id = f_id
         else:
             # Completed — ALWAYS state accurately WHICH stages actually finished!
             if bit_st == "done":
-                headline = "已完成：综合 + 布局布线 + 比特流"
+                headline = (
+                    "已完成：检查点实现 + 比特流"
+                    if is_checkpoint_flow
+                    else "已完成：综合 + 布局布线 + 比特流"
+                )
                 detail = (
                     f"产物：{', '.join(bit_artifacts[:3])}"
                     + (f" · WNS {wns:+.3f} ns" if wns is not None else "")
                 )
                 progress_pct = 100
             elif impl_disp == "done":
-                headline = "已完成：综合 + 布局布线 (impl_1)"
+                headline = (
+                    "已完成：检查点布局布线"
+                    if is_checkpoint_flow
+                    else "已完成：综合 + 布局布线 (impl_1)"
+                )
                 detail = (
                     (f"WNS {wns:+.3f} ns · " if wns is not None else "")
                     + "比特流未生成"
@@ -1322,76 +1799,141 @@ def compute_build_pipeline(
                 detail = "顶层综合、布局布线与比特流未运行"
                 progress_pct = 100
             else:
-                headline = "已完成：工程与 BD 脚本"
+                headline = (
+                    "已完成：检查点脚本"
+                    if is_checkpoint_flow
+                    else "已完成：工程与 BD 脚本"
+                )
                 detail = str(item.get("current_phase") or "仅执行工程/BD 维护，未启动综合与实现")
                 progress_pct = 100
 
-        # Build compact Design Runs list (synth_1, impl_1, plus active/failed OOC runs)
+        # Build compact Design Runs list (for checkpoint/non-project flows show live vivado.log
+        # execution instead of stale untouched .runs/synth_1 & impl_1!)
         sub_runs: list[dict[str, Any]] = []
-        for main_info, default_name, kind_lbl in (
-            (synth_info, "synth_1", "synth"),
-            (impl_info, "impl_1", "impl"),
-        ):
-            if main_info is not None:
-                fallback_phase = synth_detail if kind_lbl == "synth" else impl_detail
-                sub_runs.append(
-                    {
-                        "name": main_info["name"],
-                        "kind": kind_lbl,
-                        "state": synth_disp if kind_lbl == "synth" else impl_disp,
-                        "phase": main_info["phase"] or fallback_phase,
-                        "elapsed_sec": main_info["elapsed_sec"],
-                        "errors": main_info["errors"],
-                        "cw": main_info["cw"],
-                        "log_path": main_info["log_path"],
-                    }
-                )
-            else:
-                is_pending_main = norm_status == "running" and (
-                    kind_lbl == "synth" or not synth_only
-                )
-                sub_runs.append(
-                    {
-                        "name": default_name,
-                        "kind": kind_lbl,
-                        "state": "pending" if is_pending_main else "not_run",
-                        "phase": "待执行" if is_pending_main else "未运行",
-                        "elapsed_sec": None,
-                        "errors": 0,
-                        "cw": 0,
-                        "log_path": "",
-                    }
-                )
-        # Prioritize failed -> active -> recent done OOC runs (cap at 10 OOC rows)
-        ooc_ordered = sorted(
-            ooc_infos,
-            key=lambda o: (
-                0 if o["state"] == "failed" else (1 if o["state"] == "active" else 2),
-                -(o.get("latest_mtime") or 0.0),
-            ),
-        )
-        for o in ooc_ordered[:10]:
-            sub_runs.append(
-                {
-                    "name": o["name"],
-                    "kind": "ooc",
-                    "state": o["state"],
-                    "phase": o["phase"] or ("已完成" if o["state"] == "done" else "运行中"),
-                    "elapsed_sec": o["elapsed_sec"],
-                    "errors": o["errors"],
-                    "cw": o["cw"],
-                    "log_path": o["log_path"],
-                }
+        if is_checkpoint_flow or log_driven_impl or log_driven_synth:
+            active_info = (
+                impl_info
+                if log_driven_impl
+                else (synth_info if log_driven_synth else None)
             )
+            if active_info is not None:
+                sub_runs.append(
+                    {
+                        "name": active_info["name"],
+                        "kind": active_info["kind"],
+                        "state": (
+                            impl_disp
+                            if active_info["kind"] == "impl"
+                            else synth_disp
+                        ),
+                        "phase": active_info["phase"] or (active_subphase or impl_detail),
+                        "elapsed_sec": active_info["elapsed_sec"],
+                        "errors": active_info["errors"],
+                        "cw": active_info["cw"],
+                        "log_path": active_info["log_path"],
+                    }
+                )
+            elif raw_log_path:
+                sub_runs.append(
+                    {
+                        "name": "checkpoint_script (vivado.log)",
+                        "kind": "impl",
+                        "state": (
+                            "active"
+                            if norm_status == "running"
+                            else ("done" if norm_status == "completed" else "failed")
+                        ),
+                        "phase": (log_parsed or {}).get("active_subphase")
+                        or (log_parsed or {}).get("last_cmd")
+                        or "执行检查点脚本",
+                        "elapsed_sec": item.get("elapsed_sec"),
+                        "errors": int((item.get("diagnostics") or {}).get("errors") or 0),
+                        "cw": int((item.get("diagnostics") or {}).get("critical_warnings") or 0),
+                        "log_path": raw_log_path,
+                    }
+                )
+        else:
+            for main_info, default_name, kind_lbl in (
+                (synth_info, "synth_1", "synth"),
+                (impl_info, "impl_1", "impl"),
+            ):
+                if main_info is not None:
+                    fallback_phase = synth_detail if kind_lbl == "synth" else impl_detail
+                    sub_runs.append(
+                        {
+                            "name": main_info["name"],
+                            "kind": kind_lbl,
+                            "state": synth_disp if kind_lbl == "synth" else impl_disp,
+                            "phase": main_info["phase"] or fallback_phase,
+                            "elapsed_sec": main_info["elapsed_sec"],
+                            "errors": main_info["errors"],
+                            "cw": main_info["cw"],
+                            "log_path": main_info["log_path"],
+                        }
+                    )
+                else:
+                    is_pending_main = norm_status == "running" and (
+                        kind_lbl == "synth" or not synth_only
+                    )
+                    sub_runs.append(
+                        {
+                            "name": default_name,
+                            "kind": kind_lbl,
+                            "state": "pending" if is_pending_main else "not_run",
+                            "phase": "待执行" if is_pending_main else "未运行",
+                            "elapsed_sec": None,
+                            "errors": 0,
+                            "cw": 0,
+                            "log_path": "",
+                        }
+                    )
+            # Prioritize failed -> active -> recent done OOC runs (cap at 10 OOC rows)
+            ooc_ordered = sorted(
+                ooc_infos,
+                key=lambda o: (
+                    0 if o["state"] == "failed" else (1 if o["state"] == "active" else 2),
+                    -(o.get("latest_mtime") or 0.0),
+                ),
+            )
+            for o in ooc_ordered[:10]:
+                sub_runs.append(
+                    {
+                        "name": o["name"],
+                        "kind": "ooc",
+                        "state": o["state"],
+                        "phase": o["phase"] or ("已完成" if o["state"] == "done" else "运行中"),
+                        "elapsed_sec": o["elapsed_sec"],
+                        "errors": o["errors"],
+                        "cw": o["cw"],
+                        "log_path": o["log_path"],
+                    }
+                )
 
+        prob_stage_id = failed_stage_id or active_stage_id or "project"
+        prob_failed_step = (
+            impl_active_step
+            if prob_stage_id in {"impl", "bitstream"}
+            else (
+                str((log_parsed or {}).get("last_cmd") or "")
+                if prob_stage_id == "project"
+                else str(synth_parsed.get("active_step_id") or "")
+            )
+        )
         problem = _build_problem(
             status=norm_status,
-            stage_id=failed_stage_id or active_stage_id or "project",
+            stage_id=prob_stage_id,
             stage_label=failed_stage_label or (
                 dict((s["id"], s["label"]) for s in stages).get(active_stage_id, "构建脚本")
             ),
             item=item,
-            failed_log_path=failed_log_path,
+            failed_log_path=(
+                failed_log_path
+                or (raw_log_path if (is_checkpoint_flow or log_driven_impl) else "")
+            ),
+            failed_step=prob_failed_step,
+            failed_subphase=active_subphase,
+            peak_mem_mb=peak_mem_mb,
+            intent=intent,
         )
 
         # Compute true build elapsed from synth_1 + impl_1 when available
@@ -1406,7 +1948,7 @@ def compute_build_pipeline(
         )
 
         return {
-            "scope": "project",
+            "scope": "checkpoint" if is_checkpoint_flow else "project",
             "status": norm_status,
             "headline": headline,
             "detail": detail,
@@ -1414,10 +1956,12 @@ def compute_build_pipeline(
             "progress_pct": progress_pct,
             "synth_only_intent": synth_only,
             "build_elapsed_sec": build_elapsed_sec,
+            "peak_mem_mb": peak_mem_mb,
+            "intermediate_timing": intermediate_timing,
             "stages": stages,
             "active_substeps": active_substeps,
             "active_subphase": active_subphase,
-            "ooc_summary": ooc_summary,
+            "ooc_summary": None if is_checkpoint_flow else ooc_summary,
             "sub_runs": sub_runs,
             "problem": problem,
             "intent": intent,

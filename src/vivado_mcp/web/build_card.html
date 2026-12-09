@@ -166,18 +166,33 @@ html, body {
   align-items: center;
   gap: 8px;
 }
-.prog-bar {
+.prog-track {
+  position: relative;
   flex: 1 1 auto;
-  height: 6px;
-  border: none;
+  height: 7px;
   border-radius: 999px;
   overflow: hidden;
   background: var(--bg-muted);
-  accent-color: var(--accent);
 }
-.prog-bar::-webkit-progress-bar { background: var(--bg-muted); border-radius: 999px; }
-.prog-bar::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
-.prog-txt { font-size: 11px; color: var(--fg-2); white-space: nowrap; font-family: var(--mono); }
+.prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #79c0ff);
+  transition: width 0.4s ease;
+  width: 6%;
+}
+.prog-fill.indeterminate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 36% !important;
+  animation: prog-slide 1.35s ease-in-out infinite;
+}
+@keyframes prog-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.prog-txt { font-size: 11px; color: var(--fg-2); white-space: nowrap; font-family: var(--mono); max-width: 64%; overflow: hidden; text-overflow: ellipsis; }
 .tail-box {
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -243,7 +258,7 @@ html, body {
   <div id="meta-row" class="meta-row" hidden></div>
   <div id="stages" class="stages" hidden></div>
   <div id="prog-row" class="prog-row" hidden>
-    <progress id="prog-bar" class="prog-bar" max="100" value="0"></progress>
+    <div id="prog-track" class="prog-track"><div id="prog-fill" class="prog-fill indeterminate"></div></div>
     <span id="prog-txt" class="prog-txt"></span>
   </div>
   <div id="tail-box" class="tail-box" hidden></div>
@@ -261,11 +276,58 @@ const S = {
   consoleUrl: "",
   job: null,
   inputArgs: null,
+  openedAt: Date.now() / 1000,
+  lastPollAt: 0,
   pollTimer: null,
+  tickTimer: null,
   polling: false,
   cancelArmed: false,
   cancelTimer: null,
 };
+
+function unwrapToolPayload(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  let candidate =
+    raw.structuredContent !== undefined
+      ? raw.structuredContent
+      : raw.result && typeof raw.result === "object" && raw.result.structuredContent !== undefined
+        ? raw.result.structuredContent
+        : null;
+  if (candidate && typeof candidate === "object" && typeof candidate.result === "string") {
+    try {
+      const parsed = JSON.parse(candidate.result);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      // keep looking in content[]
+    }
+  }
+  if (candidate && typeof candidate === "object" && !("result" in candidate && Object.keys(candidate).length === 1)) {
+    return candidate;
+  }
+  const content = Array.isArray(raw.content)
+    ? raw.content
+    : Array.isArray(raw.result?.content)
+      ? raw.result.content
+      : null;
+  if (content) {
+    const txt = content.find((c) => c && c.type === "text" && typeof c.text === "string")?.text;
+    if (txt) {
+      try {
+        const parsed = JSON.parse(txt);
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.result === "string") {
+            try {
+              const inner = JSON.parse(parsed.result);
+              if (inner && typeof inner === "object") return inner;
+            } catch {}
+          }
+          return parsed;
+        }
+      } catch {}
+    }
+  }
+  return candidate && typeof candidate === "object" ? candidate : null;
+}
 
 function makeEl(tag, attrs = {}, text = "") {
   const el = document.createElement(tag);
@@ -412,7 +474,13 @@ function render() {
 
   const tp = byId("time-pill");
   const pipe = job.pipeline || null;
-  const elSec = typeof pipe?.build_elapsed_sec === "number" ? pipe.build_elapsed_sec : job.elapsed_sec;
+  const nowSec = Date.now() / 1000;
+  let elSec = typeof pipe?.build_elapsed_sec === "number" ? pipe.build_elapsed_sec : job.elapsed_sec;
+  if (isRunning && typeof job.started_at === "number" && job.started_at > 0) {
+    elSec = Math.max(typeof elSec === "number" ? elSec : 0, nowSec - job.started_at);
+  } else if (isRunning && typeof elSec !== "number") {
+    elSec = Math.max(0, nowSec - S.openedAt);
+  }
   const remSec = job.eta && typeof job.eta.remaining_sec === "number" ? job.eta.remaining_sec : null;
   const timeParts = [];
   if (typeof elSec === "number") timeParts.push(`已用 ${fmtDur(elSec)}`);
@@ -492,14 +560,23 @@ function render() {
       ? pipe.progress_pct
       : (typeof job.eta?.estimated_pct === "number" ? job.eta.estimated_pct : null);
     progRow.hidden = false;
-    const bar = byId("prog-bar");
+    const fill = byId("prog-fill");
     if (typeof pct === "number") {
-      bar.value = Math.max(0, Math.min(100, pct));
+      fill.classList.remove("indeterminate");
+      fill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
     } else {
-      bar.removeAttribute("value");
+      fill.classList.add("indeterminate");
     }
-    const phaseTxt = pipe?.active_subphase || pipe?.headline || job.current_phase || "正在启动 Vivado...";
-    byId("prog-txt").textContent = typeof pct === "number" ? `${Math.round(pct)}% · ${phaseTxt}` : phaseTxt;
+    const phaseTxt = pipe?.headline || pipe?.active_subphase || job.current_phase || "正在启动 Vivado...";
+    const subExtra =
+      pipe?.active_subphase && !phaseTxt.includes(pipe.active_subphase)
+        ? ` · ${pipe.active_subphase}`
+        : "";
+    const wnsLive = pipe?.intermediate_timing?.wns;
+    const wnsExtra = typeof wnsLive === "number" ? ` · WNS ${wnsLive >= 0 ? "+" : ""}${wnsLive.toFixed(3)}ns` : "";
+    byId("prog-txt").textContent =
+      (typeof pct === "number" ? `~${Math.round(pct)}% · ` : "") + phaseTxt + subExtra + wnsExtra;
+    byId("prog-txt").title = byId("prog-txt").textContent;
 
     const rawTail = (job.log_tail || []).map((x) => (typeof x === "string" ? x : String(x?.text || ""))).filter((s) => s.trim());
     const last3 = rawTail.slice(-3);
@@ -527,12 +604,13 @@ function render() {
     const whs = timing.whs ?? timing.whs_ns;
     const timingMet = typeof timing.met === "boolean" ? timing.met : (typeof wns === "number" ? wns >= 0 : null);
     const utilSum = computeUtilSummary(job.utilization);
+    const prob = pipe?.problem || null;
 
     const tiles = [
       {
         k: "构建结论",
-        v: st === "completed" ? (errs === 0 ? "构建通过" : `有 ${errs} 个错误`) : statusLabel(st),
-        sub: pipe?.headline || (typeof elSec === "number" ? `耗时 ${fmtDur(elSec)}` : "已结束"),
+        v: st === "completed" ? (errs === 0 ? "构建通过" : `有 ${errs} 个错误`) : (prob?.short_tag || statusLabel(st)),
+        sub: prob?.failed_subphase ? `停在 ${prob.failed_subphase}` : (pipe?.headline || (typeof elSec === "number" ? `耗时 ${fmtDur(elSec)}` : "已结束")),
         tone: st === "completed" && errs === 0 ? "ok" : (st === "cancelled" ? "warn" : "err"),
       },
       {
@@ -562,15 +640,29 @@ function render() {
       verdictEl.append(el);
     }
 
-    if (job.error_message) {
+    const sug0 = Array.isArray(prob?.suggestions) && prob.suggestions.length ? ` ｜ 建议：${prob.suggestions[0]}` : "";
+    const errTxt = prob?.message || job.error_message || "";
+    if (errTxt) {
       footMsg.hidden = false;
       footMsg.dataset.tone = "err";
-      footMsg.textContent = `错误信息：${job.error_message}`;
+      footMsg.textContent = `原因：${errTxt}${sug0}`;
     } else {
       footMsg.hidden = true;
     }
   }
+  ensureTickTimer(isRunning);
   requestAnimationFrame(reportSize);
+}
+
+function ensureTickTimer(isRunning) {
+  if (isRunning && !S.tickTimer) {
+    S.tickTimer = setInterval(() => {
+      if (!document.hidden && S.job) render();
+    }, 1000);
+  } else if (!isRunning && S.tickTimer) {
+    clearInterval(S.tickTimer);
+    S.tickTimer = null;
+  }
 }
 
 function stopPoll() {
@@ -579,19 +671,33 @@ function stopPoll() {
 }
 
 async function pollOnce() {
-  if (S.polling || !S.jobId) return;
+  if (S.polling) return;
+  if (!S.jobId && !S.inputArgs) return;
   S.polling = true;
   try {
     const res = await sendRpc("tools/call", { name: "vivado_console_state", arguments: {} });
-    const sc = res?.structuredContent;
+    const sc = unwrapToolPayload(res) || res?.structuredContent;
     if (sc && typeof sc === "object") {
+      const jobs = Array.isArray(sc.batch_jobs) ? sc.batch_jobs : [];
+      let found = S.jobId ? jobs.find((j) => j.job_id === S.jobId) : null;
+      if (!found && !S.jobId && S.inputArgs) {
+        const goalWant = String(S.inputArgs.goal || "").trim();
+        const topWant = String(S.inputArgs.top || "").trim();
+        const running = jobs.filter((j) => j && String(j.status || "").toLowerCase() === "running");
+        found =
+          (goalWant && running.find((j) => String(j.goal || "").trim() === goalWant)) ||
+          (topWant && running.find((j) => String(j.top || "").trim() === topWant)) ||
+          running.find((j) => typeof j.started_at === "number" && j.started_at >= S.openedAt - 20) ||
+          null;
+        if (found?.job_id) S.jobId = String(found.job_id);
+      }
       if (sc.local_web?.url) {
         const base = sc.local_web.url.replace(/\/$/, "") + "/";
-        S.consoleUrl = `${base}?job=${encodeURIComponent(S.jobId)}`;
+        S.consoleUrl = S.jobId ? `${base}?job=${encodeURIComponent(S.jobId)}` : base;
       }
-      const found = (sc.batch_jobs || []).find((j) => j.job_id === S.jobId);
       if (found) {
         S.job = { ...(S.job || {}), ...found };
+        S.lastPollAt = Date.now();
         render();
       }
     }
@@ -605,22 +711,22 @@ async function pollOnce() {
 
 function schedulePoll() {
   stopPoll();
-  const st = String(S.job?.status || "").toLowerCase();
-  if (document.hidden || !S.jobId || (st !== "running" && st !== "queued")) return;
+  const st = String(S.job?.status || "running").toLowerCase();
+  if (document.hidden || (!S.jobId && !S.inputArgs) || (st !== "running" && st !== "queued")) return;
   S.pollTimer = setTimeout(() => { void pollOnce(); }, 2500);
 }
 
 function applyToolResult(params) {
-  let data = params?.structuredContent;
-  if (!data && Array.isArray(params?.content)) {
-    const txt = params.content.find((c) => c && c.type === "text" && c.text)?.text;
-    if (txt) {
-      try { data = JSON.parse(txt); } catch { data = null; }
-    }
-  }
+  const data = unwrapToolPayload(params);
   if (!data || typeof data !== "object") return;
-  if (data.error) {
-    S.job = { status: "failed", error_message: String(data.error) };
+  if (data.error && !data.job_id) {
+    S.job = {
+      status: "failed",
+      error_message: String(data.error),
+      pipeline: data.verdict
+        ? { problem: { short_tag: data.verdict === "conflict_same_project" ? "同工程锁冲突" : "启动拦截", message: String(data.error) } }
+        : null,
+    };
     render();
     return;
   }
@@ -650,6 +756,10 @@ window.addEventListener("message", (ev) => {
     S.inputArgs = msg.params?.arguments || null;
     if (!S.job) S.job = { status: "running" };
     render();
+    if (!S.jobId) {
+      stopPoll();
+      S.pollTimer = setTimeout(() => { void pollOnce(); }, 1500);
+    }
   } else if (msg.method === "ui/notifications/tool-result") {
     applyToolResult(msg.params);
   } else if (msg.method === "ui/notifications/host-context-changed") {
@@ -669,7 +779,8 @@ byId("btn-console").addEventListener("click", async () => {
       name: "vivado_console_action",
       arguments: { action: "ensure_local_web" },
     });
-    const base = res?.structuredContent?.local_web?.url || "";
+    const actPayload = unwrapToolPayload(res) || res?.structuredContent;
+    const base = actPayload?.local_web?.url || "";
     if (base) {
       targetUrl = S.jobId
         ? `${base.replace(/\/$/, "")}/?job=${encodeURIComponent(S.jobId)}`

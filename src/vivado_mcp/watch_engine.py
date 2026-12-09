@@ -1355,13 +1355,23 @@ def discover_job_runs_dirs(
     return dirs[:6]
 
 
-def scan_child_runs_progress(runs_dirs: list[Path]) -> tuple[str, float] | None:
-    """UX-05: 扫描 .runs/*/{.vivado.*.rst, *.vds, *.vdi}，返回 (紧凑进度文本, 最新 mtime)。"""
+def scan_child_runs_progress(
+    runs_dirs: list[Path],
+    *,
+    min_mtime: float = 0.0,
+) -> tuple[str, float] | None:
+    """UX-05: 扫描 .runs/*/{.vivado.*.rst, *.vds, *.vdi}，返回 (紧凑进度文本, 最新 mtime)。
+
+    传入 ``min_mtime``（通常为 ``job.started_at - 15``）时，自动忽略早于本次任务的旧运行目录，
+    避免非工程检查点流（open_checkpoint + opt/place/route_design）被历史已完成的
+    ``[child] OOC 27/27 · impl_1: done`` 误覆写当前阶段。
+    """
     ooc_total = 0
     ooc_done = 0
+    ooc_fresh = 0
     active_main: list[tuple[float, str, str]] = []
     latest_mtime = 0.0
-    any_seen = False
+    any_fresh = False
 
     for runs_dir in runs_dirs:
         if not runs_dir.is_dir() or _is_link_or_junction(runs_dir):
@@ -1383,36 +1393,44 @@ def scan_child_runs_progress(runs_dirs: list[Path]) -> tuple[str, float] | None:
             has_err = err_f.is_file()
             if not (has_begin or has_end or has_err):
                 continue
-            any_seen = True
+            sub_mtime = 0.0
             for mf in (begin_f, end_f, err_f):
                 if mf.is_file():
                     with contextlib.suppress(OSError):
-                        latest_mtime = max(latest_mtime, mf.stat().st_mtime)
+                        sub_mtime = max(sub_mtime, mf.stat().st_mtime)
             if not is_main:
                 ooc_total += 1
                 if has_end:
                     ooc_done += 1
+                if min_mtime <= 0.0 or sub_mtime >= min_mtime:
+                    ooc_fresh += 1
+                    any_fresh = True
+                    latest_mtime = max(latest_mtime, sub_mtime)
             else:
                 pref_log = pick_preferred_run_log(sub)
                 log_mtime = 0.0
-                step_hint = "done" if has_end else ("error" if has_err else "running")
                 if pref_log is not None and pref_log.is_file():
                     with contextlib.suppress(OSError):
                         log_mtime = pref_log.stat().st_mtime
-                        latest_mtime = max(latest_mtime, log_mtime)
-                    if not (has_end or has_err):
-                        tail = _read_tail_bytes(pref_log, 8192)
-                        for ln in reversed(tail.splitlines()):
-                            s = ln.strip()
-                            if s and not is_fmsh_noise_line(s) and _PHASE_LINE_RE.search(s):
-                                step_hint = s[:72]
-                                break
-                active_main.append((log_mtime, name, step_hint))
+                sub_latest = max(sub_mtime, log_mtime)
+                if min_mtime > 0.0 and sub_latest < min_mtime:
+                    continue
+                any_fresh = True
+                latest_mtime = max(latest_mtime, sub_latest)
+                step_hint = "done" if has_end else ("error" if has_err else "running")
+                if pref_log is not None and pref_log.is_file() and not (has_end or has_err):
+                    tail = _read_tail_bytes(pref_log, 8192)
+                    for ln in reversed(tail.splitlines()):
+                        s = ln.strip()
+                        if s and not is_fmsh_noise_line(s) and _PHASE_LINE_RE.search(s):
+                            step_hint = s[:72]
+                            break
+                active_main.append((sub_latest, name, step_hint))
 
-    if not any_seen:
+    if not any_fresh:
         return None
     parts: list[str] = []
-    if ooc_total > 0:
+    if ooc_total > 0 and (ooc_fresh > 0 or active_main):
         parts.append(f"OOC {ooc_done}/{ooc_total}")
     if active_main:
         active_main.sort(key=lambda item: item[0], reverse=True)
@@ -1674,7 +1692,15 @@ async def watch_target_async(
                     tcl_args=targs_list,
                 )
             if child_runs_dirs:
-                child_res = await asyncio.to_thread(scan_child_runs_progress, child_runs_dirs)
+                raw_st = jdata.get("started_at")
+                min_mt = (
+                    (float(raw_st) - 15.0)
+                    if isinstance(raw_st, (int, float)) and raw_st > 0
+                    else 0.0
+                )
+                child_res = await asyncio.to_thread(
+                    scan_child_runs_progress, child_runs_dirs, min_mtime=min_mt
+                )
                 if child_res is not None:
                     c_text, c_mtime = child_res
                     if c_text:
