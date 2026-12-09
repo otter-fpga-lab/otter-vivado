@@ -36,6 +36,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "pytest-asyncio>=0.21", "ruff>=0.4"]
+desktop = ["pywebview>=5.4; sys_platform == 'win32'"]
 
 [project.urls]
 Homepage = "https://github.com/otter-fpga-lab/otter-vivado"

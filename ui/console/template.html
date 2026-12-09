@@ -104,6 +104,20 @@
             <path d="M13.2 2.6v2.7h-2.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
+
+        <div class="win-controls" id="desktop-win-controls" aria-label="窗口控制">
+          <span class="win-divider" aria-hidden="true"></span>
+          <button type="button" id="win-min-btn" class="win-btn" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.25"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+          </button>
+          <button type="button" id="win-max-btn" class="win-btn" title="最大化 / 还原" aria-label="最大化或还原">
+            <svg class="win-icon-max" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+            <svg class="win-icon-restore" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8"/><path d="M4 3.5V2.3c0-.44.36-.8.8-.8h4.9c.44 0 .8.36.8.8v4.9c0 .44-.36.8-.8.8H8.5"/></svg>
+          </button>
+          <button type="button" id="win-close-btn" class="win-btn win-btn-close" title="关闭窗口" aria-label="关闭窗口">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -233,6 +247,15 @@
         <span id="sb-theme" class="sb-item sb-theme-item">macOS 深色</span>
       </div>
     </footer>
+
+    <div class="win-resize-edge win-resize-n" data-resize="n" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-s" data-resize="s" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-w" data-resize="w" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-e" data-resize="e" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-nw" data-resize="nw" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-ne" data-resize="ne" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-sw" data-resize="sw" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-se" data-resize="se" aria-hidden="true"></div>
   </div>
   <!-- CONSOLE_SCRIPT -->
   <!-- __INLINE_JS__ -->

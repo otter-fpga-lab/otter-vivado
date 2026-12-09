@@ -1399,13 +1399,22 @@ async def test_console_state_backfills_client_attribution_enriches_eta_and_shrin
 
 
 def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
-    from vivado_mcp import console_http
+    from vivado_mcp import console_http, desktop_window
 
     fake_browser = tmp_path / "chrome.exe"
     fake_browser.write_bytes(b"")
+    desktop_calls: list[tuple[str, str]] = []
     spawned: list[list[str]] = []
     fallback_urls: list[str] = []
 
+    monkeypatch.setattr(desktop_window, "is_desktop_shell_available", lambda: True)
+    monkeypatch.setattr(
+        desktop_window,
+        "spawn_desktop_window",
+        lambda u, profile_name="otter-vivado", **kw: (
+            desktop_calls.append((u, profile_name)) or True
+        ),
+    )
     monkeypatch.setattr(console_http, "find_chromium_app_browser", lambda: str(fake_browser))
     monkeypatch.setattr(
         console_http, "_app_window_profile_dir", lambda name: tmp_path / name / "app_window"
@@ -1420,16 +1429,26 @@ def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
     )
     monkeypatch.delenv(console_http.ENV_CONSOLE_APP_WINDOW, raising=False)
 
+    # 1. Frameless pywebview desktop shell takes priority when available
+    assert console_http.open_console_app_window(
+        "http://127.0.0.1:18765/?job=abc", allow_in_tests=True
+    )
+    assert desktop_calls == [("http://127.0.0.1:18765/?job=abc", "otter-vivado")]
+    assert spawned == []
+
+    # 2. When desktop shell is unavailable, falls back cleanly to Chromium --app= --force-dark-mode
+    monkeypatch.setattr(desktop_window, "is_desktop_shell_available", lambda: False)
     assert console_http.open_console_app_window(
         "http://127.0.0.1:18765/?job=abc", allow_in_tests=True
     )
     assert len(spawned) == 1
     assert spawned[0][0] == str(fake_browser)
     assert "--app=http://127.0.0.1:18765/?job=abc" in spawned[0]
+    assert "--force-dark-mode" in spawned[0]
     assert any(arg.startswith("--user-data-dir=") and "otter-vivado" in arg for arg in spawned[0])
     assert fallback_urls == []
 
-    # prefer_browser=True or OTTER_CONSOLE_APP_WINDOW=0 falls back to webbrowser.open
+    # 3. prefer_browser=True or OTTER_CONSOLE_APP_WINDOW=0 falls back to webbrowser.open
     assert console_http.open_console_app_window(
         "http://127.0.0.1:18765/", prefer_browser=True, allow_in_tests=True
     )
@@ -1441,15 +1460,26 @@ def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
     )
     assert len(fallback_urls) == 2
 
-    # Non-loopback URL is strictly rejected
+    # 4. Non-loopback URL is strictly rejected
     with pytest.raises(ValueError):
         console_http.open_console_app_window("https://example.com/", allow_in_tests=True)
 
-    # Desktop launcher & shortcut installer must use chromeless app window + custom favicon.ico
+    # 5. Desktop shell API & query contract (all DesktopWindowApi instance attrs start with '_')
+    api = desktop_window.DesktopWindowApi(tmp_path)
+    assert all(k.startswith("_") for k in api.__dict__)
+    assert "desktop=1" in desktop_window._ensure_desktop_query("http://127.0.0.1:18765/?job=x")
+
+    # 6. Desktop launcher, shortcut installer & built console HTML contain frameless hooks
     repo_root = Path(__file__).resolve().parents[1]
     launcher_txt = (repo_root / "console.pyw").read_text(encoding="utf-8")
+    assert "run_desktop_window" in launcher_txt
     assert "open_console_app_window" in launcher_txt
     assert "webbrowser.open" not in launcher_txt
     installer_txt = (repo_root / "install-desktop.ps1").read_text(encoding="utf-8")
     assert "favicon.ico" in installer_txt
     assert "IconLocation" in installer_txt
+    built_html = (repo_root / "src" / "vivado_mcp" / "web" / "console.html").read_text(
+        encoding="utf-8"
+    )
+    assert "desktop-win-controls" in built_html
+    assert "win-resize-edge" in built_html

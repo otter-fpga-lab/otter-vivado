@@ -450,6 +450,95 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   min-width: 0;
 }
 
+/* ---------- 无边框桌面壳融合窗口控制（仅 ?desktop=1 / pywebview 显式启用） ---------- */
+.win-controls,
+.win-resize-edge {
+  display: none;
+}
+
+html.desktop-frameless .titlebar {
+  padding-right: 8px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html.desktop-frameless:not(.desktop-maximized) .app-shell {
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+
+html.desktop-frameless .win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.win-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--hairline);
+  margin: 0 4px 0 2px;
+}
+
+.win-btn {
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--label-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.win-btn svg {
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+}
+
+.win-btn:hover {
+  background: var(--control-hover);
+  color: var(--label);
+}
+
+.win-btn-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
+.win-icon-restore {
+  display: none;
+}
+
+html.desktop-maximized .win-icon-max {
+  display: none;
+}
+
+html.desktop-maximized .win-icon-restore {
+  display: block;
+}
+
+html.desktop-frameless:not(.desktop-maximized) .win-resize-edge {
+  display: block;
+  position: fixed;
+  z-index: 9999;
+}
+
+.win-resize-n { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.win-resize-s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.win-resize-w { left: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.win-resize-e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.win-resize-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+.win-resize-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.win-resize-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.win-resize-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
 /* ---------- 灵动岛状态胶囊 ---------- */
 .link-island {
   position: relative;

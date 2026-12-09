@@ -164,6 +164,13 @@ def open_console_app_window(
     ):
         return bool(webbrowser.open(target))
 
+    from vivado_mcp.desktop_window import is_desktop_shell_available, spawn_desktop_window
+
+    if is_desktop_shell_available() and spawn_desktop_window(
+        target, profile_name=profile_name, width=width, height=height
+    ):
+        return True
+
     browser_exe = find_chromium_app_browser()
     if not browser_exe:
         return bool(webbrowser.open(target))
@@ -182,6 +189,7 @@ def open_console_app_window(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-features=Translate",
+        "--force-dark-mode",
     ]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,

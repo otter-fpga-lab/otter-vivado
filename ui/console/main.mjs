@@ -600,6 +600,10 @@ function applyTheme(themeId, { manual = false } = {}) {
   if (themeColorMeta && meta.titlebar) {
     themeColorMeta.setAttribute("content", meta.titlebar);
   }
+  const desktopApi = window.pywebview?.api;
+  if (desktopApi && typeof desktopApi.set_theme === "function") {
+    Promise.resolve(desktopApi.set_theme(meta.id)).catch(() => {});
+  }
   const sw = byId("theme-trigger-swatch");
   if (sw) sw.dataset.swatch = meta.id;
   const triggerName = byId("theme-trigger-name");
@@ -5824,9 +5828,82 @@ function mountBrandMascot() {
   });
 }
 
+function bindDesktopTitlebar() {
+  const setMaxClass = (flag) => {
+    document.documentElement.classList.toggle("desktop-maximized", Boolean(flag));
+  };
+  window.__otterDesktopMax = setMaxClass;
+  const getApi = () => (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
+  const qsDesktop = (() => {
+    try {
+      return new URLSearchParams(window.location.search || "").get("desktop") === "1";
+    } catch {
+      return false;
+    }
+  })();
+  if (qsDesktop) {
+    document.documentElement.classList.add("desktop-frameless");
+  }
+  const syncDesktopState = () => {
+    const apiObj = getApi();
+    if (!apiObj) return;
+    document.documentElement.classList.add("desktop-frameless");
+    if (typeof apiObj.is_maximized === "function") {
+      Promise.resolve(apiObj.is_maximized()).then(setMaxClass).catch(() => {});
+    }
+    if (typeof apiObj.set_theme === "function") {
+      Promise.resolve(apiObj.set_theme(ui.theme)).catch(() => {});
+    }
+  };
+  syncDesktopState();
+  window.addEventListener("pywebviewready", syncDesktopState);
+
+  byId("win-min-btn")?.addEventListener("click", () => {
+    const apiObj = getApi();
+    if (apiObj && typeof apiObj.minimize === "function") apiObj.minimize();
+  });
+  byId("win-max-btn")?.addEventListener("click", () => {
+    const apiObj = getApi();
+    if (apiObj && typeof apiObj.toggle_maximize === "function") {
+      Promise.resolve(apiObj.toggle_maximize()).then(setMaxClass).catch(() => {});
+    }
+  });
+  byId("win-close-btn")?.addEventListener("click", () => {
+    const apiObj = getApi();
+    if (apiObj && typeof apiObj.close === "function") apiObj.close();
+  });
+
+  const titlebar = document.querySelector(".titlebar");
+  const noDragSelector = "button, input, select, option, textarea, a, .link-island, .menu-wrap, .menu, .win-controls";
+  titlebar?.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    if (!document.documentElement.classList.contains("desktop-frameless")) return;
+    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(noDragSelector)) return;
+    const apiObj = getApi();
+    if (!apiObj) return;
+    ev.preventDefault();
+    if (ev.detail === 2 && typeof apiObj.toggle_maximize === "function") {
+      Promise.resolve(apiObj.toggle_maximize()).then(setMaxClass).catch(() => {});
+    } else if (typeof apiObj.start_drag === "function") {
+      apiObj.start_drag();
+    }
+  });
+
+  for (const edgeEl of document.querySelectorAll(".win-resize-edge")) {
+    edgeEl.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      const apiObj = getApi();
+      if (!apiObj || typeof apiObj.start_resize !== "function") return;
+      ev.preventDefault();
+      apiObj.start_resize(edgeEl.dataset.resize || "");
+    });
+  }
+}
+
 async function initHttpMode() {
   setTransportMode("http");
   mountBrandMascot();
+  bindDesktopTitlebar();
   ui.hostCaps = {};
   syncAutoNotifyControl();
   const stored = readStoredTheme();

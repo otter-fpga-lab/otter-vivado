@@ -46,6 +46,11 @@ def main() -> None:
 
         sys.exit(watch_main(sys.argv[2:]))
 
+    if len(sys.argv) > 1 and sys.argv[1] == "desktop-window":
+        from vivado_mcp.desktop_window import desktop_window_main
+
+        sys.exit(desktop_window_main(sys.argv[2:]))
+
     parser = argparse.ArgumentParser(
         prog="vivado-mcp",
         description="Vivado MCP Server — AI 驱动的 FPGA 开发助手。",
