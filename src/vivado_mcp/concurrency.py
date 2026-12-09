@@ -380,11 +380,11 @@ def _read_lock_file(path: Path) -> dict[str, Any] | None:
 
 def _is_lock_record_alive(rec: dict[str, Any]) -> bool:
     pid = rec.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        return is_pid_alive(pid)
     owner_pid = rec.get("owner_pid")
-    if isinstance(pid, int) and pid > 0 and is_pid_alive(pid):
-        return True
-    if isinstance(owner_pid, int) and owner_pid > 0 and is_pid_alive(owner_pid):
-        return True
+    if isinstance(owner_pid, int) and owner_pid > 0:
+        return is_pid_alive(owner_pid)
     return False
 
 
@@ -575,9 +575,10 @@ def collect_active_vivado_builds(
             continue
         pid = j.get("pid")
         owner_pid = j.get("owner_pid")
-        alive = (isinstance(pid, int) and pid > 0 and is_pid_alive(pid)) or (
-            isinstance(owner_pid, int) and owner_pid > 0 and is_pid_alive(owner_pid)
-        )
+        if isinstance(pid, int) and pid > 0:
+            alive = is_pid_alive(pid)
+        else:
+            alive = isinstance(owner_pid, int) and owner_pid > 0 and is_pid_alive(owner_pid)
         if not alive:
             continue
         jid = str(j.get("job_id") or "")

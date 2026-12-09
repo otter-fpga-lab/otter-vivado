@@ -2979,15 +2979,15 @@ class BatchJobRegistry:
     def _is_remote_job_alive(self, job: BatchJob) -> bool:
         if job.job_id in self._processes:
             return True
-        pid_alive = bool(
-            job.pid is not None and int(job.pid) > 0 and is_pid_alive(int(job.pid))
-        )
-        owner_alive = bool(
+        # Once Vivado's actual PID is recorded, rely strictly on that PID so a
+        # long-lived MCP server owner_pid never keeps a dead build marked "running".
+        if job.pid is not None and int(job.pid) > 0:
+            return is_pid_alive(int(job.pid))
+        return bool(
             job.owner_pid > 0
             and job.owner_pid != os.getpid()
             and is_pid_alive(int(job.owner_pid))
         )
-        return pid_alive or owner_alive
 
     def _estimate_orphan_finish_time(self, job: BatchJob) -> float:
         """Estimate when an orphaned job actually stopped using log/.rst mtimes, not restart now."""
@@ -3152,28 +3152,53 @@ class BatchJobRegistry:
         command: list[str],
         cwd: Path,
         env: dict[str, str],
+        *,
+        stdout_path: Path | None = None,
+        stderr_path: Path | None = None,
     ) -> asyncio.subprocess.Process:
-        kwargs: dict[str, Any] = {
-            "cwd": str(cwd),
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-            "env": env,
-        }
-        if sys.platform == "win32":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            )
-            if flags:
-                kwargs["creationflags"] = flags
-        else:
-            kwargs["start_new_session"] = True
+        out_fh: Any = None
+        err_fh: Any = None
         try:
-            return await asyncio.create_subprocess_exec(*command, **kwargs)
-        except TypeError:
-            # 兼容测试里精简签名的 create_subprocess_exec mock
-            kwargs.pop("creationflags", None)
-            kwargs.pop("start_new_session", None)
-            return await asyncio.create_subprocess_exec(*command, **kwargs)
+            if stdout_path is not None:
+                stdout_path.parent.mkdir(parents=True, exist_ok=True)
+                out_fh = open(stdout_path, "wb")
+            if stderr_path is not None:
+                stderr_path.parent.mkdir(parents=True, exist_ok=True)
+                err_fh = open(stderr_path, "wb")
+
+            # Use file-backed stdout/stderr instead of anonymous pipes so Vivado
+            # can NEVER deadlock on Windows' 4-8 KB pipe buffer even if an event loop
+            # stalls or the launching parent exits.
+            kwargs: dict[str, Any] = {
+                "cwd": str(cwd),
+                "stdin": subprocess.DEVNULL,
+                "stdout": out_fh if out_fh is not None else asyncio.subprocess.PIPE,
+                "stderr": err_fh if err_fh is not None else asyncio.subprocess.PIPE,
+                "env": env,
+            }
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                )
+                if flags:
+                    kwargs["creationflags"] = flags
+            else:
+                kwargs["start_new_session"] = True
+            try:
+                return await asyncio.create_subprocess_exec(*command, **kwargs)
+            except TypeError:
+                # 兼容测试里精简签名的 create_subprocess_exec mock
+                kwargs.pop("stdin", None)
+                kwargs.pop("creationflags", None)
+                kwargs.pop("start_new_session", None)
+                return await asyncio.create_subprocess_exec(*command, **kwargs)
+        finally:
+            if out_fh is not None:
+                with contextlib.suppress(OSError):
+                    out_fh.close()
+            if err_fh is not None:
+                with contextlib.suppress(OSError):
+                    err_fh.close()
 
     async def _drain_stream(
         self,
@@ -3352,11 +3377,31 @@ class BatchJobRegistry:
             forensics["stdout_tail"] = stdout_lines[-8:]
         return forensics
 
+    @staticmethod
+    def _read_stdio_tail_file(path: Path | None, max_lines: int = _STDERR_RING_SIZE) -> list[str]:
+        if path is None or not path.is_file():
+            return []
+        try:
+            size = path.stat().st_size
+            read_max = 128 * 1024
+            with open(path, "rb") as fh:
+                if size > read_max:
+                    fh.seek(size - read_max)
+                raw = fh.read(read_max)
+            text = decode_vivado_output(raw)
+            lines = [ln.rstrip("\r\n") for ln in text.splitlines() if ln.strip()]
+            return lines[-max_lines:]
+        except OSError:
+            return []
+
     async def _watch_job(
         self,
         job: BatchJob,
         proc: asyncio.subprocess.Process,
         event: asyncio.Event,
+        *,
+        stdout_path: Path | None = None,
+        stderr_path: Path | None = None,
     ) -> None:
         stdout_ring: collections.deque[str] = collections.deque(maxlen=_STDERR_RING_SIZE)
         stderr_ring: collections.deque[str] = collections.deque(maxlen=_STDERR_RING_SIZE)
@@ -3365,6 +3410,10 @@ class BatchJobRegistry:
         try:
             rc = await proc.wait()
             await asyncio.gather(drain_out, drain_err, return_exceptions=True)
+            if not stdout_ring and stdout_path is not None:
+                stdout_ring.extend(await asyncio.to_thread(self._read_stdio_tail_file, stdout_path))
+            if not stderr_ring and stderr_path is not None:
+                stderr_ring.extend(await asyncio.to_thread(self._read_stdio_tail_file, stderr_path))
             finished_at = time.time()
             with self._lock:
                 job.finished_at = finished_at
@@ -3731,12 +3780,21 @@ class BatchJobRegistry:
             event = asyncio.Event()
             self._events[job_id] = event
 
+        stdout_file = job_dir / "stdout.log"
+        stderr_file = job_dir / "stderr.log"
+        child_env = merge_profile_env(sanitize_vivado_child_env(), resolved_profile)
         try:
-            proc = await self._spawn_process(
-                command,
-                cwd_path,
-                merge_profile_env(sanitize_vivado_child_env(), resolved_profile),
-            )
+            try:
+                proc = await self._spawn_process(
+                    command,
+                    cwd_path,
+                    child_env,
+                    stdout_path=stdout_file,
+                    stderr_path=stderr_file,
+                )
+            except TypeError:
+                # 兼容测试中 3 参 monkeypatch 的 _spawn_process(cmd, cwd, env)
+                proc = await self._spawn_process(command, cwd_path, child_env)
         except (OSError, FileNotFoundError) as exc:
             if locked_project_root:
                 with contextlib.suppress(OSError):
@@ -3766,7 +3824,15 @@ class BatchJobRegistry:
             job.pid = getattr(proc, "pid", None)
             self._processes[job_id] = proc
             self._persist_job(job)
-            self._tasks[job_id] = asyncio.create_task(self._watch_job(job, proc, event))
+            self._tasks[job_id] = asyncio.create_task(
+                self._watch_job(
+                    job,
+                    proc,
+                    event,
+                    stdout_path=stdout_file,
+                    stderr_path=stderr_file,
+                )
+            )
         return job
 
     async def start_ooc_synth(

@@ -121,7 +121,7 @@ _XPR_TOP_RE = re.compile(
 )
 _XPR_FILE_RE = re.compile(r'<File\s+Path="([^"]+)"', re.IGNORECASE)
 
-_DEFAULT_CLI_MAX_TIMEOUT = 3600
+_DEFAULT_CLI_MAX_TIMEOUT = 7200
 _MIN_LOG_SCAN_TAIL = 64 * 1024
 _MAX_UTIL_SCAN_BYTES = 256 * 1024
 _MAX_XPR_FULL_PARSE_BYTES = 2 * 1024 * 1024
@@ -719,7 +719,11 @@ def estimate_watch_profile(
     base_stall = stall_sec
     base_timeout = timeout_sec
     if prev_elapsed_sec is not None and prev_elapsed_sec > 0:
-        refined_timeout = _clamp(int(prev_elapsed_sec * 2.5), 180, 1800)
+        if prev_elapsed_sec > 720:
+            # Known long-running FPGA builds (e.g. 40-75 min 7EV/K7) need >30m auto ceiling
+            refined_timeout = _clamp(int(prev_elapsed_sec * 2.0), 1800, 5400)
+        else:
+            refined_timeout = _clamp(int(prev_elapsed_sec * 2.5), 180, 1800)
         if prev_elapsed_sec < 30:
             timeout_sec = max(base_timeout, refined_timeout)
         else:
@@ -2142,6 +2146,11 @@ async def watch_target_async(
                         parts_hb.append(f"RAM {ram_pct:.0f}%")
                     if tracker.cpu_active_grace:
                         parts_hb.append("日志静默但 Vivado CPU 活跃（重算宽限中）")
+                    elif eff_stall == 0 and (now - tracker.last_activity_at) >= 300.0:
+                        silent_m = int((now - tracker.last_activity_at) // 60)
+                        cpu_chk = await asyncio.to_thread(_sample_watched_cpu_pct, watched_pid)
+                        if cpu_chk is not None and cpu_chk < CPU_IDLE_PCT:
+                            parts_hb.append(f"⚠ 疑似挂死(0% CPU且静默{silent_m}m)")
                     msg = " | ".join(parts_hb)
                 else:
                     msg = format_heartbeat_message(

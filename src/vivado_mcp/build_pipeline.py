@@ -1832,9 +1832,29 @@ def compute_build_pipeline(
                 detail = (active_subphase or "写出 .bit 与调试探针 .ltx") + live_suffix
                 progress_pct = 95
             else:
-                headline = "Vivado 批处理运行中"
-                detail = str(item.get("current_phase") or "等待下一阶段启动") + live_suffix
-                progress_pct = eta.get("estimated_pct") if eta else 15
+                if bit_st == "done":
+                    headline = "比特流已生成，正在导出交付物与收尾"
+                    detail = str(item.get("current_phase") or "正在写出 XSA / 报告") + live_suffix
+                    progress_pct = 98
+                elif impl_disp == "done":
+                    headline = "布局布线已完成，正在生成报告与收尾"
+                    detail = (
+                        str(item.get("current_phase") or "正在提取 post-route 报告") + live_suffix
+                    )
+                    progress_pct = 96
+                elif synth_disp == "done":
+                    headline = "顶层综合已完成，正在准备布局布线"
+                    detail = str(item.get("current_phase") or "等待 impl_1 启动") + live_suffix
+                    progress_pct = 36
+                elif ooc_summary and ooc_summary.get("done", 0) > 0 and ooc_summary.get("total", 0):
+                    d_n, t_n = ooc_summary["done"], ooc_summary["total"]
+                    headline = f"IP 预综合 ({d_n}/{t_n})，正在进入顶层综合"
+                    detail = str(item.get("current_phase") or "等待 synth_1 启动") + live_suffix
+                    progress_pct = max(20, int(eta.get("estimated_pct") or 20))
+                else:
+                    headline = "Vivado 批处理运行中"
+                    detail = str(item.get("current_phase") or "等待下一阶段启动") + live_suffix
+                    progress_pct = eta.get("estimated_pct") if eta else 15
         elif norm_status in {"failed", "cancelled"}:
             stage_labels = {s["id"]: s["label"] for s in stages}
             fallback_id = (

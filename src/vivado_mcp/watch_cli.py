@@ -60,7 +60,7 @@ def add_watch_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
     parser.add_argument(
         "--timeout",
         default="auto",
-        help="观察超时秒数，auto 按工程规模估算，范围 1..3600（默认 auto）。",
+        help="观察超时秒数，auto 按工程规模估算，范围 1..7200（默认 auto）。",
     )
     parser.add_argument(
         "--poll-seconds",

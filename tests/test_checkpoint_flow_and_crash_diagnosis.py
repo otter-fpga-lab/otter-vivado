@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 from vivado_mcp.build_eta import parse_runme_step_timings
 from vivado_mcp.build_pipeline import compute_build_pipeline, parse_tcl_intent
@@ -630,3 +634,211 @@ def test_build_total_duration_wall_clock_breakdown_and_orphan_mtime(tmp_path):
     reg._mark_orphaned_job(orphan_job)
     assert orphan_job.status == "failed"
     assert 44.0 <= orphan_job.elapsed_sec <= 46.0
+
+
+@pytest.mark.asyncio
+async def test_batch_spawn_uses_file_backed_stdio_not_pipe(tmp_path, monkeypatch):
+    """Prevent Windows 4-8 KB pipe buffer deadlocks (65335855 postmortem)."""
+    import io
+
+    from vivado_mcp.batch_jobs import BatchJobRegistry
+
+    tcl = tmp_path / "demo.tcl"
+    tcl.write_text('puts "ok"\n', encoding="utf-8")
+    jobs_dir = tmp_path / "jobs"
+    reg = BatchJobRegistry(jobs_dir=jobs_dir)
+
+    seen_kwargs: dict[str, object] = {}
+
+    class _DoneProc:
+        pid = os.getpid()
+        stdout = None
+        stderr = None
+
+        async def wait(self):
+            return 1
+
+    async def _fake_exec(*cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        # Write directly to the passed file handle to prove Vivado writes to disk, not PIPE
+        out_f = kwargs.get("stdout")
+        err_f = kwargs.get("stderr")
+        if hasattr(out_f, "write"):
+            out_f.write(b"INFO: [IP_Flow 19-6926] IPCACHE line\n")
+            out_f.flush()
+        if hasattr(err_f, "write"):
+            err_f.write(b"ERROR: synthetic stderr failure\n")
+            err_f.flush()
+        return _DoneProc()
+
+    monkeypatch.setattr("vivado_mcp.batch_jobs.find_vivado", lambda _p=None: "vivado.bat")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    job = await reg.start_batch_tcl(tcl_file=str(tcl), cwd=str(tmp_path))
+    await reg._tasks[job.job_id]
+
+    assert isinstance(seen_kwargs.get("stdout"), io.BufferedWriter)
+    assert isinstance(seen_kwargs.get("stderr"), io.BufferedWriter)
+    assert seen_kwargs.get("stdin") == subprocess.DEVNULL
+    snap = reg.get_job(job.job_id)
+    assert snap is not None and snap.status == "failed"
+    assert any("synthetic stderr failure" in ln["text"] for ln in snap.log_tail)
+
+
+def test_dead_vivado_pid_evicts_lock_even_when_owner_pid_alive(tmp_path, monkeypatch):
+    """A dead Vivado PID must NOT hold a project lock alive via a long-lived MCP owner_pid."""
+    from vivado_mcp import batch_jobs, concurrency
+
+    cur_pid = os.getpid()
+    dead_vivado_pid = 987654
+    monkeypatch.setattr(concurrency, "is_pid_alive", lambda pid: pid == cur_pid)
+    monkeypatch.setattr(batch_jobs, "is_pid_alive", lambda pid: pid == cur_pid)
+
+    proj = tmp_path / "PRJ_K7"
+    proj.mkdir()
+    jobs_dir = tmp_path / "jobs"
+
+    # Write a lock whose owner_pid is ALIVE (MCP server) but whose Vivado pid is DEAD
+    ok, _ = concurrency.try_acquire_project_lock(
+        proj,
+        job_id="dead_job_1",
+        client="Antigravity",
+        pid=dead_vivado_pid,
+        owner_pid=cur_pid,
+        jobs_dir=jobs_dir,
+    )
+    assert ok is True
+    assert concurrency.list_active_project_locks(jobs_dir) == []
+
+    # Next acquire must immediately evict the stale lock without conflict_same_project!
+    ok2, holder = concurrency.try_acquire_project_lock(
+        proj,
+        job_id="fresh_job_2",
+        client="Antigravity",
+        pid=cur_pid,
+        owner_pid=cur_pid,
+        jobs_dir=jobs_dir,
+    )
+    assert ok2 is True and holder is not None and holder["job_id"] == "fresh_job_2"
+
+    # collect_active_vivado_builds & BatchJobRegistry._is_remote_job_alive also treat it as dead
+    active = concurrency.collect_active_vivado_builds(
+        batch_jobs=[
+            {
+                "job_id": "dead_job_1",
+                "status": "running",
+                "pid": dead_vivado_pid,
+                "owner_pid": cur_pid,
+                "project": "PRJ_K7",
+            }
+        ],
+        jobs_dir=jobs_dir,
+    )
+    assert not any(a.get("job_id") == "dead_job_1" for a in active)
+
+    reg = batch_jobs.BatchJobRegistry(jobs_dir=jobs_dir)
+    dead_job = batch_jobs.BatchJob(
+        job_id="dead_job_1",
+        kind="batch_tcl",
+        status="running",
+        started_at=time.time() - 60.0,
+        pid=dead_vivado_pid,
+        owner_pid=cur_pid,
+    )
+    assert reg._is_remote_job_alive(dead_job) is False
+
+
+def test_post_run_progress_never_drops_to_15_and_large_watch_timeout_scales(tmp_path):
+    from vivado_mcp.build_pipeline import compute_build_pipeline
+    from vivado_mcp.watch_engine import _DEFAULT_CLI_MAX_TIMEOUT, estimate_watch_profile
+
+    runs = tmp_path / "PRJ_K7.runs"
+    sdir = runs / "synth_1"
+    idir = runs / "impl_1"
+    sdir.mkdir(parents=True)
+    idir.mkdir(parents=True)
+    now = time.time()
+    t0 = now - 1800.0
+
+    # synth_1 done, impl_1 done, parent batch job still running post-route report/XSA Tcl
+    for d in (sdir, idir):
+        (d / ".vivado.begin.rst").write_text("", encoding="utf-8")
+        (d / ".vivado.end.rst").write_text("", encoding="utf-8")
+        os.utime(d / ".vivado.begin.rst", (t0 + 10, t0 + 10))
+        os.utime(d / ".vivado.end.rst", (now - 10, now - 10))
+    (sdir / "runme.log").write_text("synth_design completed successfully\n", encoding="utf-8")
+    (idir / "runme.log").write_text("route_design completed successfully\n", encoding="utf-8")
+
+    pipe = compute_build_pipeline(
+        {
+            "job_id": "post_impl_running",
+            "kind": "batch_tcl",
+            "status": "running",
+            "started_at": t0,
+            "elapsed_sec": 1800.0,
+            "runs_dir": str(runs),
+        },
+        source="batch_job",
+    )
+    assert pipe is not None
+    assert pipe["progress_pct"] >= 95
+    assert "收尾" in pipe["headline"]
+
+    # Large historical build (>12m) expands watch auto timeout above 1800s up to 5400s
+    assert _DEFAULT_CLI_MAX_TIMEOUT >= 7200
+    (idir / "runme.log").write_text(
+        "opt_design: Time (s): cpu = 00:05:00 ; elapsed = 00:05:00 .\n"
+        "place_design: Time (s): cpu = 00:15:00 ; elapsed = 00:15:00 .\n"
+        "route_design: Time (s): cpu = 00:25:00 ; elapsed = 00:25:00 .\n",
+        encoding="utf-8",
+    )
+    prof = estimate_watch_profile(run_dir=idir, run_name="impl_1")
+    assert prof.timeout_seconds == 5400
+
+
+def test_run_batch_cli_detach_and_cooperative_wait(tmp_path, monkeypatch, capsys):
+    import json
+
+    from vivado_mcp.run_batch_cli import run_batch_main
+
+    tcl = tmp_path / "build.tcl"
+    tcl.write_text('puts "hello"\n', encoding="utf-8")
+    jobs_dir = tmp_path / "jobs"
+
+    class _QuickProc:
+        pid = os.getpid()
+        stdout = None
+        stderr = None
+
+        async def wait(self):
+            await asyncio.sleep(0.05)
+            return 0
+
+    async def _fake_exec(*cmd, **kwargs):
+        # Touch vivado.log so watch sees clean completion
+        if "-log" in cmd:
+            log_p = Path(cmd[cmd.index("-log") + 1])
+            log_p.parent.mkdir(parents=True, exist_ok=True)
+            log_p.write_text("INFO: [Common 17-206] Exiting Vivado\n", encoding="utf-8")
+        return _QuickProc()
+
+    monkeypatch.setattr("vivado_mcp.batch_jobs.find_vivado", lambda _p=None: "vivado.bat")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    # 1. --detach returns immediately with job_id & watch_cmd JSON
+    rc_det = run_batch_main(
+        ["--tcl", str(tcl), "--detach", "--goal", "detach test"],
+        jobs_dir=jobs_dir,
+    )
+    assert rc_det == 0
+    det_out = json.loads(capsys.readouterr().out.strip())
+    assert det_out["job_id"] and "vivado_mcp watch --job" in det_out["watch_cmd"]
+
+    # 2. Cooperative wait mode runs watch on the same event loop & returns exit 0 JSON
+    rc_wait = run_batch_main(
+        ["--tcl", str(tcl), "--poll-seconds", "1", "--quiet"],
+        jobs_dir=jobs_dir,
+    )
+    assert rc_wait == 0
+    wait_out = json.loads(capsys.readouterr().out.strip())
+    assert wait_out["event"] == "completed" and wait_out["exit_code"] == 0

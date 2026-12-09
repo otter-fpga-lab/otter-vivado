@@ -46,6 +46,11 @@ def main() -> None:
 
         sys.exit(watch_main(sys.argv[2:]))
 
+    if len(sys.argv) > 1 and sys.argv[1] == "run-batch":
+        from vivado_mcp.run_batch_cli import run_batch_main
+
+        sys.exit(run_batch_main(sys.argv[2:]))
+
     if len(sys.argv) > 1 and sys.argv[1] == "desktop-window":
         from vivado_mcp.desktop_window import desktop_window_main
 
@@ -233,9 +238,16 @@ def main() -> None:
     p_local.add_argument("tclargs", nargs=argparse.REMAINDER, help="-- 之后的参数原样作为 -tclargs。")
 
     from vivado_mcp.build_cli import add_arguments
+    from vivado_mcp.run_batch_cli import add_run_batch_arguments
     from vivado_mcp.watch_cli import add_watch_arguments
 
     add_arguments(sub.add_parser("build", help="共用 Tcl 清单选择本地 batch 或远程 host。"))
+    add_run_batch_arguments(
+        sub.add_parser(
+            "run-batch",
+            help="CLI 发起已注册到控制台的 Vivado 批处理任务（文件化 stdio，支持 --detach）。",
+        )
+    )
     add_watch_arguments(
         sub.add_parser("watch", help="零 Token 后台只读观察 Vivado 运行/批处理任务。")
     )
