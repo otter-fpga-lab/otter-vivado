@@ -20,5 +20,16 @@ $shortcut.Arguments = '-B "' + $launcher + '"'
 $shortcut.WorkingDirectory = $PSScriptRoot
 $shortcut.Description = "Otter Vivado Console - standalone local FPGA monitor (127.0.0.1:$Port)"
 $shortcut.WindowStyle = 1
+$iconPath = Join-Path $PSScriptRoot 'src\vivado_mcp\web\favicon.ico'
+if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+    $shortcut.IconLocation = "$iconPath,0"
+}
 $shortcut.Save()
+try {
+    if (-not ('OtterShellNotify' -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class OtterShellNotify { [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }'
+    }
+    [OtterShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch {
+}
 Write-Output $shortcutPath

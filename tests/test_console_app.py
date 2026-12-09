@@ -1444,3 +1444,12 @@ def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
     # Non-loopback URL is strictly rejected
     with pytest.raises(ValueError):
         console_http.open_console_app_window("https://example.com/", allow_in_tests=True)
+
+    # Desktop launcher & shortcut installer must use chromeless app window + custom favicon.ico
+    repo_root = Path(__file__).resolve().parents[1]
+    launcher_txt = (repo_root / "console.pyw").read_text(encoding="utf-8")
+    assert "open_console_app_window" in launcher_txt
+    assert "webbrowser.open" not in launcher_txt
+    installer_txt = (repo_root / "install-desktop.ps1").read_text(encoding="utf-8")
+    assert "favicon.ico" in installer_txt
+    assert "IconLocation" in installer_txt
