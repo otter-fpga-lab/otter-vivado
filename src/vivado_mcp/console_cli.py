@@ -7,13 +7,13 @@ import contextlib
 import os
 import sys
 import time
-import webbrowser
 from urllib.parse import urlsplit
 
 from vivado_mcp.console_http import (
     ENV_STANDALONE_CONSOLE,
     ConsoleHttpServer,
     clear_inherited_proxy_env,
+    open_console_app_window,
     preferred_console_port,
     probe_existing_console_hub,
     spawn_standalone_console_hub,
@@ -79,6 +79,7 @@ async def run_console_cli(args) -> None:
     wait_port = bool(getattr(args, "wait_port", False))
     daemon_mode = bool(getattr(args, "daemon", False))
     no_browser = bool(getattr(args, "no_browser", False))
+    prefer_browser = bool(getattr(args, "browser", False))
 
     if requested_port > 0 and not inspect_arg and not wait_port:
         existing_url = await asyncio.to_thread(probe_existing_console_hub, requested_port)
@@ -86,7 +87,11 @@ async def run_console_cli(args) -> None:
             print(f"[INFO] 复用已运行的 otter-vivado 控制台: {existing_url}", file=sys.stderr)
             print(existing_url, flush=True)
             if not no_browser:
-                await asyncio.to_thread(webbrowser.open, existing_url)
+                await asyncio.to_thread(
+                    open_console_app_window,
+                    existing_url,
+                    prefer_browser=prefer_browser,
+                )
             return
 
     if daemon_mode and requested_port > 0 and not inspect_arg:
@@ -99,7 +104,11 @@ async def run_console_cli(args) -> None:
         if url:
             print(url, flush=True)
             if not no_browser:
-                await asyncio.to_thread(webbrowser.open, url)
+                await asyncio.to_thread(
+                    open_console_app_window,
+                    url,
+                    prefer_browser=prefer_browser,
+                )
             return
         raise RuntimeError(f"未能拉起独立控制台服务（端口 {requested_port}）。")
 
@@ -165,7 +174,11 @@ async def run_console_cli(args) -> None:
             )
         print(url, flush=True)
         if not no_browser:
-            await asyncio.to_thread(webbrowser.open, url)
+            await asyncio.to_thread(
+                open_console_app_window,
+                url,
+                prefer_browser=prefer_browser,
+            )
         await asyncio.Event().wait()
     finally:
         if reload_task is not None:

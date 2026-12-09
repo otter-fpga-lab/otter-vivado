@@ -147,12 +147,19 @@ def main() -> None:
     p_monitor.add_argument("--replay", help="读取带 VMCP_RUN 标记的回放文本，不连接 EDA。")
     p_monitor.add_argument("--json", action="store_true", help="输出一次结构化采样并退出。")
 
-    p_console = sub.add_parser("console", help="在本机浏览器打开 Vivado 控制台，不启动 Vivado。")
+    p_console = sub.add_parser(
+        "console", help="以独立无顶栏窗口打开 Vivado 控制台，不启动 Vivado。"
+    )
     p_console.add_argument(
         "--inspect", help="启动时默认检视的 .xpr、.runs 或报告目录。"
     )
     p_console.add_argument(
-        "--no-browser", action="store_true", help="只输出 URL，不自动打开系统浏览器。"
+        "--no-browser", action="store_true", help="只输出 URL，不自动打开控制台窗口。"
+    )
+    p_console.add_argument(
+        "--browser",
+        action="store_true",
+        help="改用普通浏览器标签页打开（默认以无地址栏独立应用窗口打开）。",
     )
     p_console.add_argument(
         "--port",
@@ -163,7 +170,7 @@ def main() -> None:
     p_console.add_argument(
         "--daemon",
         action="store_true",
-        help="后台独立常驻启动控制台并立即在浏览器打开，脱离当前终端与 AI 客户端生命周期。",
+        help="后台独立常驻启动控制台并立即以无顶栏独立窗口打开，脱离当前终端与 AI 客户端生命周期。",
     )
     p_console.add_argument(
         "--wait-port",

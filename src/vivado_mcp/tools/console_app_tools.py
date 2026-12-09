@@ -15,11 +15,10 @@ import sys
 import tempfile
 import threading
 import time
-import webbrowser
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
@@ -49,6 +48,7 @@ from vivado_mcp.config import find_vivado, list_vivado_installations
 from vivado_mcp.console_http import (
     ConsoleHttpServer,
     is_standalone_console_mode,
+    open_console_app_window,
     preferred_console_port,
     probe_existing_console_hub,
     spawn_standalone_console_hub,
@@ -755,10 +755,15 @@ async def ensure_console_http(
             inspected_path=inspected_path,
         )
     if open_browser and url:
+        launch_url = (
+            f"{url.rstrip('/')}/?job={quote(job_id.strip(), safe='')}"
+            if isinstance(job_id, str) and job_id.strip()
+            else url
+        )
         try:
-            await asyncio.to_thread(webbrowser.open, url)
+            await asyncio.to_thread(open_console_app_window, launch_url)
         except Exception as exc:
-            logger.warning("自动打开浏览器失败: %s", exc)
+            logger.warning("自动打开控制台窗口失败: %s", exc)
     return _local_web_info(app_ctx)
 
 
@@ -2050,11 +2055,23 @@ async def execute_console_action(
         }
 
     if act == "open_local_browser":
-        info = await ensure_console_http(app_ctx, open_browser=True)
+        info = await ensure_console_http(app_ctx, open_browser=True, job_id=job_id)
         return f"opened {info['url']}", {
             "action": act,
             "url": info["url"],
             "local_web": info,
+        }
+
+    if act == "open_companion_console":
+        target_url = (path or "").strip() or "http://127.0.0.1:18766/"
+        parsed = urlsplit(target_url)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port:
+            raise ValueError("仅允许打开本机 127.0.0.1 配套控制台地址")
+        profile = "otter-vitis" if parsed.port == 18766 else f"otter-console-{parsed.port}"
+        await asyncio.to_thread(open_console_app_window, target_url, profile_name=profile)
+        return f"opened {target_url}", {
+            "action": act,
+            "url": target_url,
         }
 
     if act == "kill_process":
@@ -2241,10 +2258,15 @@ async def open_vivado_console(
     if local_url:
         state["url"] = local_url
         if open_browser:
+            launch_url = (
+                f"{local_url.rstrip('/')}/?job={quote(job_id.strip(), safe='')}"
+                if isinstance(job_id, str) and job_id.strip()
+                else local_url
+            )
             try:
-                await asyncio.to_thread(webbrowser.open, local_url)
+                await asyncio.to_thread(open_console_app_window, launch_url)
             except Exception as exc:
-                logger.warning("自动打开浏览器失败: %s", exc)
+                logger.warning("自动打开控制台窗口失败: %s", exc)
 
     state = _shrink_payload(state)
 

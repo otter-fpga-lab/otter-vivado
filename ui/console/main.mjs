@@ -132,13 +132,13 @@ class McpAppBridge {
 }
 
 const THEMES = [
-  { id: "macos", name: "macOS 深色", source: "Apple HIG 系统色" },
-  { id: "macos-light", name: "macOS 浅色", source: "Apple HIG 浅色" },
-  { id: "graphite", name: "macOS 石墨", source: "Apple HIG · Graphite" },
-  { id: "geist", name: "Geist", source: "Vercel Geist" },
-  { id: "tokyo-night", name: "Tokyo Night", source: "enkia/tokyo-night" },
-  { id: "catppuccin", name: "Catppuccin Mocha", source: "catppuccin/catppuccin" },
-  { id: "nord", name: "Nord", source: "nordtheme/nord" },
+  { id: "macos", name: "macOS 深色", source: "Apple HIG 系统色", titlebar: "#252527" },
+  { id: "macos-light", name: "macOS 浅色", source: "Apple HIG 浅色", titlebar: "#ECECEE" },
+  { id: "graphite", name: "macOS 石墨", source: "Apple HIG · Graphite", titlebar: "#252527" },
+  { id: "geist", name: "Geist", source: "Vercel Geist", titlebar: "#0A0A0A" },
+  { id: "tokyo-night", name: "Tokyo Night", source: "enkia/tokyo-night", titlebar: "#16161E" },
+  { id: "catppuccin", name: "Catppuccin Mocha", source: "catppuccin/catppuccin", titlebar: "#181825" },
+  { id: "nord", name: "Nord", source: "nordtheme/nord", titlebar: "#272C36" },
 ];
 
 const THEME_STORAGE_KEY = "otter_vivado_console_theme";
@@ -596,6 +596,10 @@ function applyTheme(themeId, { manual = false } = {}) {
     }
   }
   document.documentElement.dataset.theme = meta.id;
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta && meta.titlebar) {
+    themeColorMeta.setAttribute("content", meta.titlebar);
+  }
   const sw = byId("theme-trigger-swatch");
   if (sw) sw.dataset.swatch = meta.id;
   const triggerName = byId("theme-trigger-name");
@@ -5271,9 +5275,17 @@ async function handleEnsureLocalWeb() {
 async function handleOpenLocalUrl(url, { isConsole = true } = {}) {
   let targetUrl = url || (isConsole ? getLocalWebInfo().url : "");
   if (ui.transportMode === "http") {
-    if (targetUrl) {
-      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    if (!targetUrl) return;
+    if (!isConsole && targetUrl.startsWith("http://127.0.0.1:")) {
+      try {
+        await transportRunAction({ action: "open_companion_console", path: targetUrl });
+        showToast("已以独立窗口打开配套控制台", "success");
+        return;
+      } catch {
+        // fallback to window.open below
+      }
     }
+    window.open(targetUrl, "_blank", "noopener,noreferrer");
     return;
   }
 
@@ -5796,8 +5808,25 @@ function setTransportMode(mode) {
   syncAutoNotifyControl();
 }
 
+function mountBrandMascot() {
+  const titleEl = document.querySelector(".app-title");
+  if (!titleEl || titleEl.querySelector(".brand-mascot")) return;
+  const svg = titleEl.querySelector("svg");
+  if (!svg) return;
+  const img = document.createElement("img");
+  img.className = "brand-mascot";
+  img.src = "/icon.png";
+  img.alt = "Otter Vivado";
+  img.width = 24;
+  img.height = 24;
+  img.addEventListener("load", () => {
+    if (svg.parentNode === titleEl) svg.replaceWith(img);
+  });
+}
+
 async function initHttpMode() {
   setTransportMode("http");
+  mountBrandMascot();
   ui.hostCaps = {};
   syncAutoNotifyControl();
   const stored = readStoredTheme();

@@ -8,15 +8,19 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files as pkg_files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from vivado_mcp.server import AppContext
@@ -24,6 +28,8 @@ if TYPE_CHECKING:
 DEFAULT_CONSOLE_PORT = 18765
 _CONSOLE_APP_ID = "otter-vivado-console"
 ENV_STANDALONE_CONSOLE = "OTTER_STANDALONE_CONSOLE"
+ENV_CONSOLE_APP_WINDOW = "OTTER_CONSOLE_APP_WINDOW"
+ENV_CONSOLE_BROWSER = "OTTER_CONSOLE_BROWSER"
 _INHERITED_PROXY_ENV_KEYS = (
     "OTTER_MCP_PROXY_PID",
     "OTTER_MCP_PROXY_STATE_FILE",
@@ -39,6 +45,8 @@ def clear_inherited_proxy_env(env: dict[str, str] | Any) -> None:
     """移除从 MCP 代理 worker 继承的指纹与 IPC 环境变量，避免独立控制台误判代码过期。"""
     for key in _INHERITED_PROXY_ENV_KEYS:
         env.pop(key, None)
+
+
 _MAX_BODY = 64 * 1024
 _ALLOWED_ACTIONS = frozenset(
     {
@@ -51,6 +59,8 @@ _ALLOWED_ACTIONS = frozenset(
         "cancel_job",
         "clear_finished",
         "ensure_local_web",
+        "open_local_browser",
+        "open_companion_console",
         "kill_process",
         "kill_all_orphans",
         "cleanup_stale_registry",
@@ -60,6 +70,184 @@ _ALLOWED_ACTIONS = frozenset(
 _ALLOWED_KEYS = frozenset(
     {"action", "path", "job_id", "report_path", "max_lines", "pid", "force"}
 )
+
+
+def _app_window_profile_dir(profile_name: str) -> Path:
+    """为独立无顶栏控制台窗口分配隔离的 Chromium 配置文件目录，保持独立任务栏图标与窗口记忆。"""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", profile_name.strip()) or "otter-vivado"
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / safe / "app_window"
+
+
+def find_chromium_app_browser() -> str | None:
+    """按平台查找支持 `--app=` 无顶栏独立窗口模式的 Chromium 系浏览器（Chrome / Edge）。"""
+    override = os.environ.get(ENV_CONSOLE_BROWSER, "").strip().strip('"')
+    if override and Path(override).is_file():
+        return override
+
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        roots = [
+            os.environ.get("PROGRAMFILES", ""),
+            os.environ.get("PROGRAMFILES(X86)", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        rel_bins = (
+            ("Google", "Chrome", "Application", "chrome.exe"),
+            ("Microsoft", "Edge", "Application", "msedge.exe"),
+            ("Chromium", "Application", "chrome.exe"),
+        )
+        for rel in rel_bins:
+            for root in roots:
+                if root:
+                    candidates.append(str(Path(root).joinpath(*rel)))
+        for exe in ("chrome", "msedge"):
+            found = shutil.which(exe)
+            if found:
+                candidates.append(found)
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ]
+        )
+    else:
+        for exe in (
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "chromium",
+            "chromium-browser",
+        ):
+            found = shutil.which(exe)
+            if found:
+                candidates.append(found)
+
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def open_console_app_window(
+    url: str,
+    *,
+    profile_name: str = "otter-vivado",
+    width: int = 1440,
+    height: int = 920,
+    prefer_browser: bool = False,
+    allow_in_tests: bool = False,
+) -> bool:
+    """以类桌面无地址栏独立窗口打开控制台；不支持或显式要求时回退到系统默认浏览器。"""
+    target = str(url or "").strip()
+    if not target:
+        return False
+    parsed = urlsplit(target)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
+        raise ValueError(f"仅允许打开本机回环地址，收到: {target!r}")
+
+    env_disabled = os.environ.get(ENV_CONSOLE_APP_WINDOW, "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    if (
+        prefer_browser
+        or env_disabled
+        or (not allow_in_tests and os.environ.get("PYTEST_CURRENT_TEST"))
+    ):
+        return bool(webbrowser.open(target))
+
+    browser_exe = find_chromium_app_browser()
+    if not browser_exe:
+        return bool(webbrowser.open(target))
+
+    profile_dir = _app_window_profile_dir(profile_name)
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return bool(webbrowser.open(target))
+
+    cmd = [
+        browser_exe,
+        f"--app={target}",
+        f"--user-data-dir={profile_dir}",
+        f"--window-size={max(900, int(width))},{max(640, int(height))}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=Translate",
+    ]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+        return True
+    except OSError:
+        return bool(webbrowser.open(target))
+
+
+def _read_web_asset(filename: str) -> bytes | None:
+    """读取打包在 vivado_mcp/web 下的轻量静态图标资源。"""
+    try:
+        return pkg_files("vivado_mcp").joinpath("web", filename).read_bytes()
+    except (FileNotFoundError, OSError, ModuleNotFoundError):
+        return None
+
+
+_WEB_APP_HEAD_TAGS = (
+    '  <meta name="theme-color" content="#252527" />\n'
+    '  <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />\n'
+    '  <link rel="icon" href="/favicon.ico" sizes="any" />\n'
+    '  <link rel="manifest" href="/manifest.webmanifest" />\n'
+)
+
+
+def _inject_web_app_head(html: str) -> str:
+    """仅在本地 Web HTTP 响应中注入图标、manifest 与主题色（保持 MCP App 单文件零外链）。"""
+    if 'rel="manifest"' in html:
+        return html
+    idx = html.find("</head>")
+    if idx == -1:
+        return html
+    return f"{html[:idx]}{_WEB_APP_HEAD_TAGS}{html[idx:]}"
+
+
+_WEB_APP_MANIFEST_BYTES = json.dumps(
+    {
+        "name": "Vivado 控制台 · Otter Vivado",
+        "short_name": "Otter Vivado",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#1E1E20",
+        "theme_color": "#252527",
+        "icons": [
+            {
+                "src": "/icon.png",
+                "sizes": "256x256",
+                "type": "image/png",
+                "purpose": "any",
+            }
+        ],
+    },
+    ensure_ascii=False,
+).encode("utf-8")
 
 
 def preferred_console_port() -> int:
@@ -428,15 +616,17 @@ class ConsoleHttpServer:
                     if not self._allowed_source(write=False):
                         self._respond(403, b"Forbidden")
                         return
-                    if self.path == "/":
+                    req_path = urlsplit(self.path).path
+                    if req_path == "/":
                         req_nonce = secrets.token_urlsafe(24)
-                        page_bytes = _inject_csp_nonce(
-                            read_console_html(), req_nonce
-                        ).encode("utf-8")
+                        page_html = _inject_web_app_head(read_console_html())
+                        page_bytes = _inject_csp_nonce(page_html, req_nonce).encode("utf-8")
                         req_csp = (
                             "default-src 'none'; "
                             f"script-src 'nonce-{req_nonce}'; "
                             f"style-src 'nonce-{req_nonce}'; "
+                            "img-src 'self' data:; "
+                            "manifest-src 'self'; "
                             "connect-src 'self'; base-uri 'none'; "
                             "frame-ancestors 'none'; "
                             "form-action 'none'; object-src 'none'"
@@ -448,10 +638,28 @@ class ConsoleHttpServer:
                             csp_header=req_csp,
                         )
                         return
-                    if self.path == "/favicon.ico":
-                        self._respond(204, b"")
+                    if req_path == "/icon.png":
+                        icon_bytes = _read_web_asset("icon.png")
+                        if icon_bytes:
+                            self._respond(200, icon_bytes, "image/png")
+                        else:
+                            self._respond(404, b"Not found")
                         return
-                    if self.path == "/api/health":
+                    if req_path == "/favicon.ico":
+                        ico_bytes = _read_web_asset("favicon.ico")
+                        if ico_bytes:
+                            self._respond(200, ico_bytes, "image/x-icon")
+                        else:
+                            self._respond(204, b"")
+                        return
+                    if req_path == "/manifest.webmanifest":
+                        self._respond(
+                            200,
+                            _WEB_APP_MANIFEST_BYTES,
+                            "application/manifest+json; charset=utf-8",
+                        )
+                        return
+                    if req_path == "/api/health":
                         self._json(
                             200,
                             {
@@ -462,7 +670,7 @@ class ConsoleHttpServer:
                             },
                         )
                         return
-                    if self.path == "/api/state":
+                    if req_path == "/api/state":
                         try:
                             state, _, _ = parent._run_coro(
                                 lambda: collect_console_state(app_ctx)

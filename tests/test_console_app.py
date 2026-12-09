@@ -612,11 +612,39 @@ async def test_console_http_serves_page_state_actions_and_enforces_security_guar
         assert s_415 == 415
 
         assert (await asyncio.to_thread(_http_request, url, path="/etc/passwd"))[0] == 404
-        fav_status, _, fav_body = await asyncio.to_thread(
+        # Query-string deep links on / must return 200 (not 404) with icon/manifest head tags
+        q_status, q_headers, q_body = await asyncio.to_thread(
+            _http_request, url, path="/?job=demo_123&tab=overview"
+        )
+        assert q_status == 200
+        q_page = q_body.decode("utf-8")
+        assert 'href="/icon.png"' in q_page
+        assert 'href="/manifest.webmanifest"' in q_page
+        assert "img-src 'self' data:" in q_headers["Content-Security-Policy"]
+        assert "manifest-src 'self'" in q_headers["Content-Security-Policy"]
+
+        fav_status, fav_headers, fav_body = await asyncio.to_thread(
             _http_request, url, path="/favicon.ico"
         )
-        assert fav_status == 204
-        assert fav_body == b""
+        assert fav_status == 200
+        assert fav_headers["Content-Type"] == "image/x-icon"
+        assert fav_body.startswith(b"\x00\x00\x01\x00")
+
+        png_status, png_headers, png_body = await asyncio.to_thread(
+            _http_request, url, path="/icon.png"
+        )
+        assert png_status == 200
+        assert png_headers["Content-Type"] == "image/png"
+        assert png_body.startswith(b"\x89PNG\r\n\x1a\n")
+
+        man_status, man_headers, man_body = await asyncio.to_thread(
+            _http_request, url, path="/manifest.webmanifest"
+        )
+        assert man_status == 200
+        assert "application/manifest+json" in man_headers["Content-Type"]
+        man_obj = json.loads(man_body)
+        assert man_obj["display"] == "standalone"
+        assert man_obj["icons"][0]["src"] == "/icon.png"
         assert (
             await asyncio.to_thread(_http_request, url, path="/api/state", method="DELETE")
         )[0] == 405
@@ -1368,3 +1396,51 @@ async def test_console_state_backfills_client_attribution_enriches_eta_and_shrin
         app_ctx.batch_jobs._processes.clear()
         await app_ctx.batch_jobs.close()
         app_ctx.shared_registry.close()
+
+
+def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
+    from vivado_mcp import console_http
+
+    fake_browser = tmp_path / "chrome.exe"
+    fake_browser.write_bytes(b"")
+    spawned: list[list[str]] = []
+    fallback_urls: list[str] = []
+
+    monkeypatch.setattr(console_http, "find_chromium_app_browser", lambda: str(fake_browser))
+    monkeypatch.setattr(
+        console_http, "_app_window_profile_dir", lambda name: tmp_path / name / "app_window"
+    )
+    monkeypatch.setattr(
+        console_http.subprocess,
+        "Popen",
+        lambda cmd, **kwargs: spawned.append(list(cmd)),
+    )
+    monkeypatch.setattr(
+        console_http.webbrowser, "open", lambda u: fallback_urls.append(u) or True
+    )
+    monkeypatch.delenv(console_http.ENV_CONSOLE_APP_WINDOW, raising=False)
+
+    assert console_http.open_console_app_window(
+        "http://127.0.0.1:18765/?job=abc", allow_in_tests=True
+    )
+    assert len(spawned) == 1
+    assert spawned[0][0] == str(fake_browser)
+    assert "--app=http://127.0.0.1:18765/?job=abc" in spawned[0]
+    assert any(arg.startswith("--user-data-dir=") and "otter-vivado" in arg for arg in spawned[0])
+    assert fallback_urls == []
+
+    # prefer_browser=True or OTTER_CONSOLE_APP_WINDOW=0 falls back to webbrowser.open
+    assert console_http.open_console_app_window(
+        "http://127.0.0.1:18765/", prefer_browser=True, allow_in_tests=True
+    )
+    assert fallback_urls == ["http://127.0.0.1:18765/"]
+
+    monkeypatch.setenv(console_http.ENV_CONSOLE_APP_WINDOW, "0")
+    assert console_http.open_console_app_window(
+        "http://127.0.0.1:18765/", allow_in_tests=True
+    )
+    assert len(fallback_urls) == 2
+
+    # Non-loopback URL is strictly rejected
+    with pytest.raises(ValueError):
+        console_http.open_console_app_window("https://example.com/", allow_in_tests=True)

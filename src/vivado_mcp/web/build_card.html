@@ -773,29 +773,24 @@ document.addEventListener("visibilitychange", () => {
 });
 
 byId("btn-console").addEventListener("click", async () => {
-  let targetUrl = S.consoleUrl;
   try {
+    const args = { action: "open_local_browser" };
+    if (S.jobId) args.job_id = S.jobId;
     const res = await sendRpc("tools/call", {
       name: "vivado_console_action",
-      arguments: { action: "ensure_local_web" },
+      arguments: args,
     });
-    const actPayload = unwrapToolPayload(res) || res?.structuredContent;
-    const base = actPayload?.local_web?.url || "";
-    if (base) {
-      targetUrl = S.jobId
-        ? `${base.replace(/\/$/, "")}/?job=${encodeURIComponent(S.jobId)}`
-        : base;
-    }
+    if (!res?.isError) return;
   } catch {
-    // Fallback to known console URL
+    // Fallback to host link opener below
   }
-  const finalUrl = targetUrl || (S.jobId ? `http://127.0.0.1:18765/?job=${encodeURIComponent(S.jobId)}` : "http://127.0.0.1:18765/");
+  const finalUrl = S.consoleUrl || (S.jobId ? `http://127.0.0.1:18765/?job=${encodeURIComponent(S.jobId)}` : "http://127.0.0.1:18765/");
   sendRpc("ui/open-link", { url: finalUrl }).catch(() => {
     window.open(finalUrl, "_blank", "noopener,noreferrer");
   });
 });
 
-byId("btn-vitis").addEventListener("click", () => {
+byId("btn-vitis").addEventListener("click", async () => {
   const btn = byId("btn-vitis");
   const xsa = btn.dataset.xsa || "";
   const bit = btn.dataset.bit || "";
@@ -803,6 +798,15 @@ byId("btn-vitis").addEventListener("click", () => {
   const qs = new URLSearchParams({ handoff: xsa });
   if (bit) qs.set("bit", bit);
   const url = `http://127.0.0.1:18766/?${qs.toString()}`;
+  try {
+    const res = await sendRpc("tools/call", {
+      name: "vivado_console_action",
+      arguments: { action: "open_companion_console", path: url },
+    });
+    if (!res?.isError) return;
+  } catch {
+    // Fallback to host link opener below
+  }
   sendRpc("ui/open-link", { url }).catch(() => {
     window.open(url, "_blank", "noopener,noreferrer");
   });
