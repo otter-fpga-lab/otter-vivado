@@ -2989,9 +2989,29 @@ class BatchJobRegistry:
         )
         return pid_alive or owner_alive
 
+    def _estimate_orphan_finish_time(self, job: BatchJob) -> float:
+        """Estimate when an orphaned job actually stopped using log/.rst mtimes, not restart now."""
+        now = time.time()
+        candidates: list[float] = []
+        if job.log_path:
+            with contextlib.suppress(OSError):
+                mt = Path(job.log_path).stat().st_mtime
+                if job.started_at <= mt <= now:
+                    candidates.append(mt)
+        if job.runs_dir:
+            rdir = Path(job.runs_dir)
+            for sub in ("synth_1", "impl_1"):
+                sdir = rdir / sub
+                for fname in ("runme.log", ".vivado.end.rst", ".vivado.error.rst"):
+                    with contextlib.suppress(OSError):
+                        mt = (sdir / fname).stat().st_mtime
+                        if job.started_at <= mt <= now:
+                            candidates.append(mt)
+        return max(candidates) if candidates else now
+
     def _mark_orphaned_job(self, job: BatchJob) -> None:
         job.status = "failed"
-        job.finished_at = job.finished_at or time.time()
+        job.finished_at = job.finished_at or self._estimate_orphan_finish_time(job)
         job.elapsed_sec = round(max(0.0, job.finished_at - job.started_at), 2)
         if not job.error_message:
             job.error_message = "MCP 服务重启后历史进程已脱离托管，结果未确认"

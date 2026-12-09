@@ -576,14 +576,15 @@ def _inspect_run_subdir_fast(
     if state != "not_run" and l_mt is not None:
         parsed = parse_runme_step_timings(log_f, run_name=name)
         info["parsed"] = parsed
-        if state == "active":
-            # While running, keep live wall-clock elapsed (not just sum of finished substeps!)
-            if parsed.get("total_sec") is not None:
+        if parsed.get("total_sec") is not None:
+            if elapsed_sec is not None:
+                # Keep real wall-clock run span (.vivado.end.rst - .vivado.begin.rst) which
+                # includes link_design, DCP writes and reports; never shrink to sub-step sum.
                 info["elapsed_sec"] = round(
-                    max(float(elapsed_sec or 0.0), float(parsed["total_sec"])), 1
+                    max(float(elapsed_sec), float(parsed["total_sec"])), 1
                 )
-        elif parsed.get("total_sec") is not None:
-            info["elapsed_sec"] = parsed["total_sec"]
+            else:
+                info["elapsed_sec"] = parsed["total_sec"]
         elif elapsed_sec is None and parsed.get("latest_log_elapsed_sec") is not None:
             info["elapsed_sec"] = parsed["latest_log_elapsed_sec"]
         if parsed.get("has_error") and state != "active":
@@ -2118,24 +2119,74 @@ def compute_build_pipeline(
             intent=intent,
         )
 
-        # Compute true build elapsed: while running a batch_job, stay consistent with
-        # job wall-clock elapsed; for finished/GUI sessions, sum synth_1 + impl_1 so a
-        # 9-hour GUI uptime never masquerades as build duration.
+        # Compute true end-to-end build duration:
+        # - For normal batch_job (running/completed/cancelled/failed), job wall-clock
+        #   (finished_at - started_at) captures BD/IP OOC/synth/impl/XSA end-to-end and
+        #   never jumps backward on completion.
+        # - For detached orphan batch jobs (whose finished_at may have been stamped hours
+        #   later on restart), bound duration by real run/log timestamps instead.
+        # - For GUI/remote sessions & offline inspected dirs, sum synth_1 + impl_1 so a
+        #   9-hour GUI uptime never masquerades as build duration.
         build_el_parts = [
             float(v)
             for v in (synth_el, impl_el)
             if isinstance(v, (int, float)) and v >= 0
         ]
-        if source == "batch_job" and norm_status == "running":
+        runs_sum: float | None = round(sum(build_el_parts), 1) if build_el_parts else None
+        build_elapsed_sec: float | None = runs_sum
+        timing_source = "runs_sum"
+        is_detached_job = bool(
+            norm_status == "failed"
+            and (
+                (isinstance(problem, dict) and problem.get("category") == "detached")
+                or "脱离托管" in str(item.get("error_message") or "")
+                or "监控中断" in str(item.get("error_message") or "")
+            )
+        )
+        if source == "batch_job":
             job_el = item.get("elapsed_sec")
-            if isinstance(job_el, (int, float)) and job_el >= 0:
-                build_elapsed_sec: float | None = round(
-                    max(float(job_el), sum(build_el_parts)), 1
-                )
-            else:
-                build_elapsed_sec = round(sum(build_el_parts), 1) if build_el_parts else None
-        else:
-            build_elapsed_sec = round(sum(build_el_parts), 1) if build_el_parts else None
+            if is_detached_job:
+                orphan_log_el: float | None = None
+                if raw_log_path and isinstance(started_at, (int, float)) and started_at > 0:
+                    with contextlib.suppress(OSError):
+                        lp_mt = Path(raw_log_path).stat().st_mtime
+                        if lp_mt >= started_at:
+                            orphan_log_el = round(lp_mt - started_at, 1)
+                cands = [v for v in (runs_sum, orphan_log_el) if v is not None]
+                if cands:
+                    build_elapsed_sec = round(max(cands), 1)
+                elif isinstance(job_el, (int, float)) and job_el >= 0:
+                    build_elapsed_sec = round(float(job_el), 1)
+            elif isinstance(job_el, (int, float)) and job_el >= 0:
+                build_elapsed_sec = round(max(float(job_el), float(runs_sum or 0.0)), 1)
+                timing_source = "wall_clock"
+
+        duration_breakdown: dict[str, Any] | None = None
+        if isinstance(build_elapsed_sec, (int, float)) and build_elapsed_sec >= 0:
+            s_sec = (
+                round(float(synth_el), 1)
+                if isinstance(synth_el, (int, float)) and synth_el > 0
+                else None
+            )
+            i_sec = (
+                round(float(impl_el), 1)
+                if isinstance(impl_el, (int, float)) and impl_el > 0
+                else None
+            )
+            core_sum = (s_sec or 0.0) + (i_sec or 0.0)
+            other_raw = round(max(0.0, float(build_elapsed_sec) - core_sum), 1)
+            other_sec = (
+                other_raw
+                if (timing_source == "wall_clock" and core_sum > 0 and other_raw >= 5.0)
+                else None
+            )
+            duration_breakdown = {
+                "total_sec": build_elapsed_sec,
+                "synth_sec": s_sec,
+                "impl_sec": i_sec,
+                "other_sec": other_sec,
+                "timing_source": timing_source,
+            }
 
         # Extract live log tail directly from whichever child run (or parent vivado.log)
         # is actively writing right now, so Live Agent Card never stalls on quiet parent logs.
@@ -2186,6 +2237,7 @@ def compute_build_pipeline(
             "progress_pct": progress_pct,
             "synth_only_intent": synth_only,
             "build_elapsed_sec": build_elapsed_sec,
+            "duration_breakdown": duration_breakdown,
             "peak_mem_mb": peak_mem_mb,
             "intermediate_timing": intermediate_timing,
             "stages": stages,

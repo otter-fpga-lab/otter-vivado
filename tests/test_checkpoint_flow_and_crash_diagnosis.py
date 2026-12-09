@@ -547,3 +547,86 @@ def test_standalone_console_ignores_inherited_loaded_fp_and_exposes_html_fp(monk
     )
     assert "待空闲自动更新" in console_html
     assert "html_fp" in console_html
+
+
+def test_build_total_duration_wall_clock_breakdown_and_orphan_mtime(tmp_path):
+    from vivado_mcp.batch_jobs import BatchJob, BatchJobRegistry
+    from vivado_mcp.build_pipeline import compute_build_pipeline
+
+    runs = tmp_path / "PRJ_DEMO.runs"
+    sdir = runs / "synth_1"
+    idir = runs / "impl_1"
+    sdir.mkdir(parents=True)
+    idir.mkdir(parents=True)
+
+    now = time.time()
+    t0 = now - 3600.0  # started 1h ago
+
+    # synth_1 real wall-clock 700s (11m40s), core synth_design 640s
+    (sdir / ".vivado.begin.rst").write_text("", encoding="utf-8")
+    (sdir / ".vivado.end.rst").write_text("", encoding="utf-8")
+    (sdir / "runme.log").write_text(
+        "synth_design: Time (s): cpu = 00:09:30 ; elapsed = 00:10:40 .\n"
+        "synth_design completed successfully\n",
+        encoding="utf-8",
+    )
+    os.utime(sdir / ".vivado.begin.rst", (t0 + 60, t0 + 60))
+    os.utime(sdir / ".vivado.end.rst", (t0 + 760, t0 + 760))
+    os.utime(sdir / "runme.log", (t0 + 760, t0 + 760))
+
+    # impl_1 real wall-clock 2460s (41m), core steps sum 2100s (35m)
+    (idir / ".vivado.begin.rst").write_text("", encoding="utf-8")
+    (idir / ".vivado.end.rst").write_text("", encoding="utf-8")
+    (idir / "runme.log").write_text(
+        "Command: opt_design\nopt_design: Time (s): cpu = 00:05:00 ; elapsed = 00:05:00 .\n"
+        "Command: place_design\nplace_design: Time (s): cpu = 00:15:00 ; elapsed = 00:15:00 .\n"
+        "Command: route_design\nroute_design: Time (s): cpu = 00:15:00 ; elapsed = 00:15:00 .\n"
+        "route_design completed successfully\n",
+        encoding="utf-8",
+    )
+    os.utime(idir / ".vivado.begin.rst", (t0 + 770, t0 + 770))
+    os.utime(idir / ".vivado.end.rst", (t0 + 3230, t0 + 3230))
+    os.utime(idir / "runme.log", (t0 + 3230, t0 + 3230))
+
+    # Completed batch job total wall-clock = 3360s (56m), including 200s BD/XSA overhead
+    job_item = {
+        "job_id": "20261209_demo",
+        "kind": "batch_tcl",
+        "status": "completed",
+        "started_at": t0,
+        "finished_at": t0 + 3360.0,
+        "elapsed_sec": 3360.0,
+        "runs_dir": str(runs),
+    }
+    pipe = compute_build_pipeline(job_item, source="batch_job")
+    assert pipe is not None
+    assert pipe["build_elapsed_sec"] == 3360.0
+    bd = pipe["duration_breakdown"]
+    assert bd["timing_source"] == "wall_clock"
+    assert bd["synth_sec"] == 700.0
+    assert bd["impl_sec"] == 2460.0
+    assert bd["other_sec"] == 200.0
+
+    # Offline inspected dir sums true run wall-clocks (700 + 2460 = 3160s), NOT shrunk 2740s
+    insp_pipe = compute_build_pipeline(
+        {"runs_dir": str(runs), "status": "completed"}, source="inspected"
+    )
+    assert insp_pipe is not None
+    assert insp_pipe["build_elapsed_sec"] == 3160.0
+    assert insp_pipe["duration_breakdown"]["timing_source"] == "runs_sum"
+
+    # Orphaned job uses log mtime (~45s after start), NOT restart time hours later!
+    orphan_log = tmp_path / "orphan.log"
+    orphan_log.write_text("Command: synth_design\n", encoding="utf-8")
+    os.utime(orphan_log, (t0 + 45.0, t0 + 45.0))
+    reg = BatchJobRegistry(jobs_dir=tmp_path / "jobs")
+    orphan_job = BatchJob(
+        job_id="orphan_1",
+        kind="batch_tcl",
+        status="running",
+        started_at=t0,
+        log_path=str(orphan_log),
+    )
+    reg._mark_orphaned_job(orphan_job)
+    assert orphan_job.status == "failed"
+    assert 44.0 <= orphan_job.elapsed_sec <= 46.0

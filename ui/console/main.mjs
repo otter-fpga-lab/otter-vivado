@@ -953,7 +953,12 @@ function buildItems(state) {
     const scriptLabel = job.script_label || basename(job.tcl_path) || (isOoc ? "OOC 综合" : "Batch Tcl");
     const pipeBuildEl =
       typeof job.pipeline?.build_elapsed_sec === "number" ? job.pipeline.build_elapsed_sec : null;
-    const bestEl = typeof job.elapsed_sec === "number" ? job.elapsed_sec : pipeBuildEl;
+    const bestEl =
+      pipeBuildEl !== null
+        ? pipeBuildEl
+        : typeof job.elapsed_sec === "number"
+          ? job.elapsed_sec
+          : null;
     items.push({
       uid: `job:${job.job_id}`,
       jobId: job.job_id,
@@ -2419,6 +2424,30 @@ function renderEtaCard(item) {
   `;
 }
 
+function formatDurationBreakdown(pipe) {
+  const bd = pipe?.duration_breakdown;
+  if (!bd || typeof bd !== "object") return { text: "", tooltip: "" };
+  const parts = [];
+  if (typeof bd.synth_sec === "number" && bd.synth_sec > 0) {
+    parts.push(`综合 ${fmtDuration(bd.synth_sec)}`);
+  }
+  if (typeof bd.impl_sec === "number" && bd.impl_sec > 0) {
+    parts.push(`布局布线与比特流 ${fmtDuration(bd.impl_sec)}`);
+  }
+  if (typeof bd.other_sec === "number" && bd.other_sec >= 5) {
+    parts.push(`BD/OOC/收尾 ${fmtDuration(bd.other_sec)}`);
+  }
+  const srcNote =
+    bd.timing_source === "wall_clock"
+      ? "真实墙钟（启动脚本到结束，含 link_design / DCP / 报告 / XSA）"
+      : "Vivado 各 Run 实耗之和（含 link_design / DCP / 报告）";
+  const text = parts.length >= 2 ? parts.join(" · ") : "";
+  const tooltip = parts.length
+    ? `${srcNote}：${parts.join(" + ")}`
+    : srcNote;
+  return { text, tooltip };
+}
+
 function renderPipelineSection(item) {
   const pipe = item.pipeline;
   if (!pipe) return "";
@@ -2615,9 +2644,15 @@ function renderPipelineSection(item) {
       ? `预计剩余 ${fmtRange(item.eta.remaining_min_sec, item.eta.remaining_max_sec)}`
       : "";
   const pipeLiveSince = isRunning ? itemLiveSince(item) : null;
+  const durBd = formatDurationBreakdown(pipe);
+  const pipeElLabel = isRunning ? "已用 " : "总用时 ";
   const pipeElapsedHtml = pipeLiveSince
-    ? renderLiveTimer(pipeLiveSince, item.buildElapsedText || item.elapsedText || "—", { prefix: "耗时 " })
-    : `<span>耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>`;
+    ? renderLiveTimer(pipeLiveSince, item.buildElapsedText || item.elapsedText || "—", { prefix: pipeElLabel })
+    : `<span title="${escapeHtml(durBd.tooltip || "本次构建总用时")}">${pipeElLabel}${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>`;
+  const durBdHtml =
+    !isRunning && durBd.text
+      ? `<div class="pipe-dur-breakdown mono" title="${escapeHtml(durBd.tooltip)}">耗时拆解：${escapeHtml(durBd.text)}</div>`
+      : "";
 
   return `
     <div>
@@ -2631,6 +2666,7 @@ function renderPipelineSection(item) {
             <div>
               <div class="pipe-headline"><span class="led ${led}"></span><span>${escapeHtml(pipe.headline || "构建状态")}</span></div>
               ${pipe.detail ? `<div class="pipe-sub">${escapeHtml(pipe.detail)}</div>` : ""}
+              ${durBdHtml}
             </div>
             <div class="pipe-head-right mono">
               ${pctBadge}
@@ -2880,12 +2916,15 @@ function renderNameplate(item) {
   }
   if (item.top) chips.push(`<span class="np-pill mono">顶层 ${escapeHtml(item.top)}</span>`);
   const npLiveSince = itemLiveSince(item);
+  const npBd = formatDurationBreakdown(item.pipeline);
   if (npLiveSince) {
     chips.push(
-      `<span class="np-pill mono">${renderLiveTimer(npLiveSince, item.buildElapsedText, { prefix: "耗时 " })}</span>`
+      `<span class="np-pill mono">${renderLiveTimer(npLiveSince, item.buildElapsedText, { prefix: "已用 " })}</span>`
     );
   } else if (item.buildElapsedText && item.buildElapsedText !== "—") {
-    chips.push(`<span class="np-pill mono">耗时 ${escapeHtml(item.buildElapsedText)}</span>`);
+    chips.push(
+      `<span class="np-pill mono" title="${escapeHtml(npBd.tooltip || "本次构建总用时")}">总用时 ${escapeHtml(item.buildElapsedText)}</span>`
+    );
   }
   const liveGui = item._projectGroup?.liveSession;
   if (liveGui && liveGui.alive) {

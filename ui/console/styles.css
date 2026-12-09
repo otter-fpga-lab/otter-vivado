@@ -3278,6 +3278,11 @@ td.mono {
   color: var(--label-2);
   margin-top: 2px;
 }
+.pipe-dur-breakdown {
+  font-size: 11px;
+  color: var(--label-3);
+  margin-top: 4px;
+}
 .pipe-head-right {
   display: flex;
   align-items: center;
