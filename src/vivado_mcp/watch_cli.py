@@ -81,7 +81,36 @@ def add_watch_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
         action="store_true",
         help="输出人类可读多行摘要。",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="关闭终端 stderr 实时进度条，仅输出最终结果。",
+    )
     return parser
+
+
+def format_terminal_progress_bar(
+    pct: float | None,
+    message: str,
+    *,
+    prefix: str = "Vivado",
+    width: int = 20,
+    encoding: str | None = None,
+) -> str:
+    """构造单行终端进度条（自动按终端编码选择 Unicode/ASCII 块，不抛编码异常）。"""
+    enc = (encoding if encoding is not None else getattr(sys.stderr, "encoding", "") or "").lower()
+    use_unicode = "utf" in enc
+    fill_ch = "█" if use_unicode else "#"
+    empty_ch = "░" if use_unicode else "-"
+    if isinstance(pct, (int, float)):
+        clamped = max(0.0, min(100.0, float(pct)))
+        filled = int(round(width * clamped / 100.0))
+        bar = (fill_ch * filled) + (empty_ch * (width - filled))
+        pct_str = f"{int(round(clamped)):3d}%"
+    else:
+        bar = (fill_ch * 4) + (empty_ch * max(0, width - 4))
+        pct_str = " ... "
+    return f"[{prefix} {bar} {pct_str}] {message}"
 
 
 def _parse_auto_or_int(raw: str, *, flag: str, allow_zero: bool) -> int | str:
@@ -123,6 +152,24 @@ async def run_watch_cli_async(
         poll_val = int(getattr(args, "poll_seconds", 2))
         if poll_val < 0:
             raise ValueError(f"--poll-seconds 不能为负数（收到 {poll_val}）")
+        quiet = bool(getattr(args, "quiet", False))
+        progress_lines_emitted = 0
+
+        def _on_cli_progress(pct: float | None, msg: str) -> None:
+            nonlocal progress_lines_emitted
+            if quiet:
+                return
+            line = format_terminal_progress_bar(pct, msg, prefix="Vivado")
+            try:
+                print(line, file=sys.stderr, flush=True)
+            except UnicodeEncodeError:
+                print(
+                    format_terminal_progress_bar(pct, msg, prefix="Vivado", encoding="ascii"),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            progress_lines_emitted += 1
+
         result = await watch_target_async(
             job_id=args.job if has_job else None,
             run_dir=args.run_dir if has_rdir else None,
@@ -134,8 +181,32 @@ async def run_watch_cli_async(
             poll_seconds=poll_val,
             fail_fast=not bool(getattr(args, "no_fail_fast", False)),
             mem_guard=not bool(getattr(args, "no_mem_guard", False)),
+            on_progress=None if quiet else _on_cli_progress,
             jobs_dir=jobs_dir,
         )
+        if not quiet and progress_lines_emitted > 0:
+            el_s = int(round(result.elapsed_sec))
+            el_fmt = f"{el_s // 60}m{el_s % 60:02d}s" if el_s >= 60 else f"{el_s}s"
+            if result.exit_code == 0:
+                wns_val = (
+                    (result.summary or {}).get("wns")
+                    if isinstance(result.summary, dict)
+                    else None
+                )
+                wns_txt = f" | WNS {wns_val:+.3f}ns" if isinstance(wns_val, (int, float)) else ""
+                final_line = format_terminal_progress_bar(
+                    100.0, f"已完成{wns_txt} | 观察耗时 {el_fmt}", prefix="Vivado"
+                )
+            else:
+                final_line = (
+                    f"[Vivado ! {result.event.upper()}] "
+                    f"{result.phase or result.hint or '异常退出'} | 观察耗时 {el_fmt}"
+                )
+            try:
+                print(final_line, file=sys.stderr, flush=True)
+            except UnicodeEncodeError:
+                ascii_line = final_line.encode("ascii", errors="replace").decode("ascii")
+                print(ascii_line, file=sys.stderr, flush=True)
     except (ValueError, FileNotFoundError, OSError) as exc:
         if getattr(args, "pretty", False):
             print(f"[ERROR] {exc}", file=sys.stderr)

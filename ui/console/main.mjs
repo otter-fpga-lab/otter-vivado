@@ -1815,6 +1815,20 @@ function renderRail(items) {
     ["debug", "硬件调试 / ILA"],
   ];
 
+  const titleCounts = new Map();
+  for (const it of filtered) {
+    const k = String(it.title || "");
+    titleCounts.set(k, (titleCounts.get(k) || 0) + 1);
+  }
+  const wtLabelOf = (it) => {
+    const raw = String(it.xprPath || it.runsDir || it.outputDir || "").replace(/\\/g, "/");
+    const parts = raw.split("/").filter(Boolean);
+    const idx = parts.findIndex((p) => p.toLowerCase() === "04_project" || p.toLowerCase() === "project");
+    if (idx > 0) return parts[idx - 1];
+    if (parts.length >= 3) return parts[parts.length - 3];
+    return "";
+  };
+
   const html = [];
   for (const [grp, label] of groupOrder) {
     const groupItems = filtered.filter((i) => i.cardGroup === grp);
@@ -1824,6 +1838,11 @@ function renderRail(items) {
     html.push(`<div class="rail-cards">`);
     for (const item of groupItems) {
       const selected = item.uid === ui.selectedUid ? "true" : "false";
+      const dupTitle = (titleCounts.get(String(item.title || "")) || 0) > 1;
+      const wtLabel = dupTitle ? wtLabelOf(item) : "";
+      const wtHtml = wtLabel
+        ? `<span class="nav-wt-tag mono" title="${escapeHtml(wtLabel)}">${escapeHtml(wtLabel)}</span>`
+        : "";
       const sLower = String(item.status || "").toLowerCase();
       const isRunning = statusBucket(item.status) === "running";
       const alertTone = WATCH_ALERT_TONES[sLower] || "";
@@ -1884,6 +1903,7 @@ function renderRail(items) {
             <div class="nav-card-title">
               <span class="led ${led}"></span>
               <span class="name">${escapeHtml(item.title)}</span>
+              ${wtHtml}
             </div>
             <span class="wns-pill" data-met="${metAttr}">${escapeHtml(wnsText)}</span>
           </div>
@@ -1899,8 +1919,14 @@ function renderRail(items) {
     }
     html.push(`</div></div>`);
   }
-  railEl.innerHTML = html.join("");
-  applyProgressWidths(railEl);
+  const nextRailHtml = html.join("");
+  if (railEl._lastHtml !== nextRailHtml) {
+    const prevScroll = railEl.scrollTop;
+    railEl.innerHTML = nextRailHtml;
+    railEl._lastHtml = nextRailHtml;
+    applyProgressWidths(railEl);
+    railEl.scrollTop = prevScroll;
+  }
   if (ui.pendingScrollSelection) {
     ui.pendingScrollSelection = false;
     const activeCard = railEl.querySelector('.nav-card[data-selected="true"]');
@@ -2091,7 +2117,7 @@ function renderPaneBar(item) {
 }
 
 function applyProgressWidths(container) {
-  for (const fill of container.querySelectorAll(".util-bar-fill[data-pct]")) {
+  for (const fill of container.querySelectorAll(".util-bar-fill[data-pct], .live-prog-fill[data-pct]")) {
     fill.style.width = `${fill.dataset.pct}%`;
   }
   for (const seg of container.querySelectorAll(".eta-seg[data-seg-w]")) {
@@ -2425,13 +2451,25 @@ function renderPipelineSection(item) {
         return `<tr><td class="mono">${escapeHtml(r.name)}</td><td><span class="status-badge" data-status="${runStatusMap[st] || "unknown"}">${escapeHtml(runStateLabels[st] || st)}</span></td><td class="mono">${escapeHtml(r.phase || "—")}</td><td class="mono">${escapeHtml(elTxt)}</td><td class="mono">${escapeHtml(diagTxt)}</td><td>${logBtn}</td></tr>`;
       })
       .join("");
-    const openAttr = isRunning || pipe.status === "failed" ? " open" : "";
+    const openAttr =
+      ui.runsDetOpen === false
+        ? ""
+        : ui.runsDetOpen === true || isRunning || pipe.status === "failed"
+          ? " open"
+          : "";
     const oocTag = ooc ? `（含 IP OOC ${ooc.done}/${ooc.total}）` : "";
     runsHtml = `
-      <details class="pipe-runs-det"${openAttr}>
+      <details class="pipe-runs-det" id="pipe-runs-det"${openAttr}>
         <summary>Design Runs 明细 · ${subRuns.length} 项${escapeHtml(oocTag)}</summary>
         <div class="table-wrap">
-          <table><thead><tr><th>Run</th><th>状态</th><th>当前步骤</th><th>耗时</th><th>诊断</th><th>日志</th></tr></thead><tbody>${rows}</tbody></table>
+          <table class="pipe-runs-table">
+            <colgroup>
+              <col class="col-run" /><col class="col-st" /><col class="col-step" />
+              <col class="col-el" /><col class="col-diag" /><col class="col-log" />
+            </colgroup>
+            <thead><tr><th>Run</th><th>状态</th><th>当前步骤</th><th>耗时</th><th>诊断</th><th>日志</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
         </div>
       </details>`;
   }
@@ -2484,21 +2522,37 @@ function renderLiveAgentCard(item) {
   const goalTxt = String(item.goal || "").trim();
   const planBase = pipe.intent?.target_label || "正在执行构建脚本";
   const plan = goalTxt ? `${goalTxt}（${planBase}）` : planBase;
-  const curStage = pipe.headline || item.currentPhase || "正在运行…";
-  const subPhase = pipe.active_subphase || pipe.detail || item.currentPhase || "";
+  const curStage = (pipe.headline || item.currentPhase || "正在运行…").replace(/^正在执行：/, "");
+  const subPhase = pipe.active_subphase || "";
+  const curFull = subPhase && !curStage.includes(subPhase) ? `${curStage} · ${subPhase}` : curStage;
   const elTxt = item.buildElapsedText || item.elapsedText || "—";
-  let remTxt = "首次或估算中";
+  const pctNum =
+    typeof pipe.progress_pct === "number"
+      ? Math.max(2, Math.min(99, Math.round(pipe.progress_pct)))
+      : eta.has_history && typeof eta.estimated_pct === "number"
+        ? Math.max(2, Math.min(99, Math.round(eta.estimated_pct)))
+        : null;
+  let timeColLabel = "本次耗时 / 总进度";
+  let rightVal = pctNum !== null ? `${elTxt} · 约 ${pctNum}%` : elTxt;
+  let rightTitle = "首次运行暂无历史基准，完结后将自动记录阶段耗时";
   if (eta.has_history && !eta.overrun && typeof eta.remaining_min_sec === "number" && typeof eta.remaining_max_sec === "number") {
-    remTxt = `约 ${fmtRange(eta.remaining_min_sec, eta.remaining_max_sec)}`;
+    timeColLabel = "本次耗时 / 预计剩余";
+    rightVal = `${elTxt} · 剩约 ${fmtRange(eta.remaining_min_sec, eta.remaining_max_sec)}`;
+    rightTitle = `基于历史样本估算（当前进度 ~${pctNum ?? "?"}%）`;
   } else if (eta.has_history && eta.overrun) {
-    remTxt = `超出历史基准 +${fmtEtaDur(eta.overrun_sec || 0)}`;
-  } else if (typeof pipe.progress_pct === "number") {
-    remTxt = `进度 ~${Math.round(pipe.progress_pct)}%`;
+    timeColLabel = "本次耗时 / 超出基准";
+    rightVal = `${elTxt} · +${fmtEtaDur(eta.overrun_sec || 0)}`;
+    rightTitle = "已超出历史参考耗时，Vivado 仍在推进中";
   }
+
   const tailLines = (item.logTail || []).slice(-4);
   const tailHtml = tailLines.length
-    ? `<div class="live-tail-box mono">${tailLines.map((l) => `<div class="live-tail-ln">${escapeHtml(l.text || "")}</div>`).join("")}</div>`
-    : "";
+    ? `<div class="live-tail-box mono">${tailLines.map((l) => `<div class="live-tail-ln" title="${escapeHtml(l.text || "")}">${escapeHtml(l.text || "")}</div>`).join("")}</div>`
+    : `<div class="live-tail-box mono"><div class="live-tail-ln muted">等待 Vivado 最新日志输出…</div></div>`;
+  const progBarHtml =
+    pctNum !== null
+      ? `<div class="live-prog-track" title="总进度 ~${pctNum}%"><div class="live-prog-fill" data-pct="${pctNum}"></div></div>`
+      : `<div class="live-prog-track"><div class="live-prog-fill" data-pct="8"></div></div>`;
   const canCancel = item.category === "batch_job" && !item.isExternal && item.jobId;
   const canKillExt = Boolean(item.isExternal && typeof item.pid === "number" && item.pid > 0);
   const stopBtn = canCancel
@@ -2521,10 +2575,11 @@ function renderLiveAgentCard(item) {
         </div>
       </div>
       <div class="live-agent-grid">
-        <div class="live-kv"><span class="live-k">原计划目标</span><span class="live-v">${escapeHtml(plan)}</span></div>
-        <div class="live-kv"><span class="live-k">当前编译到</span><span class="live-v">${escapeHtml(curStage)}${subPhase && subPhase !== curStage ? ` · <span class="mono muted">${escapeHtml(subPhase)}</span>` : ""}</span></div>
-        <div class="live-kv"><span class="live-k">已耗时 / 预计还需</span><span class="live-v mono">${escapeHtml(elTxt)} / ${escapeHtml(remTxt)}</span></div>
+        <div class="live-kv"><span class="live-k">本次任务目标</span><span class="live-v" title="${escapeHtml(plan)}">${escapeHtml(plan)}</span></div>
+        <div class="live-kv"><span class="live-k">当前编译阶段</span><span class="live-v" title="${escapeHtml(curFull)}">${escapeHtml(curFull)}</span></div>
+        <div class="live-kv"><span class="live-k">${escapeHtml(timeColLabel)}</span><span class="live-v mono" title="${escapeHtml(rightTitle)}">${escapeHtml(rightVal)}</span></div>
       </div>
+      ${progBarHtml}
       ${tailHtml}
     </div>`;
 }
@@ -3114,7 +3169,10 @@ function renderOverview(item) {
 
   const nameplateHtml = renderNameplate(item);
   const liveAgentCard = renderLiveAgentCard(item);
-  const verdictStrip = renderResultVerdictStrip(item);
+  // While actively running with a live pipeline + agent card, skip the empty 4-tile verdict strip
+  // (which otherwise duplicates "正在执行..." and 3 empty "暂无..." placeholders).
+  const verdictStrip =
+    isRunning && liveAgentCard && pipelineSection ? "" : renderResultVerdictStrip(item);
   const guiLiveBanner =
     item.jobRole === "session" && item.alive
       ? `<div class="gui-live-banner" data-alive="true">
@@ -3132,11 +3190,11 @@ function renderOverview(item) {
     ? `<div class="meta-row"><span class="meta-k">手册对照</span><span class="meta-v">${escapeHtml(datasheetRefVal)}${item.toolMeta?.family ? ` · ${escapeHtml(item.toolMeta.family)}` : ""}</span></div>`
     : "";
 
-  el.innerHTML = `
+  const nextOvHtml = `
     <div class="stack">
       ${errNote}
-      ${liveAgentCard}
       ${nameplateHtml}
+      ${liveAgentCard}
       ${verdictStrip}
       ${guiLiveBanner}
       ${pipelineSection}
@@ -3201,7 +3259,20 @@ function renderOverview(item) {
     </div>
   `;
 
+  if (el._lastHtml === nextOvHtml) return;
+  const scrollHost = el.closest(".detail-scroll") || el.parentElement;
+  const prevScrollTop = scrollHost ? scrollHost.scrollTop : 0;
+  el.innerHTML = nextOvHtml;
+  el._lastHtml = nextOvHtml;
   applyProgressWidths(el);
+  if (scrollHost) scrollHost.scrollTop = prevScrollTop;
+
+  const runsDet = el.querySelector("#pipe-runs-det");
+  if (runsDet) {
+    runsDet.addEventListener("toggle", () => {
+      ui.runsDetOpen = runsDet.open;
+    });
+  }
 
   for (const btn of el.querySelectorAll("[data-select-run]")) {
     btn.addEventListener("click", () => {

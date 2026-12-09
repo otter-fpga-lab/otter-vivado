@@ -554,7 +554,13 @@ def _inspect_run_subdir_fast(
     if state != "not_run" and l_mt is not None:
         parsed = parse_runme_step_timings(log_f, run_name=name)
         info["parsed"] = parsed
-        if parsed.get("total_sec") is not None:
+        if state == "active":
+            # While running, keep live wall-clock elapsed (not just sum of finished substeps!)
+            if parsed.get("total_sec") is not None:
+                info["elapsed_sec"] = round(
+                    max(float(elapsed_sec or 0.0), float(parsed["total_sec"])), 1
+                )
+        elif parsed.get("total_sec") is not None:
             info["elapsed_sec"] = parsed["total_sec"]
         elif elapsed_sec is None and parsed.get("latest_log_elapsed_sec") is not None:
             info["elapsed_sec"] = parsed["latest_log_elapsed_sec"]
@@ -1677,19 +1683,29 @@ def compute_build_pipeline(
                     f"活跃 IP：{act_names}"
                     + (f" 等 {ooc_summary['running']} 个" if ooc_summary["running"] > 3 else "")
                 ) if act_names else f"并行综合 OOC IP（已完成 {d_n}/{t_n}）"
-                progress_pct = min(45, 8 + int(round(35 * d_n / max(1, t_n))))
+                progress_pct = min(22, 6 + int(round(16 * d_n / max(1, t_n))))
             elif active_stage_id == "synth":
                 headline = f"正在执行：顶层综合 · {synth_detail}"
                 detail = (
                     active_subphase or str((synth_info or {}).get("phase") or "synth_1 运行中")
                 ) + live_suffix
+                s_est: float | None = None
                 if eta_match and eta_match.get("estimated_pct") is not None:
-                    base = 40 if ooc_summary else 10
-                    span = 55 if synth_only else 35
-                    est = float(eta_match["estimated_pct"])
-                    progress_pct = min(98, base + int(round(span * est / 100.0)))
+                    s_est = float(eta_match["estimated_pct"])
+                elif synth_parsed:
+                    s_done_cnt = len(synth_parsed.get("completed_step_ids") or [])
+                    s_est = min(92.0, (s_done_cnt + 0.5) * 100.0 / 5.0)
+                if synth_only:
+                    base = 10
+                    span = 85
                 else:
-                    progress_pct = 55 if ooc_summary else 30
+                    base = 16 if ooc_fresh_count > 0 else 6
+                    span = 26
+                if s_est is not None:
+                    cap_pct = 95 if synth_only else 34
+                    progress_pct = min(cap_pct, base + int(round(span * s_est / 100.0)))
+                else:
+                    progress_pct = 50 if synth_only else 18
             elif active_stage_id == "impl":
                 headline = f"正在执行：布局布线 · {impl_detail}"
                 detail = (
@@ -1702,14 +1718,14 @@ def compute_build_pipeline(
                     )
                 elif eta_match and eta_match.get("estimated_pct") is not None:
                     est = float(eta_match["estimated_pct"])
-                    progress_pct = min(98, 55 + int(round(40 * est / 100.0)))
+                    progress_pct = min(95, 34 + int(round(58 * est / 100.0)))
                 elif impl_parsed:
                     progress_pct = _estimate_log_impl_progress_pct(
                         impl_parsed,
                         has_bitstream_target=(not planned_set or "bitstream" in planned_set),
                     )
                 else:
-                    progress_pct = 70
+                    progress_pct = 58
             elif active_stage_id == "bitstream":
                 headline = "正在生成比特流 (write_bitstream)"
                 detail = (active_subphase or "写出 .bit 与调试探针 .ltx") + live_suffix
@@ -1853,6 +1869,49 @@ def compute_build_pipeline(
                     }
                 )
         else:
+            # Strictly ordered top-to-bottom by real Vivado execution sequence:
+            # 1) IP OOC pre-synthesis (summary + any active/failed IPs sorted alphabetically)
+            # 2) synth_1 (top synthesis)
+            # 3) impl_1 (place/route/bitstream)
+            if ooc_stage is not None and ooc_summary is not None:
+                ooc_errs = sum(int(o.get("errors") or 0) for o in ooc_infos)
+                ooc_cws = sum(int(o.get("cw") or 0) for o in ooc_infos)
+                first_attn_ooc = next(
+                    (o for o in ooc_infos if o["state"] in {"failed", "active"}),
+                    None,
+                )
+                sub_runs.append(
+                    {
+                        "name": f"IP 预综合 (OOC {ooc_summary['done']}/{ooc_summary['total']})",
+                        "kind": "ooc",
+                        "state": ooc_stage["state"],
+                        "phase": ooc_stage["detail"],
+                        "elapsed_sec": None,
+                        "errors": ooc_errs,
+                        "cw": ooc_cws,
+                        "log_path": (first_attn_ooc or {}).get("log_path", ""),
+                    }
+                )
+                # Expand only currently running / failed OOC IPs in stable alphabetical order
+                # (never reshuffle completed historical OOC runs by mtime!)
+                attn_oocs = sorted(
+                    (o for o in ooc_infos if o["state"] in {"failed", "active"}),
+                    key=lambda o: (0 if o["state"] == "failed" else 1, o["name"].lower()),
+                )
+                for o in attn_oocs[:6]:
+                    sub_runs.append(
+                        {
+                            "name": f"  └ {o['name']}",
+                            "kind": "ooc",
+                            "state": o["state"],
+                            "phase": o["phase"] or ("失败" if o["state"] == "failed" else "综合中"),
+                            "elapsed_sec": o["elapsed_sec"],
+                            "errors": o["errors"],
+                            "cw": o["cw"],
+                            "log_path": o["log_path"],
+                        }
+                    )
+
             for main_info, default_name, kind_lbl in (
                 (synth_info, "synth_1", "synth"),
                 (impl_info, "impl_1", "impl"),
@@ -1887,27 +1946,6 @@ def compute_build_pipeline(
                             "log_path": "",
                         }
                     )
-            # Prioritize failed -> active -> recent done OOC runs (cap at 10 OOC rows)
-            ooc_ordered = sorted(
-                ooc_infos,
-                key=lambda o: (
-                    0 if o["state"] == "failed" else (1 if o["state"] == "active" else 2),
-                    -(o.get("latest_mtime") or 0.0),
-                ),
-            )
-            for o in ooc_ordered[:10]:
-                sub_runs.append(
-                    {
-                        "name": o["name"],
-                        "kind": "ooc",
-                        "state": o["state"],
-                        "phase": o["phase"] or ("已完成" if o["state"] == "done" else "运行中"),
-                        "elapsed_sec": o["elapsed_sec"],
-                        "errors": o["errors"],
-                        "cw": o["cw"],
-                        "log_path": o["log_path"],
-                    }
-                )
 
         prob_stage_id = failed_stage_id or active_stage_id or "project"
         prob_failed_step = (
@@ -1936,16 +1974,24 @@ def compute_build_pipeline(
             intent=intent,
         )
 
-        # Compute true build elapsed from synth_1 + impl_1 when available
-        # (prevents 9-hour GUI session uptime from masquerading as build duration!)
+        # Compute true build elapsed: while running a batch_job, stay consistent with
+        # job wall-clock elapsed; for finished/GUI sessions, sum synth_1 + impl_1 so a
+        # 9-hour GUI uptime never masquerades as build duration.
         build_el_parts = [
             float(v)
             for v in (synth_el, impl_el)
             if isinstance(v, (int, float)) and v >= 0
         ]
-        build_elapsed_sec: float | None = (
-            round(sum(build_el_parts), 1) if build_el_parts else None
-        )
+        if source == "batch_job" and norm_status == "running":
+            job_el = item.get("elapsed_sec")
+            if isinstance(job_el, (int, float)) and job_el >= 0:
+                build_elapsed_sec: float | None = round(
+                    max(float(job_el), sum(build_el_parts)), 1
+                )
+            else:
+                build_elapsed_sec = round(sum(build_el_parts), 1) if build_el_parts else None
+        else:
+            build_elapsed_sec = round(sum(build_el_parts), 1) if build_el_parts else None
 
         return {
             "scope": "checkpoint" if is_checkpoint_flow else "project",

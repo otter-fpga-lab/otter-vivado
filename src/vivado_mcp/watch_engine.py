@@ -1642,6 +1642,8 @@ async def watch_target_async(
         mem_guard=mem_guard,
     )
     last_heartbeat_at = started
+    first_progress_emitted = False
+    last_progress_sig = ""
     watched_pid: int | None = None
     dead_pid_seen_since: float | None = None
     child_runs_dirs: list[Path] = []
@@ -2070,16 +2072,88 @@ async def watch_target_async(
                 next_action="确认 Vivado 是否死锁/等许可，必要时手动取消。",
             )
 
-        # 周期性 ~10s 心跳回调
-        if on_progress is not None and (now - last_heartbeat_at) >= PROGRESS_HEARTBEAT_SEC:
-            msg = format_heartbeat_message(
-                phase=phase,
-                elapsed_sec=elapsed,
-                ram_pct=ram_pct,
-                cpu_active_grace=tracker.cpu_active_grace,
+        # 周期性 / 阶段切换实时进度回调（首次立即输出 + 阶段变化即时刷新 + 10s 心跳）
+        if on_progress is not None:
+            pct_live: float | None = None
+            headline_live = ""
+            sub_live = ""
+            wns_live: float | None = None
+            job_elapsed_live: float = elapsed
+            with contextlib.suppress(Exception):
+                if mode == "job" and isinstance(jdata, dict):
+                    raw_st_ts = jdata.get("started_at")
+                    if isinstance(raw_st_ts, (int, float)) and raw_st_ts > 0:
+                        job_elapsed_live = max(elapsed, time.time() - float(raw_st_ts))
+                    from vivado_mcp.build_pipeline import compute_build_pipeline
+
+                    pipe_live = await asyncio.to_thread(
+                        compute_build_pipeline, jdata, source="batch_job"
+                    )
+                    if isinstance(pipe_live, dict):
+                        raw_pct = pipe_live.get("progress_pct")
+                        if isinstance(raw_pct, (int, float)):
+                            pct_live = float(raw_pct)
+                        headline_live = str(pipe_live.get("headline") or "").removeprefix(
+                            "正在执行："
+                        )
+                        sub_live = str(pipe_live.get("active_subphase") or "")
+                        inter_t = pipe_live.get("intermediate_timing")
+                        if (
+                            isinstance(inter_t, dict)
+                            and isinstance(inter_t.get("wns"), (int, float))
+                        ):
+                            wns_live = float(inter_t["wns"])
+                elif log_file is not None and log_file.is_file():
+                    from vivado_mcp.build_eta import parse_runme_step_timings
+
+                    lp_live = await asyncio.to_thread(
+                        parse_runme_step_timings, log_file, run_name=eff_run_name
+                    )
+                    if isinstance(lp_live, dict):
+                        act_s = str(lp_live.get("active_step_id") or "")
+                        sub_live = str(lp_live.get("active_subphase") or "")
+                        if act_s:
+                            headline_live = f"{eff_run_name} · {act_s}"
+                        inter_t = lp_live.get("intermediate_timing")
+                        if (
+                            isinstance(inter_t, dict)
+                            and isinstance(inter_t.get("wns"), (int, float))
+                        ):
+                            wns_live = float(inter_t["wns"])
+
+            pct_key = int(pct_live) if pct_live is not None else -1
+            prog_sig = f"{pct_key}|{headline_live}|{sub_live or phase}"
+            need_emit = (
+                (not first_progress_emitted)
+                or (prog_sig != last_progress_sig and (now - last_heartbeat_at) >= 1.5)
+                or ((now - last_heartbeat_at) >= PROGRESS_HEARTBEAT_SEC)
             )
-            await _emit_progress(on_progress, None, msg)
-            last_heartbeat_at = now
+            if need_emit:
+                if headline_live:
+                    parts_hb = [headline_live]
+                    if sub_live and sub_live not in headline_live:
+                        parts_hb.append(sub_live)
+                    if wns_live is not None:
+                        parts_hb.append(f"WNS {wns_live:+.3f}ns")
+                    el_s = int(round(job_elapsed_live))
+                    el_fmt = f"{el_s // 60}m{el_s % 60:02d}s" if el_s >= 60 else f"{el_s}s"
+                    parts_hb.append(f"已用 {el_fmt}")
+                    if ram_pct is not None:
+                        parts_hb.append(f"RAM {ram_pct:.0f}%")
+                    if tracker.cpu_active_grace:
+                        parts_hb.append("日志静默但 Vivado CPU 活跃（重算宽限中）")
+                    msg = " | ".join(parts_hb)
+                else:
+                    msg = format_heartbeat_message(
+                        phase=phase,
+                        elapsed_sec=job_elapsed_live,
+                        ram_pct=ram_pct,
+                        cpu_active_grace=tracker.cpu_active_grace,
+                    )
+                await _emit_progress(on_progress, pct_live, msg)
+                first_progress_emitted = True
+                last_progress_sig = prog_sig
+                last_heartbeat_at = now
 
         # 事件 4 (timeout): 健康运行中达到观察上限（绝不杀进程）
         remaining = deadline - now

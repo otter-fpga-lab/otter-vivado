@@ -207,3 +207,138 @@ def test_vivado_build_card_and_console_bundle_contain_unwrapper_and_causal_ui():
     assert "prev-crash-banner" in console_html
     assert "pipe-problem-sugs" in console_html
     assert "实时中间 WNS" in console_html
+    assert "pipe-runs-table" in console_html
+    assert "live-prog-fill" in console_html
+    assert "tabular-nums" in console_html
+    assert "nav-wt-tag" in console_html
+
+
+def test_design_runs_top_to_bottom_order_live_elapsed_and_honest_synth_progress(tmp_path):
+    """复现截图问题：Design Runs 按 OOC -> synth_1 -> impl_1 顺序，synth_1 耗时与真实进度对齐。"""
+    proj_dir = tmp_path / "PRJ_7EV"
+    runs_dir = proj_dir / "PRJ_7EV.runs"
+    now_ts = time.time()
+    old_ts = now_ts - 3600.0
+
+    # 2 cached OOC IP runs
+    for ip_name in ("BD_zynq_ps_0_synth_1", "BD_smartconnect_0_synth_1"):
+        d = runs_dir / ip_name
+        d.mkdir(parents=True)
+        for fn in (".vivado.begin.rst", ".vivado.end.rst", "runme.log"):
+            fp = d / fn
+            fp.write_text("done\n", encoding="utf-8")
+            os.utime(fp, (old_ts, old_ts))
+
+    # Active synth_1: started 381s ago (6m21s), completed RTL Elaborate (24s) & RTL Opt (249s),
+    # currently in Start Technology Mapping for 1m48s
+    synth_dir = runs_dir / "synth_1"
+    synth_dir.mkdir(parents=True)
+    begin_f = synth_dir / ".vivado.begin.rst"
+    begin_f.write_text("begin\n", encoding="utf-8")
+    os.utime(begin_f, (now_ts - 381.0, now_ts - 381.0))
+    log_f = synth_dir / "runme.log"
+    log_f.write_text(
+        "# Start of session at: Wed Dec  9 11:54:00 2026\n"
+        "Command: synth_design -top XCZU7EV_TOP\n"
+        "Start RTL Elaboration\n"
+        "Finished RTL Elaboration : Time (s): cpu = 00:00:24 ; elapsed = 00:00:24 .\n"
+        "Start RTL Optimization\n"
+        "Finished RTL Optimization : Time (s): cpu = 00:04:10 ; elapsed = 00:04:33 .\n"
+        "Start Technology Mapping\n",
+        encoding="utf-8",
+    )
+
+    tcl_path = tmp_path / "build_all.tcl"
+    tcl_path.write_text(
+        "open_project PRJ_7EV.xpr\n"
+        "launch_runs synth_1 -jobs 4\n"
+        "wait_on_run synth_1\n"
+        "launch_runs impl_1 -to_step write_bitstream -jobs 4\n"
+        "wait_on_run impl_1\n",
+        encoding="utf-8",
+    )
+
+    item = {
+        "status": "running",
+        "kind": "batch_tcl",
+        "started_at": now_ts - 381.0,
+        "elapsed_sec": 381.0,
+        "tcl_path": str(tcl_path),
+        "runs_dir": str(runs_dir),
+        "diagnostics": {"errors": 0, "critical_warnings": 0, "warnings": 0},
+    }
+    pipe = compute_build_pipeline(item, source="batch_job")
+    assert pipe is not None
+    assert pipe["active_stage_id"] == "synth"
+    # Honest progress for full synth+impl+bit halfway through synth_1 (NOT 58%!)
+    assert 10 <= pipe["progress_pct"] <= 34
+    # Strict top-to-bottom execution order: IP OOC summary -> synth_1 -> impl_1
+    names = [r["name"] for r in pipe["sub_runs"]]
+    assert names[0].startswith("IP 预综合 (OOC 2/2)")
+    assert names[1] == "synth_1"
+    assert names[2] == "impl_1"
+    # synth_1 elapsed must reflect live wall-clock (~381s), NOT frozen at 273s!
+    synth_row = pipe["sub_runs"][1]
+    assert synth_row["elapsed_sec"] is not None and synth_row["elapsed_sec"] >= 375.0
+    assert pipe["build_elapsed_sec"] is not None and pipe["build_elapsed_sec"] >= 375.0
+
+
+def test_watch_cli_progress_bar_format_and_stderr_output(tmp_path, capsys):
+    from vivado_mcp.watch_cli import format_terminal_progress_bar, watch_main
+
+    bar_utf = format_terminal_progress_bar(50.0, "布局布线 | 已用 5m00s", encoding="utf-8")
+    assert "[Vivado " in bar_utf and "50%" in bar_utf and "█" in bar_utf
+    bar_asc = format_terminal_progress_bar(50.0, "route", encoding="cp936")
+    assert "#" in bar_asc and "-" in bar_asc and "50%" in bar_asc
+
+    # Running job transitions to completed after 1 tick -> emits stderr bar, pure JSON stdout
+    import json
+    import threading
+
+    jobs_dir = tmp_path / "wjobs"
+    jobs_dir.mkdir()
+    log_p = tmp_path / "vivado.log"
+    log_p.write_text("Command: opt_design\nPhase 1 Retarget\n", encoding="utf-8")
+    meta_p = jobs_dir / "job_bar_1.json"
+    meta_p.write_text(
+        json.dumps(
+            {
+                "job_id": "job_bar_1",
+                "kind": "batch_tcl",
+                "status": "running",
+                "started_at": time.time() - 30.0,
+                "pid": os.getpid(),
+                "log_path": str(log_p),
+                "output_dir": str(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _finish_soon() -> None:
+        time.sleep(0.35)
+        meta_p.write_text(
+            json.dumps(
+                {
+                    "job_id": "job_bar_1",
+                    "kind": "batch_tcl",
+                    "status": "completed",
+                    "started_at": time.time() - 31.0,
+                    "log_path": str(log_p),
+                    "output_dir": str(tmp_path),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    th = threading.Thread(target=_finish_soon, daemon=True)
+    th.start()
+    capsys.readouterr()
+    rc = watch_main(["--job", "job_bar_1", "--poll-seconds", "1"], jobs_dir=jobs_dir)
+    th.join(timeout=3.0)
+    assert rc == 0
+    captured = capsys.readouterr()
+    out_obj = json.loads(captured.out.strip())
+    assert out_obj["event"] == "completed"
+    assert "[Vivado " in captured.err
+    assert "100%" in captured.err
