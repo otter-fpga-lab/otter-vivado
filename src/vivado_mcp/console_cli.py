@@ -3,20 +3,69 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
 import webbrowser
+from urllib.parse import urlsplit
 
 from vivado_mcp.console_http import (
     ENV_STANDALONE_CONSOLE,
     ConsoleHttpServer,
+    clear_inherited_proxy_env,
     preferred_console_port,
     probe_existing_console_hub,
     spawn_standalone_console_hub,
 )
-from vivado_mcp.server import AppContext
+from vivado_mcp.mcp_proxy import (
+    _DEFAULT_WATCH_ROOT,
+    _PROCESS_START_FP,
+    ENV_AUTO_RELOAD,
+    compute_source_fingerprint,
+)
+from vivado_mcp.server import AppContext, compute_worker_busy_state
 from vivado_mcp.vivado.session_manager import SessionManager
+
+
+async def _standalone_auto_reload_loop(
+    app_ctx: AppContext,
+    server: ConsoleHttpServer,
+    port: int,
+    *,
+    poll_sec: float = 2.0,
+    debounce_sec: float = 1.2,
+) -> None:
+    """独立常驻控制台后台热更新监视器：源码变动稳定且当前空闲时无感自重启。"""
+    if port <= 0 or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if os.environ.get(ENV_AUTO_RELOAD, "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    pending_fp: tuple[int, int] | None = None
+    pending_since = 0.0
+    while True:
+        await asyncio.sleep(poll_sec)
+        cur_fp = await asyncio.to_thread(compute_source_fingerprint, _DEFAULT_WATCH_ROOT)
+        if cur_fp == (0, 0) or cur_fp == _PROCESS_START_FP:
+            pending_fp = None
+            continue
+        now = time.monotonic()
+        if cur_fp != pending_fp:
+            pending_fp = cur_fp
+            pending_since = now
+            continue
+        if (now - pending_since) < debounce_sec:
+            continue
+        busy, _ = compute_worker_busy_state(app_ctx)
+        if busy:
+            continue
+        spawned = await asyncio.to_thread(
+            spawn_standalone_console_hub, port, wait_port=True, wait_ready_sec=0.0
+        )
+        if spawned:
+            with contextlib.suppress(Exception):
+                server.close()
+            os._exit(0)
 
 
 async def run_console_cli(args) -> None:
@@ -55,6 +104,7 @@ async def run_console_cli(args) -> None:
         raise RuntimeError(f"未能拉起独立控制台服务（端口 {requested_port}）。")
 
     os.environ[ENV_STANDALONE_CONSOLE] = "1"
+    clear_inherited_proxy_env(os.environ)
     app_ctx = AppContext(session_manager=SessionManager(vivado_path=""))
     inspected_path: str | None = None
     if inspect_arg:
@@ -77,6 +127,7 @@ async def run_console_cli(args) -> None:
         app_ctx, loop=asyncio.get_running_loop(), port=bind_port
     )
     app_ctx.console_http = server
+    reload_task: asyncio.Task[None] | None = None
     try:
         url = ""
         if wait_port and bind_port > 0:
@@ -107,11 +158,20 @@ async def run_console_cli(args) -> None:
                 url = await asyncio.to_thread(server.start)
         if inspected_path:
             server.set_selection(inspected_path=inspected_path)
+        actual_port = urlsplit(url).port or 0
+        if actual_port > 0 and bind_port > 0:
+            reload_task = asyncio.create_task(
+                _standalone_auto_reload_loop(app_ctx, server, actual_port)
+            )
         print(url, flush=True)
         if not no_browser:
             await asyncio.to_thread(webbrowser.open, url)
         await asyncio.Event().wait()
     finally:
+        if reload_task is not None:
+            reload_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reload_task
         await asyncio.to_thread(server.close)
         await app_ctx.batch_jobs.close()
         app_ctx.shared_registry.close()

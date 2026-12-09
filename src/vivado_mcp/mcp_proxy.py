@@ -187,9 +187,13 @@ def get_backend_reload_status(
         if val > 0:
             proxy_pid = val
 
-    root_env = os.environ.get(ENV_WATCH_ROOT, "").strip()
-    effective_root = watch_root or (Path(root_env) if root_env else _DEFAULT_WATCH_ROOT)
-    loaded_fp = _parse_fingerprint(os.environ.get(ENV_LOADED_FP, "")) or _PROCESS_START_FP
+    if proxy_pid is not None:
+        root_env = os.environ.get(ENV_WATCH_ROOT, "").strip()
+        effective_root = watch_root or (Path(root_env) if root_env else _DEFAULT_WATCH_ROOT)
+        loaded_fp = _parse_fingerprint(os.environ.get(ENV_LOADED_FP, "")) or _PROCESS_START_FP
+    else:
+        effective_root = watch_root or _DEFAULT_WATCH_ROOT
+        loaded_fp = _PROCESS_START_FP
     current_fp = compute_source_fingerprint(effective_root)
     code_stale = current_fp != loaded_fp and current_fp != (0, 0)
 

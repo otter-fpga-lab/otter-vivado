@@ -216,6 +216,10 @@ const ui = {
   autoTimer: null,
   liveClockTimer: null,
   clockOffsetSec: 0,
+  loadedHtmlFp: "",
+  loadedWorkerPid: null,
+  silentErrStreak: 0,
+  reloadingPage: false,
   toastTimer: null,
   localUrlCopied: false,
   localCopyTimer: null,
@@ -1396,6 +1400,18 @@ function renderBackendReloadPill() {
   const bs = ui.state?.backend_status;
   if (!bs || !bs.code_stale) {
     btn.hidden = true;
+    return;
+  }
+  // 独立常驻 Web 控制台在空闲时自动无感热重启，不在顶栏常驻黄色按钮干扰视图
+  if (bs.standalone && bs.auto_reload !== false) {
+    if (!bs.busy) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    btn.disabled = true;
+    btn.textContent = "待空闲自动更新";
+    btn.title = `活跃任务中暂缓自动重启：${bs.busy_reason || ""}`;
     return;
   }
   const canSelfRestart = Boolean(bs.proxy_managed || bs.standalone);
@@ -4718,10 +4734,41 @@ function renderAll() {
   restoreViewportState(snap);
 }
 
+function isUserEditingInput() {
+  const ae = document.activeElement;
+  if (!ae) return false;
+  const tag = String(ae.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(ae.isContentEditable);
+}
+
 function applyIncomingState(payload) {
   if (!payload || typeof payload !== "object") return;
+  ui.silentErrStreak = 0;
   if (typeof payload.server_time === "number" && Number.isFinite(payload.server_time)) {
     ui.clockOffsetSec = payload.server_time - Date.now() / 1000;
+  }
+  const bs = payload.backend_status || null;
+  if (bs) {
+    if (!ui.loadedHtmlFp && bs.html_fp) ui.loadedHtmlFp = String(bs.html_fp);
+    if (ui.loadedWorkerPid === null && typeof bs.worker_pid === "number") {
+      ui.loadedWorkerPid = bs.worker_pid;
+    } else if (
+      ui.transportMode === "http" &&
+      bs.standalone &&
+      bs.auto_reload !== false &&
+      !ui.reloadingPage
+    ) {
+      if (bs.html_fp && ui.loadedHtmlFp && String(bs.html_fp) !== ui.loadedHtmlFp) {
+        if (!isUserEditingInput()) {
+          ui.reloadingPage = true;
+          showToast("检测到新版界面，正在自动刷新…", "info");
+          setTimeout(() => window.location.reload(), 350);
+        }
+      } else if (typeof bs.worker_pid === "number" && ui.loadedWorkerPid !== bs.worker_pid) {
+        ui.loadedWorkerPid = bs.worker_pid;
+        showToast("控制台后台已自动更新至最新版", "success");
+      }
+    }
   }
   ui.state = payload;
   const seq = typeof payload.selection_seq === "number" ? payload.selection_seq : null;
@@ -4833,6 +4880,13 @@ async function refreshState({ silent = false, force = false } = {}) {
         applyIncomingState(state);
       }
     } catch (err) {
+      if (silent && ui.transportMode === "http" && ui.silentErrStreak < 2) {
+        ui.silentErrStreak += 1;
+        setTimeout(() => {
+          void refreshState({ silent: true });
+        }, 900);
+        return;
+      }
       if (!silent) {
         showToast(`刷新失败: ${err?.message || String(err)}`, "error");
       }

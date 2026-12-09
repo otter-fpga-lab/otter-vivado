@@ -24,6 +24,21 @@ if TYPE_CHECKING:
 DEFAULT_CONSOLE_PORT = 18765
 _CONSOLE_APP_ID = "otter-vivado-console"
 ENV_STANDALONE_CONSOLE = "OTTER_STANDALONE_CONSOLE"
+_INHERITED_PROXY_ENV_KEYS = (
+    "OTTER_MCP_PROXY_PID",
+    "OTTER_MCP_PROXY_STATE_FILE",
+    "OTTER_MCP_PROXY_RELOAD_FILE",
+    "OTTER_MCP_WATCH_ROOT",
+    "OTTER_MCP_LOADED_FP",
+    "OTTER_MCP_WORKER_GEN",
+    "OTTER_RESTORE_CONSOLE_PORT",
+)
+
+
+def clear_inherited_proxy_env(env: dict[str, str] | Any) -> None:
+    """移除从 MCP 代理 worker 继承的指纹与 IPC 环境变量，避免独立控制台误判代码过期。"""
+    for key in _INHERITED_PROXY_ENV_KEYS:
+        env.pop(key, None)
 _MAX_BODY = 64 * 1024
 _ALLOWED_ACTIONS = frozenset(
     {
@@ -90,10 +105,7 @@ def spawn_standalone_console_hub(
         cmd.append("--wait-port")
     env = dict(os.environ)
     env[ENV_STANDALONE_CONSOLE] = "1"
-    env.pop("OTTER_MCP_PROXY_PID", None)
-    env.pop("OTTER_MCP_PROXY_STATE_FILE", None)
-    env.pop("OTTER_MCP_PROXY_RELOAD_FILE", None)
-    env.pop("OTTER_RESTORE_CONSOLE_PORT", None)
+    clear_inherited_proxy_env(env)
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,

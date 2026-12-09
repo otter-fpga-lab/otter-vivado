@@ -508,3 +508,42 @@ def test_impl_substep_elapsed_excludes_synth_live_tail_shrink_and_standalone_rel
     assert "live-tail-head" in console_html
     assert "live-timer" in console_html
     assert "buildNavCards" not in console_html
+
+
+def test_standalone_console_ignores_inherited_loaded_fp_and_exposes_html_fp(monkeypatch):
+    """回归：独立控制台不继承旧 OTTER_MCP_LOADED_FP，且暴露 html_fp 支持自动热刷新。"""
+    from vivado_mcp.console_http import clear_inherited_proxy_env
+    from vivado_mcp.mcp_proxy import ENV_LOADED_FP, ENV_PROXY_PID, get_backend_reload_status
+    from vivado_mcp.tools.console_app_tools import _console_html_fingerprint
+
+    # 1. Poisoned inherited OTTER_MCP_LOADED_FP without proxy PID -> MUST NOT report code_stale!
+    monkeypatch.delenv(ENV_PROXY_PID, raising=False)
+    monkeypatch.setenv(ENV_LOADED_FP, "1:1")
+    st = get_backend_reload_status(busy=False)
+    assert st["proxy_managed"] is False
+    assert st["code_stale"] is False
+
+    # 2. clear_inherited_proxy_env strips all proxy IPC / fingerprint keys
+    env = {
+        "OTTER_MCP_PROXY_PID": "1234",
+        "OTTER_MCP_LOADED_FP": "1:1",
+        "OTTER_MCP_WATCH_ROOT": "/old",
+        "OTTER_MCP_WORKER_GEN": "3",
+        "KEEP_ME": "yes",
+    }
+    clear_inherited_proxy_env(env)
+    assert "OTTER_MCP_LOADED_FP" not in env
+    assert "OTTER_MCP_WATCH_ROOT" not in env
+    assert "OTTER_MCP_WORKER_GEN" not in env
+    assert "OTTER_MCP_PROXY_PID" not in env
+    assert env["KEEP_ME"] == "yes"
+
+    # 3. html_fp non-empty & auto-update UI hooks present
+    hfp = _console_html_fingerprint()
+    assert ":" in hfp
+    root = Path(__file__).resolve().parents[1]
+    console_html = (root / "src" / "vivado_mcp" / "web" / "console.html").read_text(
+        encoding="utf-8"
+    )
+    assert "待空闲自动更新" in console_html
+    assert "html_fp" in console_html

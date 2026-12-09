@@ -577,6 +577,20 @@ def read_console_html() -> str:
     return files("vivado_mcp").joinpath("web/console.html").read_text(encoding="utf-8")
 
 
+def _console_html_fingerprint() -> str:
+    """返回 web/console.html 的轻量指纹 (mtime_ns:size)，用于独立浏览器页自动感知前端更新。"""
+    override = os.environ.get(_APP_HTML_ENV, "").strip()
+    if override:
+        cand = Path(override).expanduser()
+    else:
+        cand = Path(__file__).resolve().parents[1] / "web" / "console.html"
+    try:
+        st = cand.stat()
+        return f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+    except OSError:
+        return ""
+
+
 @mcp.resource(
     CONSOLE_APP_URI,
     name="Vivado 控制台",
@@ -1552,6 +1566,7 @@ async def collect_console_state(
         ),
     )
     backend_status = get_backend_reload_status(busy=busy, busy_reason=busy_reason)
+    backend_status["html_fp"] = _console_html_fingerprint()
     if is_standalone_console_mode():
         backend_status["standalone"] = True
         backend_status["can_reload_now"] = not busy
