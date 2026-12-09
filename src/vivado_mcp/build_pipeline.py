@@ -437,6 +437,27 @@ def _extract_first_error_from_log(log_path: Path) -> dict[str, str] | None:
     return None
 
 
+def _extract_live_log_tail(log_path: Path | str | None, max_lines: int = 5) -> list[dict[str, Any]]:
+    """Read the latest meaningful lines from an active Vivado runme.log / vivado.log."""
+    if not log_path:
+        return []
+    p = Path(str(log_path))
+    raw_lines = _read_tail_lines(p, max_bytes=16384)
+    if not raw_lines:
+        return []
+    meaningful: list[str] = []
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        # Skip pure ASCII border / separator lines
+        if len(s) >= 3 and all(ch in "-=*+_~|" for ch in s):
+            continue
+        meaningful.append(s[:180])
+    picked = meaningful[-max_lines:]
+    return [{"line": idx, "text": txt} for idx, txt in enumerate(picked, 1)]
+
+
 def _count_log_diags_fast(log_path: Path) -> tuple[int, int, str]:
     """Quickly estimate (errors, critical_warnings, last_phase) from runme.log tail."""
     lines = _read_tail_lines(log_path, max_bytes=32768)
@@ -523,6 +544,7 @@ def _inspect_run_subdir_fast(
         "kind": "ooc" if is_ooc else ("impl" if name.lower().startswith("impl") else "synth"),
         "state": state,
         "elapsed_sec": elapsed_sec,
+        "started_at": round(b_mt, 3) if (state == "active" and b_mt is not None) else None,
         "phase": "",
         "errors": 0,
         "cw": 0,
@@ -598,8 +620,10 @@ def _build_substeps_from_eta_or_parsed(
     parsed: dict[str, Any] | None,
     eta: dict[str, Any] | None,
     stage_state: str,
+    run_elapsed_sec: float | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Build crisp substep list for the active or focused synth/impl run."""
+    now_ts = time.time()
     if isinstance(eta, dict) and isinstance(eta.get("steps"), list) and eta["steps"]:
         out: list[dict[str, Any]] = []
         for s in eta["steps"]:
@@ -613,12 +637,16 @@ def _build_substeps_from_eta_or_parsed(
                 if s.get("elapsed_sec") is not None
                 else s.get("actual_sec")
             )
+            st_at = s.get("started_at")
+            if st == "active" and st_at is None and isinstance(sec_val, (int, float)):
+                st_at = round(now_ts - max(0.0, float(sec_val)), 3)
             out.append(
                 {
                     "id": str(s.get("id") or ""),
                     "label": str(s.get("label") or s.get("id") or ""),
                     "state": st,
                     "sec": sec_val,
+                    "started_at": st_at if st == "active" else None,
                 }
             )
         return out, str(eta.get("active_subphase") or "")
@@ -631,20 +659,34 @@ def _build_substeps_from_eta_or_parsed(
     done_sec = parsed.get("completed_steps_sec") or {}
     active_id = str(parsed.get("active_step_id") or "")
     specs = _SYNTH_SUBSTEP_LABELS if (pflow == "synth" or flow == "synth") else _IMPL_SUBSTEP_LABELS
+    done_sum = sum(
+        float(v) for k, v in done_sec.items() if k in done_ids and isinstance(v, (int, float))
+    )
     out = []
     for sid, label in specs:
         if sid in done_ids:
             st = "done"
+            sec_v = done_sec.get(sid)
+            st_at = None
         elif sid == active_id:
             st = "failed" if stage_state == "failed" else "active"
+            if isinstance(run_elapsed_sec, (int, float)) and run_elapsed_sec >= 0:
+                sec_v = round(max(0.0, float(run_elapsed_sec) - done_sum), 1)
+                st_at = round(now_ts - sec_v, 3) if st == "active" else None
+            else:
+                sec_v = None
+                st_at = None
         else:
             st = "pending"
+            sec_v = None
+            st_at = None
         out.append(
             {
                 "id": sid,
                 "label": label,
                 "state": st,
-                "sec": done_sec.get(sid),
+                "sec": sec_v,
+                "started_at": st_at,
             }
         )
     return out, str(parsed.get("active_subphase") or "")
@@ -1061,6 +1103,16 @@ def compute_build_pipeline(
             stage_label=f"OOC 综合 ({top_name})",
             item=item,
         )
+        ooc_live_tail = (
+            _extract_live_log_tail(item.get("log_path"), max_lines=5)
+            if norm_status == "running"
+            else []
+        )
+        ooc_live_src = (
+            Path(str(item.get("log_path"))).name
+            if (ooc_live_tail and item.get("log_path"))
+            else ""
+        )
         return {
             "scope": "ooc",
             "status": norm_status,
@@ -1076,6 +1128,8 @@ def compute_build_pipeline(
             "stages": stages,
             "active_substeps": substeps,
             "active_subphase": subphase,
+            "live_log_tail": ooc_live_tail,
+            "live_log_source": ooc_live_src,
             "ooc_summary": None,
             "sub_runs": [],
             "problem": problem,
@@ -1617,16 +1671,19 @@ def compute_build_pipeline(
                         failed_log_path = first_bad_ooc.get("log_path") or ""
                 break
 
+        focus_run_elapsed: float | None = None
         if active_stage_id == "impl" or (not active_stage_id and impl_disp in {"done", "failed"}):
             focus_flow = "impl"
             focus_parsed = impl_parsed if impl_parsed else None
             focus_stage_state = impl_disp
+            focus_run_elapsed = impl_el if isinstance(impl_el, (int, float)) else None
         elif active_stage_id == "synth" or (
             not active_stage_id and synth_disp in {"done", "failed"}
         ):
             focus_flow = "synth"
             focus_parsed = synth_parsed if synth_parsed else None
             focus_stage_state = synth_disp
+            focus_run_elapsed = synth_el if isinstance(synth_el, (int, float)) else None
 
         # Only reuse eta substeps if eta's flow matches our focused stage
         eta_match = (
@@ -1644,6 +1701,7 @@ def compute_build_pipeline(
             parsed=focus_parsed,
             eta=eta_match,
             stage_state=focus_stage_state,
+            run_elapsed_sec=focus_run_elapsed,
         )
 
         # Compute honest headline, detail, and macro progress %
@@ -1825,6 +1883,19 @@ def compute_build_pipeline(
 
         # Build compact Design Runs list (for checkpoint/non-project flows show live vivado.log
         # execution instead of stale untouched .runs/synth_1 & impl_1!)
+        now_sub_ts = time.time()
+
+        def _active_started_at(
+            st: str, raw_st: Any, el_val: Any
+        ) -> float | None:
+            if st != "active":
+                return None
+            if isinstance(raw_st, (int, float)) and raw_st > 0:
+                return round(float(raw_st), 3)
+            if isinstance(el_val, (int, float)) and el_val >= 0:
+                return round(now_sub_ts - float(el_val), 3)
+            return None
+
         sub_runs: list[dict[str, Any]] = []
         if is_checkpoint_flow or log_driven_impl or log_driven_synth:
             active_info = (
@@ -1833,36 +1904,42 @@ def compute_build_pipeline(
                 else (synth_info if log_driven_synth else None)
             )
             if active_info is not None:
+                a_state = impl_disp if active_info["kind"] == "impl" else synth_disp
                 sub_runs.append(
                     {
                         "name": active_info["name"],
                         "kind": active_info["kind"],
-                        "state": (
-                            impl_disp
-                            if active_info["kind"] == "impl"
-                            else synth_disp
-                        ),
+                        "state": a_state,
                         "phase": active_info["phase"] or (active_subphase or impl_detail),
                         "elapsed_sec": active_info["elapsed_sec"],
+                        "started_at": _active_started_at(
+                            a_state,
+                            active_info.get("started_at") or item.get("started_at"),
+                            active_info["elapsed_sec"],
+                        ),
                         "errors": active_info["errors"],
                         "cw": active_info["cw"],
                         "log_path": active_info["log_path"],
                     }
                 )
             elif raw_log_path:
+                cp_state = (
+                    "active"
+                    if norm_status == "running"
+                    else ("done" if norm_status == "completed" else "failed")
+                )
                 sub_runs.append(
                     {
                         "name": "checkpoint_script (vivado.log)",
                         "kind": "impl",
-                        "state": (
-                            "active"
-                            if norm_status == "running"
-                            else ("done" if norm_status == "completed" else "failed")
-                        ),
+                        "state": cp_state,
                         "phase": (log_parsed or {}).get("active_subphase")
                         or (log_parsed or {}).get("last_cmd")
                         or "执行检查点脚本",
                         "elapsed_sec": item.get("elapsed_sec"),
+                        "started_at": _active_started_at(
+                            cp_state, item.get("started_at"), item.get("elapsed_sec")
+                        ),
                         "errors": int((item.get("diagnostics") or {}).get("errors") or 0),
                         "cw": int((item.get("diagnostics") or {}).get("critical_warnings") or 0),
                         "log_path": raw_log_path,
@@ -1887,6 +1964,7 @@ def compute_build_pipeline(
                         "state": ooc_stage["state"],
                         "phase": ooc_stage["detail"],
                         "elapsed_sec": None,
+                        "started_at": None,
                         "errors": ooc_errs,
                         "cw": ooc_cws,
                         "log_path": (first_attn_ooc or {}).get("log_path", ""),
@@ -1906,6 +1984,9 @@ def compute_build_pipeline(
                             "state": o["state"],
                             "phase": o["phase"] or ("失败" if o["state"] == "failed" else "综合中"),
                             "elapsed_sec": o["elapsed_sec"],
+                            "started_at": _active_started_at(
+                                o["state"], o.get("started_at"), o["elapsed_sec"]
+                            ),
                             "errors": o["errors"],
                             "cw": o["cw"],
                             "log_path": o["log_path"],
@@ -1918,13 +1999,17 @@ def compute_build_pipeline(
             ):
                 if main_info is not None:
                     fallback_phase = synth_detail if kind_lbl == "synth" else impl_detail
+                    m_state = synth_disp if kind_lbl == "synth" else impl_disp
                     sub_runs.append(
                         {
                             "name": main_info["name"],
                             "kind": kind_lbl,
-                            "state": synth_disp if kind_lbl == "synth" else impl_disp,
+                            "state": m_state,
                             "phase": main_info["phase"] or fallback_phase,
                             "elapsed_sec": main_info["elapsed_sec"],
+                            "started_at": _active_started_at(
+                                m_state, main_info.get("started_at"), main_info["elapsed_sec"]
+                            ),
                             "errors": main_info["errors"],
                             "cw": main_info["cw"],
                             "log_path": main_info["log_path"],
@@ -1941,6 +2026,7 @@ def compute_build_pipeline(
                             "state": "pending" if is_pending_main else "not_run",
                             "phase": "待执行" if is_pending_main else "未运行",
                             "elapsed_sec": None,
+                            "started_at": None,
                             "errors": 0,
                             "cw": 0,
                             "log_path": "",
@@ -1993,6 +2079,46 @@ def compute_build_pipeline(
         else:
             build_elapsed_sec = round(sum(build_el_parts), 1) if build_el_parts else None
 
+        # Extract live log tail directly from whichever child run (or parent vivado.log)
+        # is actively writing right now, so Live Agent Card never stalls on quiet parent logs.
+        live_log_tail: list[dict[str, Any]] = []
+        live_log_source = ""
+        if norm_status == "running":
+            live_candidates: list[tuple[str, str]] = []
+            if active_stage_id in {"impl", "bitstream"} and (impl_info or {}).get("log_path"):
+                lp_s = str(impl_info["log_path"])
+                lbl_s = (
+                    "vivado.log"
+                    if (is_checkpoint_flow or log_driven_impl)
+                    else f"{impl_info.get('name', 'impl_1')}/runme.log"
+                )
+                live_candidates.append((lp_s, lbl_s))
+            elif active_stage_id == "synth" and (synth_info or {}).get("log_path"):
+                lp_s = str(synth_info["log_path"])
+                lbl_s = (
+                    "vivado.log"
+                    if log_driven_synth
+                    else f"{synth_info.get('name', 'synth_1')}/runme.log"
+                )
+                live_candidates.append((lp_s, lbl_s))
+            elif active_stage_id == "ip_ooc":
+                act_oocs = [
+                    o for o in ooc_infos if o.get("state") == "active" and o.get("log_path")
+                ]
+                act_oocs.sort(key=lambda o: float(o.get("latest_mtime") or 0.0), reverse=True)
+                if act_oocs:
+                    live_candidates.append(
+                        (str(act_oocs[0]["log_path"]), f"{act_oocs[0]['name']}/runme.log")
+                    )
+            if raw_log_path:
+                live_candidates.append((raw_log_path, Path(raw_log_path).name))
+            for cand_path, cand_src in live_candidates:
+                lines = _extract_live_log_tail(cand_path, max_lines=5)
+                if lines:
+                    live_log_tail = lines
+                    live_log_source = cand_src
+                    break
+
         return {
             "scope": "checkpoint" if is_checkpoint_flow else "project",
             "status": norm_status,
@@ -2007,6 +2133,8 @@ def compute_build_pipeline(
             "stages": stages,
             "active_substeps": active_substeps,
             "active_subphase": active_subphase,
+            "live_log_tail": live_log_tail,
+            "live_log_source": live_log_source,
             "ooc_summary": None if is_checkpoint_flow else ooc_summary,
             "sub_runs": sub_runs,
             "problem": problem,
@@ -2043,6 +2171,16 @@ def compute_build_pipeline(
         stage_label=(active_sub["label"] if active_sub else "批处理脚本"),
         item=item,
     )
+    gen_live_tail = (
+        _extract_live_log_tail(item.get("log_path"), max_lines=5)
+        if norm_status == "running"
+        else []
+    )
+    gen_live_src = (
+        Path(str(item.get("log_path"))).name
+        if (gen_live_tail and item.get("log_path"))
+        else ""
+    )
     return {
         "scope": "batch",
         "status": norm_status,
@@ -2054,6 +2192,8 @@ def compute_build_pipeline(
         "stages": [],
         "active_substeps": substeps,
         "active_subphase": subphase,
+        "live_log_tail": gen_live_tail,
+        "live_log_source": gen_live_src,
         "ooc_summary": None,
         "sub_runs": [],
         "problem": problem,

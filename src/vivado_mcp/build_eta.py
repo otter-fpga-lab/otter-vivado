@@ -1474,20 +1474,6 @@ def compute_build_eta(
     if not step_defs:
         return None
 
-    # Resolve elapsed_sec
-    elapsed_val = _parse_elapsed_sec(elapsed_sec)
-    if elapsed_val is None and resolved_rdir is not None and eff_status == "running":
-        begin_f = resolved_rdir / ".vivado.begin.rst"
-        if begin_f.is_file() and not _is_link_or_junction(begin_f):
-            with contextlib.suppress(OSError):
-                elapsed_val = round(max(0.0, time.time() - begin_f.stat().st_mtime), 1)
-    if elapsed_val is None and eff_status == "completed" and parsed.get("total_sec") is not None:
-        elapsed_val = round(float(parsed["total_sec"]), 1)
-    if elapsed_val is None and parsed.get("latest_log_elapsed_sec") is not None:
-        elapsed_val = round(float(parsed["latest_log_elapsed_sec"]), 1)
-    if elapsed_val is None and completed_sec:
-        elapsed_val = round(sum(completed_sec.values()), 1)
-
     # Determine step states
     step_ids_list = [s[0] for s in step_defs]
     if active_step_id and active_step_id not in step_ids_list:
@@ -1503,6 +1489,42 @@ def compute_build_eta(
                 if sid not in completed_ids:
                     active_step_id = sid
                     break
+
+    done_actual_sum = sum(
+        completed_sec.get(sid, 0.0) for sid in step_ids_list if sid in completed_ids
+    )
+
+    # Resolve elapsed_sec for THIS specific run (e.g. impl_1 / synth_1), not the outer
+    # batch job's total wall clock when a child .runs/<run> started after earlier stages.
+    now_ts = time.time()
+    elapsed_val = _parse_elapsed_sec(elapsed_sec)
+    stage_started_at: float | None = None
+    if resolved_rdir is not None and eff_status == "running":
+        begin_f = resolved_rdir / ".vivado.begin.rst"
+        if begin_f.is_file() and not _is_link_or_junction(begin_f):
+            with contextlib.suppress(OSError):
+                b_mt = float(begin_f.stat().st_mtime)
+                run_wall_sec = round(max(0.0, now_ts - b_mt), 1)
+                if elapsed_val is None:
+                    elapsed_val = round(max(run_wall_sec, done_actual_sum), 1)
+                    stage_started_at = b_mt
+                elif (
+                    started_at is not None
+                    and b_mt > float(started_at) + 2.0
+                    and run_wall_sec < elapsed_val - 2.0
+                ):
+                    elapsed_val = round(max(run_wall_sec, done_actual_sum), 1)
+                    stage_started_at = b_mt
+                elif started_at is not None and abs(b_mt - float(started_at)) <= 2.0:
+                    stage_started_at = b_mt
+    if elapsed_val is None and eff_status == "completed" and parsed.get("total_sec") is not None:
+        elapsed_val = round(float(parsed["total_sec"]), 1)
+    if elapsed_val is None and parsed.get("latest_log_elapsed_sec") is not None:
+        elapsed_val = round(float(parsed["latest_log_elapsed_sec"]), 1)
+    if elapsed_val is None and completed_sec:
+        elapsed_val = round(sum(completed_sec.values()), 1)
+    if stage_started_at is None and eff_status == "running" and elapsed_val is not None:
+        stage_started_at = round(now_ts - elapsed_val, 3)
 
     # Compute historical weights & hist_total matching active step subset
     raw_weights: list[float] = []
@@ -1543,9 +1565,6 @@ def compute_build_eta(
             raw_weights.append(def_w)
 
     weights = _normalize_weights(raw_weights)
-    done_actual_sum = sum(
-        completed_sec.get(sid, 0.0) for sid in step_ids_list if sid in completed_ids
-    )
 
     steps_out: list[dict[str, Any]] = []
     active_step_label = ""
@@ -1556,6 +1575,7 @@ def compute_build_eta(
     for idx, (sid, label, cmd, _) in enumerate(step_defs):
         hsec = step_hist_secs[idx]
         w_pct = weights[idx]
+        step_started_at: float | None = None
         if eff_status == "completed" or sid in completed_ids:
             state = "done"
             s_elapsed = round(float(completed_sec[sid]), 1) if sid in completed_sec else None
@@ -1575,6 +1595,7 @@ def compute_build_eta(
                 if elapsed_val is not None:
                     active_elapsed_val = round(max(0.0, elapsed_val - done_actual_sum), 1)
                     s_elapsed = active_elapsed_val
+                    step_started_at = round(now_ts - active_elapsed_val, 3)
                     if hsec is not None and hsec > 0:
                         ratio_pct = (active_elapsed_val / hsec) * 100.0
                         step_pct = round(min(95.0, max(0.0, ratio_pct)), 1)
@@ -1598,6 +1619,7 @@ def compute_build_eta(
                 "state": state,
                 "weight_pct": w_pct,
                 "elapsed_sec": s_elapsed,
+                "started_at": step_started_at,
                 "hist_sec": hsec,
                 "step_pct": step_pct,
             }
@@ -1688,6 +1710,7 @@ def compute_build_eta(
         "sample_count": sample_count,
         "basis": basis,
         "elapsed_sec": round(elapsed_val, 1) if elapsed_val is not None else None,
+        "started_at": round(stage_started_at, 3) if stage_started_at is not None else None,
         "hist_total_sec": hist_total_sec,
         "estimated_pct": estimated_pct,
         "overrun": overrun,

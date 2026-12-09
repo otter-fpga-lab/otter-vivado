@@ -173,11 +173,17 @@ def compute_worker_busy_state(app_ctx: AppContext) -> tuple[bool, str]:
     batch = getattr(app_ctx, "batch_jobs", None)
     if batch is not None:
         raw_jobs = getattr(batch, "_jobs", None)
+        raw_procs = getattr(batch, "_processes", None)
+        local_pid = os.getpid()
         if isinstance(raw_jobs, dict):
             running = [
                 j.job_id
                 for j in list(raw_jobs.values())
                 if getattr(j, "status", "") == "running"
+                and (
+                    (isinstance(raw_procs, dict) and j.job_id in raw_procs)
+                    or getattr(j, "owner_pid", None) in (None, local_pid)
+                )
             ]
             if running:
                 reasons.append(f"运行中构建 {len(running)} 个")

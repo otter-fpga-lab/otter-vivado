@@ -342,3 +342,169 @@ def test_watch_cli_progress_bar_format_and_stderr_output(tmp_path, capsys):
     assert out_obj["event"] == "completed"
     assert "[Vivado " in captured.err
     assert "100%" in captured.err
+
+
+def test_impl_substep_elapsed_excludes_synth_live_tail_shrink_and_standalone_reload(tmp_path):
+    """回归：impl_1 细步计时剔除 synth_1、live_log_tail 读活跃子日志、
+    shrink 保留运行中日志、独立控制台不被外部任务阻塞重载。"""
+    from types import SimpleNamespace
+
+    from vivado_mcp.build_eta import BuildHistoryStore, compute_build_eta
+    from vivado_mcp.server import compute_worker_busy_state
+    from vivado_mcp.tools.console_app_tools import _shrink_payload
+
+    now_ts = time.time()
+    job_started = now_ts - 1380.0  # 23m total job elapsed
+
+    proj_dir = tmp_path / "PRJ_7EV"
+    runs_dir = proj_dir / "PRJ_7EV.runs"
+    synth_dir = runs_dir / "synth_1"
+    impl_dir = runs_dir / "impl_1"
+    synth_dir.mkdir(parents=True)
+    impl_dir.mkdir(parents=True)
+
+    # synth_1 ran from t=0..510s (8m 30s)
+    s_begin = synth_dir / ".vivado.begin.rst"
+    s_end = synth_dir / ".vivado.end.rst"
+    s_log = synth_dir / "runme.log"
+    s_begin.write_text("b\n", encoding="utf-8")
+    s_end.write_text("e\n", encoding="utf-8")
+    s_log.write_text(
+        "Command: synth_design -top TOP\n"
+        "synth_design: Time (s): cpu = 00:08:00 ; elapsed = 00:08:30 .\n"
+        "synth_design completed successfully\n"
+        "Exiting Vivado...\n",
+        encoding="utf-8",
+    )
+    os.utime(s_begin, (job_started + 2.0, job_started + 2.0))
+    os.utime(s_end, (job_started + 512.0, job_started + 512.0))
+    os.utime(s_log, (job_started + 512.0, job_started + 512.0))
+
+    # impl_1 started at t=515s (865s ago); opt_design finished in 301s; now in place_design (~564s)
+    i_begin = impl_dir / ".vivado.begin.rst"
+    i_log = impl_dir / "runme.log"
+    i_begin.write_text("b\n", encoding="utf-8")
+    i_log.write_text(
+        "# Start of session at: Wed Dec  9 12:00:00 2026\n"
+        "Command: init_design\n"
+        "init_design: Time (s): cpu = 00:00:05 ; elapsed = 00:00:10 .\n"
+        "init_design completed successfully\n"
+        "Command: opt_design\n"
+        "opt_design: Time (s): cpu = 00:04:00 ; elapsed = 00:04:51 .\n"
+        "opt_design completed successfully\n"
+        "Command: place_design\n"
+        "Phase 2.3 Global Placement Core\n"
+        "Phase 2.4 Global Place Phase1\n"
+        "INFO: [Place 46-29] placing DSP/BRAM macros\n",
+        encoding="utf-8",
+    )
+    impl_started = now_ts - 865.0
+    os.utime(i_begin, (impl_started, impl_started))
+    os.utime(i_log, (now_ts - 1.0, now_ts - 1.0))
+
+    parent_log = tmp_path / "vivado.log"
+    parent_log.write_text("", encoding="utf-8")  # Quiet parent log while child impl_1 runs
+
+    store = BuildHistoryStore(store_path=tmp_path / "hist.json")
+    eta = compute_build_eta(
+        status="running",
+        kind="batch_tcl",
+        runs_dir=runs_dir,
+        log_path=parent_log,
+        elapsed_sec=1380.0,
+        started_at=job_started,
+        store=store,
+    )
+    assert eta is not None
+    assert eta["flow"] == "impl"
+    # Must use impl_1's own wall clock (~865s), NOT outer batch job's 1380s!
+    assert 850.0 <= eta["elapsed_sec"] <= 880.0
+    assert isinstance(eta.get("started_at"), float)
+    place_step = next(s for s in eta["steps"] if s["id"] == "place_design")
+    assert place_step["state"] == "active"
+    # place_design elapsed = ~865 - (10 + 291) = ~564s (NOT 1080s = 18m!)
+    assert 550.0 <= place_step["elapsed_sec"] <= 580.0
+    assert isinstance(place_step.get("started_at"), float)
+
+    pipe = compute_build_pipeline(
+        {
+            "status": "running",
+            "kind": "batch_tcl",
+            "started_at": job_started,
+            "elapsed_sec": 1380.0,
+            "runs_dir": str(runs_dir),
+            "log_path": str(parent_log),
+            "eta": eta,
+            "diagnostics": {"errors": 0, "critical_warnings": 0, "warnings": 0},
+        },
+        source="batch_job",
+    )
+    assert pipe is not None
+    assert pipe["active_stage_id"] == "impl"
+    # Live log tail must pull from active impl_1/runme.log even when parent vivado.log is empty!
+    assert pipe["live_log_source"] == "impl_1/runme.log"
+    tail_joined = "\n".join(x["text"] for x in pipe["live_log_tail"])
+    assert "Phase 2.4 Global Place Phase1" in tail_joined
+    assert "placing DSP/BRAM macros" in tail_joined
+    # Active sub_run and active substep carry started_at for 1s client ticker
+    impl_row = next(r for r in pipe["sub_runs"] if r["name"] == "impl_1")
+    assert impl_row["state"] == "active"
+    assert isinstance(impl_row.get("started_at"), float)
+    act_sub = next(s for s in pipe["active_substeps"] if s["id"] == "place_design")
+    assert isinstance(act_sub.get("started_at"), float)
+
+    # _shrink_payload Tier 2 must preserve running job's log_tail while trimming finished jobs
+    big_lines = [{"line": i, "text": "x" * 200} for i in range(1, 50)]
+    payload = {
+        "batch_jobs": [
+            {
+                "job_id": "done_1",
+                "status": "completed",
+                "log_tail": list(big_lines),
+                "phases": [{"line": i, "text": "p" * 80} for i in range(30)],
+            },
+            {
+                "job_id": "run_1",
+                "status": "running",
+                "log_tail": [{"line": i, "text": f"live line {i}"} for i in range(1, 10)],
+                "phases": [{"line": 1, "text": "Phase 2.4"}],
+            },
+        ],
+        "inspected_targets": [],
+        "remote_runs": [],
+    }
+    shrunk = _shrink_payload(payload, limit_bytes=4096)
+    by_id = {j["job_id"]: j for j in shrunk["batch_jobs"]}
+    assert by_id["done_1"]["log_tail"] == []
+    assert len(by_id["run_1"]["log_tail"]) == 6
+    assert by_id["run_1"]["log_tail"][-1]["text"] == "live line 9"
+
+    # Standalone console must NOT mark itself busy for a running job owned by another PID
+    fake_ctx = SimpleNamespace(
+        session_manager=SimpleNamespace(_sessions={}),
+        batch_jobs=SimpleNamespace(
+            _jobs={
+                "ext_job": SimpleNamespace(
+                    job_id="ext_job", status="running", owner_pid=os.getpid() + 99999
+                )
+            },
+            _processes={},
+        ),
+        debug_services=SimpleNamespace(_services={}),
+        run_monitors=SimpleNamespace(_monitors={}),
+    )
+    busy, reason = compute_worker_busy_state(fake_ctx)
+    assert busy is False and reason == ""
+
+    # Built console.html carries 1s live timer infrastructure and fixes buildNavCards typo
+    root = Path(__file__).resolve().parents[1]
+    console_html = (root / "src" / "vivado_mcp" / "web" / "console.html").read_text(
+        encoding="utf-8"
+    )
+    main_mjs = (root / "ui" / "console" / "main.mjs").read_text(encoding="utf-8")
+    assert "tickLiveTimers" in main_mjs
+    assert "buildNavCards" not in main_mjs
+    assert "data-live-since" in console_html
+    assert "live-tail-head" in console_html
+    assert "live-timer" in console_html
+    assert "buildNavCards" not in console_html

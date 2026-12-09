@@ -214,6 +214,8 @@ const ui = {
   notifiedEdges: new Set(),
   connState: "connecting",
   autoTimer: null,
+  liveClockTimer: null,
+  clockOffsetSec: 0,
   toastTimer: null,
   localUrlCopied: false,
   localCopyTimer: null,
@@ -263,14 +265,32 @@ function fmtSlack(val) {
   return `${sign}${val.toFixed(3)}`;
 }
 
+function serverNowSec() {
+  return Date.now() / 1000 + (Number.isFinite(ui.clockOffsetSec) ? ui.clockOffsetSec : 0);
+}
+
 function fmtDuration(sec) {
   if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "—";
   if (sec < 60) return `${sec.toFixed(1)}s`;
-  const m = Math.floor(sec / 60);
-  const s = Math.round(sec % 60);
-  if (m < 60) return `${m}m ${s}s`;
+  const tot = Math.round(sec);
+  const m = Math.floor(tot / 60);
+  const s = tot % 60;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
   const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
+  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function fmtLiveDur(sec, compact = false) {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "—";
+  const tot = Math.max(0, Math.floor(sec));
+  if (tot < 60) return `${tot}s`;
+  const m = Math.floor(tot / 60);
+  const s = tot % 60;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (compact) return `${h}h ${String(rm).padStart(2, "0")}m`;
+  return `${h}h ${String(rm).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
 }
 
 function fmtEtaDur(sec, compact = false) {
@@ -279,10 +299,51 @@ function fmtEtaDur(sec, compact = false) {
   if (tot < 60) return `${tot}s`;
   const m = Math.floor(tot / 60);
   const s = tot % 60;
-  if (m < 60) return compact ? (s ? `${m}m${s}s` : `${m}m`) : `${m}m ${s}s`;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
   const h = Math.floor(m / 60);
   const rm = m % 60;
-  return compact ? (rm ? `${h}h${rm}m` : `${h}h`) : `${h}h ${rm}m`;
+  return compact ? `${h}h ${String(rm).padStart(2, "0")}m` : `${h}h ${String(rm).padStart(2, "0")}m`;
+}
+
+function itemLiveSince(item) {
+  if (!item || statusBucket(item.status) !== "running") return null;
+  if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt) && item.startedAt > 1e9) {
+    return item.startedAt;
+  }
+  if (typeof item.buildElapsedSec === "number" && Number.isFinite(item.buildElapsedSec) && item.buildElapsedSec >= 0) {
+    return serverNowSec() - item.buildElapsedSec;
+  }
+  return null;
+}
+
+function renderLiveTimer(sinceEpoch, fallbackText, { prefix = "", compact = false } = {}) {
+  if (typeof sinceEpoch === "number" && Number.isFinite(sinceEpoch) && sinceEpoch > 0) {
+    const cur = Math.max(0, serverNowSec() - sinceEpoch);
+    const txt = prefix + fmtLiveDur(cur, compact);
+    return `<span class="live-timer mono" data-live-since="${sinceEpoch.toFixed(3)}" data-live-prefix="${escapeHtml(prefix)}" data-live-compact="${compact ? "1" : "0"}">${escapeHtml(txt)}</span>`;
+  }
+  const fb = fallbackText || "—";
+  return `${escapeHtml(prefix + fb)}`;
+}
+
+function tickLiveTimers() {
+  if (document.hidden) return;
+  const nowSec = serverNowSec();
+  for (const el of document.querySelectorAll("[data-live-since]")) {
+    const since = Number(el.dataset.liveSince);
+    if (!Number.isFinite(since) || since <= 0) continue;
+    const prefix = el.dataset.livePrefix || "";
+    const compact = el.dataset.liveCompact === "1";
+    const nextTxt = prefix + fmtLiveDur(Math.max(0, nowSec - since), compact);
+    if (el.textContent !== nextTxt) {
+      el.textContent = nextTxt;
+    }
+  }
+}
+
+function startLiveClock() {
+  if (ui.liveClockTimer) return;
+  ui.liveClockTimer = setInterval(tickLiveTimers, 1000);
 }
 
 function fmtShortDur(sec) {
@@ -1897,6 +1958,10 @@ function renderRail(items) {
         barPct !== null
           ? `<span class="nav-card-eta-track"${eta?.overrun ? ' data-overrun="true"' : ""} aria-hidden="true"><span class="nav-card-eta-fill" data-pct="${Math.max(0, Math.min(100, barPct))}"></span></span>`
           : "";
+      const railSince = isRunning ? itemLiveSince(item.primaryItem || item) : null;
+      const railElapsedHtml = railSince
+        ? renderLiveTimer(railSince, item.elapsedText, { compact: true })
+        : `<span>${escapeHtml(item.elapsedText)}</span>`;
       html.push(`
         <button type="button" class="nav-card" data-uid="${escapeHtml(item.uid)}" data-selected="${selected}"${alertAttr}>
           <div class="nav-card-top">
@@ -1911,7 +1976,7 @@ function renderRail(items) {
             ${clientPill}
             ${countBadge}
             <span class="nav-card-sub">${escapeHtml(subText)}</span>
-            <span>${escapeHtml(item.elapsedText)}</span>
+            ${railElapsedHtml}
           </div>
           ${miniBar}
         </button>
@@ -2195,6 +2260,17 @@ function renderEtaCard(item) {
     typeof eta.elapsed_sec === "number" && Number.isFinite(eta.elapsed_sec)
       ? fmtEtaDur(eta.elapsed_sec)
       : item.elapsedText || "—";
+  const etaLiveSince =
+    isRunning
+      ? typeof eta.started_at === "number" && Number.isFinite(eta.started_at) && eta.started_at > 1e9
+        ? eta.started_at
+        : typeof eta.elapsed_sec === "number" && Number.isFinite(eta.elapsed_sec)
+          ? serverNowSec() - eta.elapsed_sec
+          : itemLiveSince(item)
+      : null;
+  const elapsedNodeHtml = etaLiveSince
+    ? renderLiveTimer(etaLiveSince, elapsedDisp)
+    : escapeHtml(elapsedDisp);
   const hasHistTotal = eta.has_history && typeof eta.hist_total_sec === "number" && Number.isFinite(eta.hist_total_sec);
   const histDisp = hasHistTotal ? fmtEtaDur(eta.hist_total_sec) : "";
   const curStep = etaCurrentStepNumber(eta);
@@ -2203,7 +2279,7 @@ function renderEtaCard(item) {
   let rightHtml = "";
   if (isRunning) {
     if (eta.has_history && eta.overrun) {
-      rightHtml = `<span class="eta-badge" data-tone="warn">超出历史基准 +${escapeHtml(fmtEtaDur(eta.overrun_sec || 0))}</span><span>已用 ${escapeHtml(elapsedDisp)}${histDisp ? ` / 参考 ~${escapeHtml(histDisp)}` : ""}</span>`;
+      rightHtml = `<span class="eta-badge" data-tone="warn">超出历史基准 +${escapeHtml(fmtEtaDur(eta.overrun_sec || 0))}</span><span>已用 ${elapsedNodeHtml}${histDisp ? ` / 参考 ~${escapeHtml(histDisp)}` : ""}</span>`;
     } else if (eta.has_history) {
       const pctBadge =
         typeof eta.estimated_pct === "number"
@@ -2211,9 +2287,9 @@ function renderEtaCard(item) {
           : totalSteps > 0
             ? `<span class="eta-badge">阶段 ${curStep}/${totalSteps}</span>`
             : "";
-      rightHtml = `<span>已用 ${escapeHtml(elapsedDisp)}${histDisp ? ` / 参考 ~${escapeHtml(histDisp)}` : ""}</span>${pctBadge}`;
+      rightHtml = `<span>已用 ${elapsedNodeHtml}${histDisp ? ` / 参考 ~${escapeHtml(histDisp)}` : ""}</span>${pctBadge}`;
     } else {
-      rightHtml = `<span>已用 ${escapeHtml(elapsedDisp)}</span>${totalSteps > 0 ? `<span class="eta-badge">阶段 ${curStep}/${totalSteps}</span>` : ""}`;
+      rightHtml = `<span>已用 ${elapsedNodeHtml}</span>${totalSteps > 0 ? `<span class="eta-badge">阶段 ${curStep}/${totalSteps}</span>` : ""}`;
     }
   } else if (isFailed) {
     rightHtml = `<span class="eta-badge" data-tone="fail">阶段中止</span><span>已用 ${escapeHtml(elapsedDisp)}${histDisp ? ` / 参考 ~${escapeHtml(histDisp)}` : ""}</span>`;
@@ -2367,7 +2443,23 @@ function renderPipelineSection(item) {
         const st = s.state || "pending";
         const ic = st === "done" ? "✓" : st === "active" ? "●" : st === "failed" ? "✕" : "○";
         const dur = typeof s.sec === "number" ? fmtEtaDur(s.sec, true) : "";
-        return `<span class="pipe-chip" data-state="${escapeHtml(st)}"><span class="pipe-chip-ic">${ic}</span><span>${escapeHtml(s.label)}</span>${dur ? `<span class="mono">${escapeHtml(dur)}</span>` : ""}</span>`;
+        let durHtml = "";
+        if (st === "active" && isRunning) {
+          const stepSince =
+            typeof s.started_at === "number" && Number.isFinite(s.started_at) && s.started_at > 1e9
+              ? s.started_at
+              : typeof s.sec === "number" && Number.isFinite(s.sec)
+                ? serverNowSec() - s.sec
+                : null;
+          durHtml = stepSince
+            ? renderLiveTimer(stepSince, dur, { compact: true })
+            : dur
+              ? `<span class="mono">${escapeHtml(dur)}</span>`
+              : "";
+        } else if (dur) {
+          durHtml = `<span class="mono">${escapeHtml(dur)}</span>`;
+        }
+        return `<span class="pipe-chip" data-state="${escapeHtml(st)}"><span class="pipe-chip-ic">${ic}</span><span>${escapeHtml(s.label)}</span>${durHtml}</span>`;
       })
       .join("");
     subBoxHtml = `
@@ -2444,11 +2536,24 @@ function renderPipelineSection(item) {
       .map((r) => {
         const st = r.state || "not_run";
         const elTxt = typeof r.elapsed_sec === "number" ? fmtEtaDur(r.elapsed_sec, true) : "—";
+        let elCell = escapeHtml(elTxt);
+        if (st === "active" && isRunning) {
+          const runSince =
+            typeof r.started_at === "number" && Number.isFinite(r.started_at) && r.started_at > 1e9
+              ? r.started_at
+              : typeof r.elapsed_sec === "number" && Number.isFinite(r.elapsed_sec)
+                ? serverNowSec() - r.elapsed_sec
+                : null;
+          if (runSince) {
+            elCell = renderLiveTimer(runSince, elTxt, { compact: true });
+          }
+        }
         const diagTxt = r.errors || r.cw ? `${r.errors || 0}E / ${r.cw || 0}CW` : "—";
         const logBtn = r.log_path
           ? `<button type="button" class="ug-link-btn" data-open-log="${escapeHtml(r.log_path)}">日志</button>`
           : "—";
-        return `<tr><td class="mono">${escapeHtml(r.name)}</td><td><span class="status-badge" data-status="${runStatusMap[st] || "unknown"}">${escapeHtml(runStateLabels[st] || st)}</span></td><td class="mono">${escapeHtml(r.phase || "—")}</td><td class="mono">${escapeHtml(elTxt)}</td><td class="mono">${escapeHtml(diagTxt)}</td><td>${logBtn}</td></tr>`;
+        const activeRowAttr = st === "active" ? ' data-active="true"' : "";
+        return `<tr${activeRowAttr}><td class="mono" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</td><td class="center"><span class="status-badge" data-status="${runStatusMap[st] || "unknown"}">${escapeHtml(runStateLabels[st] || st)}</span></td><td class="mono" title="${escapeHtml(r.phase || "")}">${escapeHtml(r.phase || "—")}</td><td class="mono num">${elCell}</td><td class="mono num">${escapeHtml(diagTxt)}</td><td class="center">${logBtn}</td></tr>`;
       })
       .join("");
     const openAttr =
@@ -2467,7 +2572,7 @@ function renderPipelineSection(item) {
               <col class="col-run" /><col class="col-st" /><col class="col-step" />
               <col class="col-el" /><col class="col-diag" /><col class="col-log" />
             </colgroup>
-            <thead><tr><th>Run</th><th>状态</th><th>当前步骤</th><th>耗时</th><th>诊断</th><th>日志</th></tr></thead>
+            <thead><tr><th>Run</th><th class="center">状态</th><th>当前步骤</th><th class="num">耗时</th><th class="num">诊断</th><th class="center">日志</th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
         </div>
@@ -2483,6 +2588,10 @@ function renderPipelineSection(item) {
     typeof item.eta?.remaining_max_sec === "number"
       ? `预计剩余 ${fmtRange(item.eta.remaining_min_sec, item.eta.remaining_max_sec)}`
       : "";
+  const pipeLiveSince = isRunning ? itemLiveSince(item) : null;
+  const pipeElapsedHtml = pipeLiveSince
+    ? renderLiveTimer(pipeLiveSince, item.buildElapsedText || item.elapsedText || "—", { prefix: "耗时 " })
+    : `<span>耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>`;
 
   return `
     <div>
@@ -2500,7 +2609,7 @@ function renderPipelineSection(item) {
             <div class="pipe-head-right mono">
               ${pctBadge}
               ${etaRemTxt ? `<span class="eta-badge">${escapeHtml(etaRemTxt)}</span>` : ""}
-              <span>耗时 ${escapeHtml(item.buildElapsedText || item.elapsedText || "—")}</span>
+              ${pipeElapsedHtml}
             </div>
           </div>
           ${stepperHtml}
@@ -2526,6 +2635,8 @@ function renderLiveAgentCard(item) {
   const subPhase = pipe.active_subphase || "";
   const curFull = subPhase && !curStage.includes(subPhase) ? `${curStage} · ${subPhase}` : curStage;
   const elTxt = item.buildElapsedText || item.elapsedText || "—";
+  const liveSince = itemLiveSince(item);
+  const liveElHtml = liveSince ? renderLiveTimer(liveSince, elTxt) : escapeHtml(elTxt);
   const pctNum =
     typeof pipe.progress_pct === "number"
       ? Math.max(2, Math.min(99, Math.round(pipe.progress_pct)))
@@ -2533,22 +2644,50 @@ function renderLiveAgentCard(item) {
         ? Math.max(2, Math.min(99, Math.round(eta.estimated_pct)))
         : null;
   let timeColLabel = "本次耗时 / 总进度";
-  let rightVal = pctNum !== null ? `${elTxt} · 约 ${pctNum}%` : elTxt;
+  let rightSuffix = pctNum !== null ? ` · 约 ${pctNum}%` : "";
   let rightTitle = "首次运行暂无历史基准，完结后将自动记录阶段耗时";
   if (eta.has_history && !eta.overrun && typeof eta.remaining_min_sec === "number" && typeof eta.remaining_max_sec === "number") {
     timeColLabel = "本次耗时 / 预计剩余";
-    rightVal = `${elTxt} · 剩约 ${fmtRange(eta.remaining_min_sec, eta.remaining_max_sec)}`;
+    rightSuffix = ` · 剩约 ${fmtRange(eta.remaining_min_sec, eta.remaining_max_sec)}`;
     rightTitle = `基于历史样本估算（当前进度 ~${pctNum ?? "?"}%）`;
   } else if (eta.has_history && eta.overrun) {
     timeColLabel = "本次耗时 / 超出基准";
-    rightVal = `${elTxt} · +${fmtEtaDur(eta.overrun_sec || 0)}`;
+    rightSuffix = ` · +${fmtEtaDur(eta.overrun_sec || 0)}`;
     rightTitle = "已超出历史参考耗时，Vivado 仍在推进中";
   }
 
-  const tailLines = (item.logTail || []).slice(-4);
-  const tailHtml = tailLines.length
-    ? `<div class="live-tail-box mono">${tailLines.map((l) => `<div class="live-tail-ln" title="${escapeHtml(l.text || "")}">${escapeHtml(l.text || "")}</div>`).join("")}</div>`
-    : `<div class="live-tail-box mono"><div class="live-tail-ln muted">等待 Vivado 最新日志输出…</div></div>`;
+  const pipeTail = normalizeLogLines(pipe.live_log_tail);
+  const rawTail = pipeTail.length ? pipeTail : item.logTail || [];
+  const tailLines = rawTail
+    .filter((l) => String(l?.text || "").trim().length > 0)
+    .slice(-4);
+  const logSource =
+    (pipeTail.length && pipe.live_log_source) ||
+    (item.logPath ? basename(item.logPath) : "vivado.log");
+  const activeRunLog =
+    (Array.isArray(pipe.sub_runs)
+      ? pipe.sub_runs.find((r) => r.state === "active" && r.log_path)?.log_path
+      : "") || item.logPath || "";
+  const tailHeadHtml = `
+    <div class="live-tail-head">
+      <span class="live-tail-src">实时输出 · ${escapeHtml(logSource)}</span>
+      ${activeRunLog ? `<button type="button" class="ug-link-btn" data-open-log="${escapeHtml(activeRunLog)}">展开日志</button>` : ""}
+    </div>`;
+  let tailBodyHtml = "";
+  if (tailLines.length) {
+    tailBodyHtml = tailLines
+      .map(
+        (l) =>
+          `<div class="live-tail-ln" title="${escapeHtml(l.text || "")}">${escapeHtml(l.text || "")}</div>`
+      )
+      .join("");
+  } else if (pipe.detail || item.currentPhase) {
+    const phaseFallback = pipe.detail || item.currentPhase;
+    tailBodyHtml = `<div class="live-tail-ln" title="${escapeHtml(phaseFallback)}">${escapeHtml(phaseFallback)}</div>`;
+  } else {
+    tailBodyHtml = `<div class="live-tail-ln muted">Vivado 进程已启动，正在初始化运行环境…</div>`;
+  }
+  const tailHtml = `<div class="live-tail-box mono">${tailHeadHtml}<div class="live-tail-lines">${tailBodyHtml}</div></div>`;
   const progBarHtml =
     pctNum !== null
       ? `<div class="live-prog-track" title="总进度 ~${pctNum}%"><div class="live-prog-fill" data-pct="${pctNum}"></div></div>`
@@ -2577,7 +2716,7 @@ function renderLiveAgentCard(item) {
       <div class="live-agent-grid">
         <div class="live-kv"><span class="live-k">本次任务目标</span><span class="live-v" title="${escapeHtml(plan)}">${escapeHtml(plan)}</span></div>
         <div class="live-kv"><span class="live-k">当前编译阶段</span><span class="live-v" title="${escapeHtml(curFull)}">${escapeHtml(curFull)}</span></div>
-        <div class="live-kv"><span class="live-k">${escapeHtml(timeColLabel)}</span><span class="live-v mono" title="${escapeHtml(rightTitle)}">${escapeHtml(rightVal)}</span></div>
+        <div class="live-kv live-kv-right"><span class="live-k">${escapeHtml(timeColLabel)}</span><span class="live-v mono" title="${escapeHtml(rightTitle)}">${liveElHtml}${escapeHtml(rightSuffix)}</span></div>
       </div>
       ${progBarHtml}
       ${tailHtml}
@@ -2714,7 +2853,12 @@ function renderNameplate(item) {
     );
   }
   if (item.top) chips.push(`<span class="np-pill mono">顶层 ${escapeHtml(item.top)}</span>`);
-  if (item.buildElapsedText && item.buildElapsedText !== "—") {
+  const npLiveSince = itemLiveSince(item);
+  if (npLiveSince) {
+    chips.push(
+      `<span class="np-pill mono">${renderLiveTimer(npLiveSince, item.buildElapsedText, { prefix: "耗时 " })}</span>`
+    );
+  } else if (item.buildElapsedText && item.buildElapsedText !== "—") {
     chips.push(`<span class="np-pill mono">耗时 ${escapeHtml(item.buildElapsedText)}</span>`);
   }
   const liveGui = item._projectGroup?.liveSession;
@@ -2833,6 +2977,10 @@ function renderProjectHistorySection(item) {
                 : "warn"
               : "ok";
       const clientBadge = b.clientSource ? renderClientPill(b.clientSource) : "";
+      const bSince = itemLiveSince(b);
+      const bDurHtml = bSince
+        ? renderLiveTimer(bSince, b.elapsedText, { compact: true })
+        : escapeHtml(b.elapsedText);
       return `
         <button type="button" class="act-row" data-select-run="${escapeHtml(b.uid)}" data-active="${active}" title="${escapeHtml(`${b.scriptLabel} · 原计划：${planText} · 点击切换查看该次执行详情`)}">
           <span class="led ${led}"></span>
@@ -2841,7 +2989,7 @@ function renderProjectHistorySection(item) {
           <span class="mono act-script">${escapeHtml(b.scriptLabel || "script.tcl")}</span>
           <span class="act-plan">${escapeHtml(goalSuffix)}</span>
           <span class="act-res mono" data-tone="${resTone}">${escapeHtml(resultText)}</span>
-          <span class="muted mono act-dur">${escapeHtml(b.elapsedText)}</span>
+          <span class="muted mono act-dur">${bDurHtml}</span>
         </button>`;
     })
     .join("");
@@ -4572,6 +4720,9 @@ function renderAll() {
 
 function applyIncomingState(payload) {
   if (!payload || typeof payload !== "object") return;
+  if (typeof payload.server_time === "number" && Number.isFinite(payload.server_time)) {
+    ui.clockOffsetSec = payload.server_time - Date.now() / 1000;
+  }
   ui.state = payload;
   const seq = typeof payload.selection_seq === "number" ? payload.selection_seq : null;
   const shouldApplySelection = seq === null || seq !== ui.lastSelectionSeq;
@@ -4602,7 +4753,7 @@ function applyIncomingState(payload) {
   }
   if (ui.pendingUrlJobId) {
     const targetRunUid = `job:${ui.pendingUrlJobId}`;
-    const cards = buildNavCards(buildItems(ui.state), ui.state);
+    const cards = buildWorkbenchCards(buildItems(ui.state), ui.state);
     const matchCard = cards.find(
       (c) => c.uid === targetRunUid || (Array.isArray(c.members) && c.members.some((m) => m.uid === targetRunUid))
     );
@@ -4617,6 +4768,7 @@ function applyIncomingState(payload) {
   }
   setConnState("ready", "已同步", fmtTime(payload.server_time));
   renderAll();
+  tickLiveTimers();
   processAutoNotify(buildItems(ui.state));
 }
 
@@ -5421,8 +5573,11 @@ document.addEventListener("visibilitychange", () => {
       clearTimeout(ui.autoTimer);
       ui.autoTimer = null;
     }
-  } else if (ui.autoRefresh) {
-    void refreshState({ silent: true }).then(() => scheduleAutoRefresh());
+  } else {
+    tickLiveTimers();
+    if (ui.autoRefresh) {
+      void refreshState({ silent: true }).then(() => scheduleAutoRefresh());
+    }
   }
 });
 
@@ -5619,6 +5774,7 @@ async function init() {
   applyTheme("macos", { manual: false });
   syncAutoNotifyControl();
   bindEvents();
+  startLiveClock();
 
   const isEmbedded = (() => {
     try {

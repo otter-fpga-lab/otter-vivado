@@ -776,18 +776,32 @@ def _shrink_payload(
         return trimmed
 
     for bucket_key in ("batch_jobs", "inspected_targets", "remote_runs"):
-        items = trimmed.get(bucket_key) or []
-        trimmed[bucket_key] = items[:12]
+        items = list(trimmed.get(bucket_key) or [])
+        running_items = [
+            it
+            for it in items
+            if isinstance(it, dict) and str(it.get("status") or "").lower() in {"running", "queued"}
+        ]
+        other_items = [
+            it
+            for it in items
+            if not (
+                isinstance(it, dict)
+                and str(it.get("status") or "").lower() in {"running", "queued"}
+            )
+        ]
+        trimmed[bucket_key] = (running_items + other_items)[:12]
         for item in trimmed[bucket_key]:
             if isinstance(item, dict):
-                item["log_tail"] = []
+                is_run = str(item.get("status") or "").lower() in {"running", "queued"}
+                item["log_tail"] = (item.get("log_tail") or [])[-6:] if is_run else []
                 if "phases" in item:
-                    item["phases"] = []
+                    item["phases"] = (item.get("phases") or [])[-6:] if is_run else []
                 item.pop("forensics", None)
                 item["reports"] = (item.get("reports") or [])[:20]
                 pipe = item.get("pipeline")
                 if isinstance(pipe, dict) and isinstance(pipe.get("sub_runs"), list):
-                    pipe["sub_runs"] = pipe["sub_runs"][:4]
+                    pipe["sub_runs"] = pipe["sub_runs"][: (8 if is_run else 4)]
                 diag = item.get("diagnostics") or {}
                 if "all_issues" in diag:
                     diag["all_issues"] = (diag.get("all_issues") or [])[:8]
