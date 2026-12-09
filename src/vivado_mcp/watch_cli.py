@@ -14,12 +14,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 
 from vivado_mcp.vivado.tcl_utils import validate_identifier
 from vivado_mcp.watch_engine import WATCH_UNTIL_CHOICES, watch_target_async
+
+_NON_TTY_HEARTBEAT_SEC = 60.0
+_RE_VOLATILE_HB_PART = re.compile(
+    r"^(?:已用\s+\d+(?:m\d+s|s)|RAM\s+\d+(?:\.\d+)?%)$"
+)
 
 
 class _WatchArgumentParser(argparse.ArgumentParser):
@@ -94,7 +101,7 @@ def format_terminal_progress_bar(
     message: str,
     *,
     prefix: str = "Vivado",
-    width: int = 20,
+    width: int = 12,
     encoding: str | None = None,
 ) -> str:
     """构造单行终端进度条（自动按终端编码选择 Unicode/ASCII 块，不抛编码异常）。"""
@@ -108,9 +115,20 @@ def format_terminal_progress_bar(
         bar = (fill_ch * filled) + (empty_ch * (width - filled))
         pct_str = f"{int(round(clamped)):3d}%"
     else:
-        bar = (fill_ch * 4) + (empty_ch * max(0, width - 4))
+        bar = (fill_ch * 3) + (empty_ch * max(0, width - 3))
         pct_str = " ... "
     return f"[{prefix} {bar} {pct_str}] {message}"
+
+
+def _progress_change_signature(pct: float | None, msg: str) -> str:
+    """Return stable phase/metric signature ignoring volatile elapsed/RAM counters."""
+    pct_tok = str(int(round(pct))) if isinstance(pct, (int, float)) else "-"
+    stable_parts = [
+        p.strip()
+        for p in str(msg or "").split("|")
+        if p.strip() and not _RE_VOLATILE_HB_PART.match(p.strip())
+    ]
+    return f"{pct_tok}|{'|'.join(stable_parts)}"
 
 
 def _parse_auto_or_int(raw: str, *, flag: str, allow_zero: bool) -> int | str:
@@ -153,22 +171,54 @@ async def run_watch_cli_async(
         if poll_val < 0:
             raise ValueError(f"--poll-seconds 不能为负数（收到 {poll_val}）")
         quiet = bool(getattr(args, "quiet", False))
+        is_tty = bool(getattr(sys.stderr, "isatty", lambda: False)())
         progress_lines_emitted = 0
+        last_sig = ""
+        last_emit_ts = 0.0
+        last_tty_len = 0
+
+        def _write_stderr_line(text: str, *, overwrite: bool = False) -> None:
+            nonlocal last_tty_len
+            out_text = text
+            if overwrite:
+                pad = max(0, last_tty_len - len(out_text))
+                end = ""
+                prefix_cr = "\r"
+                last_tty_len = len(out_text)
+                payload = f"{prefix_cr}{out_text}{' ' * pad}"
+            else:
+                prefix_cr = "\r" if (is_tty and last_tty_len > 0) else ""
+                pad = max(0, last_tty_len - len(out_text)) if prefix_cr else 0
+                end = "\n"
+                last_tty_len = 0
+                payload = f"{prefix_cr}{out_text}{' ' * pad}"
+            try:
+                print(payload, end=end, file=sys.stderr, flush=True)
+            except UnicodeEncodeError:
+                ascii_payload = payload.encode("ascii", errors="replace").decode("ascii")
+                print(ascii_payload, end=end, file=sys.stderr, flush=True)
 
         def _on_cli_progress(pct: float | None, msg: str) -> None:
-            nonlocal progress_lines_emitted
+            nonlocal progress_lines_emitted, last_sig, last_emit_ts, last_tty_len
             if quiet:
                 return
+            now = time.monotonic()
+            sig = _progress_change_signature(pct, msg)
+            changed = (progress_lines_emitted == 0) or (sig != last_sig)
+            if not changed and not is_tty and (now - last_emit_ts) < _NON_TTY_HEARTBEAT_SEC:
+                return
             line = format_terminal_progress_bar(pct, msg, prefix="Vivado")
-            try:
-                print(line, file=sys.stderr, flush=True)
-            except UnicodeEncodeError:
-                print(
-                    format_terminal_progress_bar(pct, msg, prefix="Vivado", encoding="ascii"),
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if is_tty:
+                # Commit a newline when phase advances; overwrite in-place on heartbeats
+                if progress_lines_emitted > 0 and changed and last_tty_len > 0:
+                    print("", file=sys.stderr, flush=True)
+                    last_tty_len = 0
+                _write_stderr_line(line, overwrite=True)
+            else:
+                _write_stderr_line(line, overwrite=False)
             progress_lines_emitted += 1
+            last_sig = sig
+            last_emit_ts = now
 
         result = await watch_target_async(
             job_id=args.job if has_job else None,
@@ -202,11 +252,7 @@ async def run_watch_cli_async(
                     f"[Vivado ! {result.event.upper()}] "
                     f"{result.phase or result.hint or '异常退出'} | 观察耗时 {el_fmt}"
                 )
-            try:
-                print(final_line, file=sys.stderr, flush=True)
-            except UnicodeEncodeError:
-                ascii_line = final_line.encode("ascii", errors="replace").decode("ascii")
-                print(ascii_line, file=sys.stderr, flush=True)
+            _write_stderr_line(final_line, overwrite=False)
     except (ValueError, FileNotFoundError, OSError) as exc:
         if getattr(args, "pretty", False):
             print(f"[ERROR] {exc}", file=sys.stderr)

@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ENV_DESKTOP_SHELL = "OTTER_CONSOLE_DESKTOP_SHELL"
 DEFAULT_WINDOW_TITLE = "Vivado 控制台 · Otter Vivado"
+APP_USER_MODEL_ID = "Otter.Vivado.Console"
 
 THEME_CHROME: dict[str, dict[str, Any]] = {
     "macos": {"bg": "#1E1E20", "dark_mode": 1, "border_colorref": 0x00343438},
@@ -44,6 +45,16 @@ _VK_LBUTTON = 0x01
 _ERROR_ALREADY_EXISTS = 183
 _SW_RESTORE = 9
 _SW_SHOW = 5
+_WM_SETICON = 0x0080
+_ICON_SMALL = 0
+_ICON_BIG = 1
+_ICON_SMALL2 = 2
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_SM_CXICON = 11
+_SM_CYICON = 12
+_SM_CXSMICON = 49
+_SM_CYSMICON = 50
 
 
 class _POINT(ctypes.Structure):
@@ -140,6 +151,88 @@ def _dwm_set_attr(hwnd: int, attr: int, value: int) -> None:
         pass
 
 
+def _set_process_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> bool:
+    """Assign a dedicated Windows taskbar AppUserModelID so the window never groups under Python."""
+    if os.name != "nt" or not app_id:
+        return False
+    try:
+        fn = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        fn.argtypes = [wintypes.LPCWSTR]
+        fn.restype = ctypes.c_long
+        return int(fn(app_id)) == 0
+    except Exception:
+        return False
+
+
+def _apply_win32_window_icons(hwnd: int, icon_path: Path | None) -> list[int]:
+    """Load DPI-aware small/big HICON handles from ``icon_path`` and apply via WM_SETICON."""
+    if not hwnd or os.name != "nt" or icon_path is None or not icon_path.is_file():
+        return []
+    handles: list[int] = []
+    try:
+        user32 = ctypes.windll.user32
+        get_metrics = user32.GetSystemMetrics
+        get_metrics.argtypes = [ctypes.c_int]
+        get_metrics.restype = ctypes.c_int
+
+        load_image = user32.LoadImageW
+        load_image.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        load_image.restype = wintypes.HANDLE
+
+        send_msg = user32.SendMessageW
+        send_msg.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        send_msg.restype = ctypes.c_ssize_t
+
+        sm_cx = max(16, int(get_metrics(_SM_CXSMICON) or 16))
+        sm_cy = max(16, int(get_metrics(_SM_CYSMICON) or 16))
+        big_cx = max(32, int(get_metrics(_SM_CXICON) or 32))
+        big_cy = max(32, int(get_metrics(_SM_CYICON) or 32))
+
+        ico_str = str(icon_path)
+        h_small = int(
+            load_image(None, ico_str, _IMAGE_ICON, sm_cx, sm_cy, _LR_LOADFROMFILE) or 0
+        )
+        h_big = int(
+            load_image(None, ico_str, _IMAGE_ICON, big_cx, big_cy, _LR_LOADFROMFILE) or 0
+        )
+        if h_small:
+            send_msg(wintypes.HWND(hwnd), _WM_SETICON, _ICON_SMALL, h_small)
+            send_msg(wintypes.HWND(hwnd), _WM_SETICON, _ICON_SMALL2, h_small)
+            handles.append(h_small)
+        if h_big:
+            send_msg(wintypes.HWND(hwnd), _WM_SETICON, _ICON_BIG, h_big)
+            handles.append(h_big)
+    except Exception:
+        pass
+    return handles
+
+
+def _destroy_win32_icons(handles: list[int]) -> None:
+    if os.name != "nt" or not handles:
+        return
+    try:
+        destroy = ctypes.windll.user32.DestroyIcon
+        destroy.argtypes = [wintypes.HANDLE]
+        destroy.restype = wintypes.BOOL
+        for h in handles:
+            if h:
+                destroy(wintypes.HANDLE(h))
+    except Exception:
+        pass
+
+
 def _set_window_chrome_styles(hwnd: int, theme: str, *, maximized: bool = False) -> None:
     if not hwnd or os.name != "nt":
         return
@@ -164,10 +257,18 @@ class DesktopWindowApi:
     introspection never walks into WinForms / .NET object graphs.
     """
 
-    def __init__(self, state_dir: Path, initial_theme: str = "macos"):
+    def __init__(
+        self,
+        state_dir: Path,
+        initial_theme: str = "macos",
+        icon_path: Path | None = None,
+    ):
         self._window = None
         self._state_dir = state_dir
         self._theme = initial_theme if initial_theme in THEME_CHROME else "macos"
+        self._icon_path = icon_path
+        self._net_icon = None
+        self._hicons: list[int] = []
         self._maximized = False
         self._normal_bounds = None
         self._resizing = False
@@ -197,11 +298,53 @@ class DesktopWindowApi:
             return form.Invoke(Func[Object](fn))
         return fn()
 
+    def _apply_window_icon_on_ui(self, form: Any, hwnd: int) -> None:
+        """Apply bespoke .ico to both WinForms Form.Icon and Win32 WM_SETICON (taskbar/Alt-Tab)."""
+        ico = self._icon_path
+        if ico is None or not ico.is_file():
+            return
+        try:
+            from System.Drawing import Icon
+
+            prev_net = self._net_icon
+            new_net = Icon(str(ico))
+            form.ShowIcon = True
+            form.Icon = new_net
+            self._net_icon = new_net
+            if prev_net is not None:
+                try:
+                    prev_net.Dispose()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        if hwnd:
+            new_hicons = _apply_win32_window_icons(hwnd, ico)
+            if new_hicons:
+                old_hicons = self._hicons
+                self._hicons = new_hicons
+                _destroy_win32_icons(old_hicons)
+
+    def _cleanup_icons(self) -> None:
+        old_hicons = self._hicons
+        self._hicons = []
+        _destroy_win32_icons(old_hicons)
+        prev_net = self._net_icon
+        self._net_icon = None
+        if prev_net is not None:
+            try:
+                prev_net.Dispose()
+            except Exception:
+                pass
+
     def _apply_chrome(self) -> None:
         def _do() -> bool:
+            form = self._form()
             hwnd = self._hwnd()
             if hwnd:
                 _set_window_chrome_styles(hwnd, self._theme, maximized=self._maximized)
+            if form is not None:
+                self._apply_window_icon_on_ui(form, hwnd)
             return True
 
         try:
@@ -543,9 +686,11 @@ def run_desktop_window(
     try:
         import webview
 
+        _set_process_app_user_model_id(APP_USER_MODEL_ID)
         theme = _read_saved_theme(state_dir)
         bg_color = THEME_CHROME.get(theme, THEME_CHROME["macos"])["bg"]
-        api = DesktopWindowApi(state_dir, initial_theme=theme)
+        icon_file = _resolve_icon_path()
+        api = DesktopWindowApi(state_dir, initial_theme=theme, icon_path=icon_file)
         desktop_url = _ensure_desktop_query(url)
 
         window = webview.create_window(
@@ -563,6 +708,7 @@ def run_desktop_window(
         )
         api._attach(window)
         window.events.shown += api._apply_chrome
+        window.events.closed += api._cleanup_icons
         window.events.closed += stop_watch.set
 
         nav_file = state_dir / "pending_nav.txt"
@@ -600,7 +746,6 @@ def run_desktop_window(
             "private_mode": False,
             "storage_path": str(profile_dir),
         }
-        icon_file = _resolve_icon_path()
         if icon_file is not None:
             start_kwargs["icon"] = str(icon_file)
         webview.start(**start_kwargs)

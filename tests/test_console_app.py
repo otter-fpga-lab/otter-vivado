@@ -1465,7 +1465,10 @@ def test_open_console_app_window_chromium_and_fallback(monkeypatch, tmp_path):
         console_http.open_console_app_window("https://example.com/", allow_in_tests=True)
 
     # 5. Desktop shell API & query contract (all DesktopWindowApi instance attrs start with '_')
-    api = desktop_window.DesktopWindowApi(tmp_path)
+    ico_path = desktop_window._resolve_icon_path()
+    assert ico_path is not None and ico_path.is_file()
+    assert desktop_window.APP_USER_MODEL_ID == "Otter.Vivado.Console"
+    api = desktop_window.DesktopWindowApi(tmp_path, icon_path=ico_path)
     assert all(k.startswith("_") for k in api.__dict__)
     assert "desktop=1" in desktop_window._ensure_desktop_query("http://127.0.0.1:18765/?job=x")
 

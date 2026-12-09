@@ -324,7 +324,7 @@ class HierarchicalUtilizationReport:
     has_uram: bool = False
     parse_error: str = ""
 
-    def to_dict(self, *, max_rows: int = 400) -> dict:
+    def to_dict(self, *, max_rows: int = 1200) -> dict:
         root = self.rows[0] if self.rows else None
         tot_lut = root.total_luts if root else 0
         tot_ff = root.ffs if root else 0
@@ -337,7 +337,11 @@ class HierarchicalUtilizationReport:
                 return 0.0
             return round((val / denom) * 100.0, 2)
 
-        capped = self.rows[: max(1, int(max_rows))]
+        limit = max(1, int(max_rows))
+        if len(self.rows) <= limit:
+            capped = self.rows
+        else:
+            capped = _select_important_hier_rows(self.rows, limit)
         out_rows = [
             {
                 "instance": r.instance,
@@ -358,6 +362,7 @@ class HierarchicalUtilizationReport:
                 "lut_pct": _pct(r.total_luts, tot_lut),
                 "ff_pct": _pct(r.ffs, tot_ff),
                 "bram_pct": _pct(r.bram_tiles, tot_bram),
+                "uram_pct": _pct(r.uram, tot_uram),
                 "dsp_pct": _pct(r.dsp, tot_dsp),
             }
             for r in capped
@@ -368,6 +373,7 @@ class HierarchicalUtilizationReport:
             "design_state": self.design_state,
             "has_uram": self.has_uram,
             "total_rows": len(self.rows),
+            "returned_rows": len(out_rows),
             "truncated": len(self.rows) > len(capped),
             "totals": {
                 "lut": tot_lut,
@@ -381,6 +387,95 @@ class HierarchicalUtilizationReport:
             "rows": out_rows,
             "parse_error": self.parse_error,
         }
+
+
+def _hier_row_score(row: HierModuleUsage) -> float:
+    """Weighted resource significance score for prioritizing tree nodes under truncation."""
+    return (
+        float(row.total_luts)
+        + float(row.ffs) * 0.25
+        + float(row.bram_tiles) * 200.0
+        + float(row.uram) * 1000.0
+        + float(row.dsp) * 150.0
+    )
+
+
+def _select_important_hier_rows(
+    rows: list[HierModuleUsage],
+    limit: int,
+) -> list[HierModuleUsage]:
+    """Depth- and importance-aware tree pruning that never drops top-level modules.
+
+    Naive prefix slicing ``rows[:limit]`` fills the budget with deep leaves of the
+    first large subtree (e.g. a Zynq Block Design) and drops every subsequent L1
+    RTL module. This selector:
+      1. Always retains root (depth 0) and ALL depth-1 top-level modules (100% chip coverage).
+      2. Fills depth 2, depth 3, and then deeper nodes in descending resource-weight order,
+         pulling in each kept node's ancestor chain so tree parent links stay intact.
+      3. Re-emits kept rows in their original pre-order sequence.
+    """
+    n = len(rows)
+    if n <= limit:
+        return rows
+
+    parent_of = [-1] * n
+    stack: list[tuple[int, int]] = []
+    for idx, row in enumerate(rows):
+        d = row.depth
+        if row.is_self:
+            for sd, sidx in reversed(stack):
+                if sd < d:
+                    parent_of[idx] = sidx
+                    break
+        else:
+            while stack and stack[-1][0] >= d:
+                stack.pop()
+            if stack:
+                parent_of[idx] = stack[-1][1]
+            stack.append((d, idx))
+
+    selected: set[int] = set()
+
+    def _missing_chain(idx: int) -> list[int]:
+        chain: list[int] = []
+        cur = idx
+        while cur >= 0 and cur not in selected:
+            chain.append(cur)
+            cur = parent_of[cur]
+        return chain
+
+    # Tier 1: Always preserve root and ALL depth-1 modules (even if > limit, never hide L1).
+    for idx, row in enumerate(rows):
+        if row.depth <= 1:
+            selected.update(_missing_chain(idx))
+
+    # Tiers 2 & 3: Prioritize shallower levels (depth 2, then depth 3) by resource impact,
+    # then fill remaining slots with highest-impact deeper hotspots.
+    buckets: list[list[int]] = [[], [], []]
+    for idx, row in enumerate(rows):
+        if idx in selected:
+            continue
+        if row.depth == 2:
+            buckets[0].append(idx)
+        elif row.depth == 3:
+            buckets[1].append(idx)
+        else:
+            buckets[2].append(idx)
+
+    for bucket in buckets:
+        if len(selected) >= limit:
+            break
+        bucket.sort(key=lambda i: (_hier_row_score(rows[i]), -i), reverse=True)
+        for idx in bucket:
+            if idx in selected:
+                continue
+            chain = _missing_chain(idx)
+            if len(selected) + len(chain) <= limit:
+                selected.update(chain)
+                if len(selected) >= limit:
+                    break
+
+    return [rows[i] for i in sorted(selected)]
 
 
 _RE_HIER_HDR_ROW = re.compile(r"^\|\s*Instance\s*\|\s*Module\s*\|", re.MULTILINE)

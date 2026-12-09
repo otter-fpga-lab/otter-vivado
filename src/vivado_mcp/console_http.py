@@ -301,7 +301,9 @@ def spawn_standalone_console_hub(
     cmd = [py_exe, "-B", "-m", "vivado_mcp", "console", "--no-browser", "--port", str(port)]
     if wait_port:
         cmd.append("--wait-port")
-    env = dict(os.environ)
+    from vivado_mcp.vivado.child_env import sanitize_vivado_child_env
+
+    env = sanitize_vivado_child_env(os.environ)
     env[ENV_STANDALONE_CONSOLE] = "1"
     clear_inherited_proxy_env(env)
     kwargs: dict[str, Any] = {

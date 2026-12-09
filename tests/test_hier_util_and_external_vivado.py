@@ -285,3 +285,182 @@ class TestConsoleHierActions:
         assert ext2["from_cache"] is True
         assert ext1["hier"]["totals"]["dsp"] == 30
         assert json.dumps(ext1, ensure_ascii=False)
+
+    def test_hier_to_dict_preserves_all_l1_modules_after_huge_bd_subtree(self):
+        lines = [
+            "| Design       : XCZU7EV_TOP",
+            "| Device       : xczu7ev-ffvc1156-2-i",
+            "| Design State : Routed",
+            "",
+            "| Instance | Module | Total LUTs | Logic LUTs | LUTRAMs | SRLs | FFs "
+            "| RAMB36 | RAMB18 | URAM | DSP48 Blocks |",
+            "| XCZU7EV_TOP | (top) | 160000 | 145000 | 10000 | 5000 "
+            "| 200000 | 150 | 50 | 54 | 510 |",
+            "|   (XCZU7EV_TOP) | (top) | 360 | 360 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |",
+            "|   BD_wrapper_U0 | BD_wrapper | 47000 | 42000 | 4000 | 1000 "
+            "| 58000 | 80 | 20 | 0 | 3 |",
+            "|     BD_i | BD | 46900 | 41900 | 4000 | 1000 | 57900 | 80 | 20 | 0 | 3 |",
+        ]
+        # 500 deep leaves inside BD_wrapper_U0 that used to exhaust naive rows[:400]
+        for idx in range(500):
+            lines.append(
+                f"|       u_bd_leaf_{idx} | axi_slice | 50 | 50 | 0 | 0 | 60 | 0 | 0 | 0 | 0 |"
+            )
+        # Subsequent top-level RTL modules accounting for ~70% of the chip!
+        lines.append(
+            "|   isp_post_pipeline_U0 | isp_post_pipeline | 77581 | 70000 | 5000 | 2581 "
+            "| 96971 | 35 | 9 | 40 | 435 |"
+        )
+        lines.append(
+            "|     u_c3d | c3d_core | 32000 | 30000 | 1500 | 500 | 40000 | 20 | 4 | 24 | 210 |"
+        )
+        lines.append(
+            "|   isp_pre_pipeline_U0 | isp_pre_pipeline | 8592 | 8000 | 400 | 192 "
+            "| 8795 | 6 | 0 | 8 | 46 |"
+        )
+        for idx in range(10):
+            lines.append(
+                f"|   rtl_mod_{idx}_U0 | rtl_mod_{idx} | {1200 + idx * 100} | {1200 + idx * 100} "
+                "| 0 | 0 | 1000 | 1 | 0 | 0 | 2 |"
+            )
+
+        rep = parse_hierarchical_utilization("\n".join(lines))
+        assert len(rep.rows) > 510
+        d = rep.to_dict(max_rows=180)
+        assert d["truncated"] is True
+        assert d["total_rows"] == len(rep.rows)
+        assert d["returned_rows"] == len(d["rows"]) <= 180
+        l1_names = {r["instance"] for r in d["rows"] if r["depth"] == 1}
+        assert "BD_wrapper_U0" in l1_names
+        assert "isp_post_pipeline_U0" in l1_names
+        assert "isp_pre_pipeline_U0" in l1_names
+        for idx in range(10):
+            assert f"rtl_mod_{idx}_U0" in l1_names
+        # High-impact L2 child under isp_post_pipeline_U0 must also be preserved
+        paths = {r["path"] for r in d["rows"]}
+        assert "XCZU7EV_TOP/isp_post_pipeline_U0/u_c3d" in paths
+
+    def test_inspect_offline_dir_uses_product_version_not_xpr_schema_and_auto_heals(
+        self, tmp_path: Path
+    ):
+        from vivado_mcp.batch_jobs import BatchJobRegistry, inspect_offline_dir
+
+        proj_dir = tmp_path / "PRJ_DEBUG_XC7K325"
+        proj_dir.mkdir()
+        xpr = proj_dir / "PRJ_DEBUG_XC7K325.xpr"
+        xpr.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<!-- Product Version: Vivado v2024.2 (64-bit) -->\n"
+            '<Project Product="Vivado" Version="7" Minor="68" Path="x.xpr">\n'
+            "  <Configuration>\n"
+            '    <Option Name="Part" Val="xc7k325tifbg676-2L"/>\n'
+            "  </Configuration>\n"
+            "</Project>\n",
+            encoding="utf-8",
+        )
+        info = inspect_offline_dir(xpr)
+        assert info["vivado_version"] == "2024.2"
+
+        # Verify persisted stale "7.68" entry in inspected.json auto-heals on list_inspected()
+        jobs_dir = tmp_path / "jobs"
+        jobs_dir.mkdir()
+        stale = dict(info)
+        stale["vivado_version"] = "7.68"
+        (jobs_dir / "inspected.json").write_text(
+            json.dumps([stale], ensure_ascii=False), encoding="utf-8"
+        )
+        mgr = BatchJobRegistry(jobs_dir=jobs_dir)
+        healed = mgr.list_inspected()
+        assert len(healed) == 1
+        assert healed[0]["vivado_version"] == "2024.2"
+        reloaded = json.loads((jobs_dir / "inspected.json").read_text(encoding="utf-8"))
+        assert reloaded[0]["vivado_version"] == "2024.2"
+
+    def test_extract_hier_from_dcp_sanitizes_env_matches_xpr_and_nonempty_error(
+        self, tmp_path: Path, monkeypatch
+    ):
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setenv("ELECTRON_RUN_AS_NODE", "1")
+        proj_dir = tmp_path / "PRJ_K7"
+        impl_dir = proj_dir / "PRJ_K7.runs" / "impl_1"
+        impl_dir.mkdir(parents=True)
+        (proj_dir / "PRJ_K7.xpr").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<!-- Product Version: Vivado v2023.2 (64-bit) -->\n"
+            '<Project Product="Vivado" Version="7" Minor="65"></Project>\n',
+            encoding="utf-8",
+        )
+        dcp = impl_dir / "top_routed.dcp"
+        dcp.write_bytes(b"FAKE-DCP")
+
+        app_ctx = MagicMock()
+        app_ctx.run_monitors.snapshots.return_value = []
+        app_ctx.batch_jobs.allowed_report_roots.return_value = [proj_dir / "PRJ_K7.runs"]
+        app_ctx.batch_jobs.list_jobs.return_value = []
+        app_ctx.batch_jobs.list_inspected.return_value = []
+        app_ctx.shared_registry = None
+
+        captured: dict[str, object] = {}
+
+        def _fail_empty(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return MagicMock(returncode=1, stdout="   \n", stderr="")
+
+        fake_installs = {
+            "installations": [
+                {
+                    "path": "C:/Xilinx/Vivado/2024.2/bin/vivado.bat",
+                    "version_from_path": "2024.2",
+                    "variant": "",
+                },
+                {
+                    "path": "C:/Xilinx/Vivado/2023.2/bin/vivado.bat",
+                    "version_from_path": "2023.2",
+                    "variant": "",
+                },
+            ]
+        }
+        with (
+            patch(
+                "vivado_mcp.tools.console_app_tools.list_vivado_installations",
+                return_value=fake_installs,
+            ),
+            patch("vivado_mcp.tools.console_app_tools.subprocess.run", side_effect=_fail_empty),
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            _extract_hier_from_dcp(app_ctx, str(dcp))
+
+        assert captured["cmd"][0] == "C:/Xilinx/Vivado/2023.2/bin/vivado.bat"
+        env_passed = captured["kwargs"]["env"]
+        assert "ELECTRON_RUN_AS_NODE" not in env_passed
+        if os.name == "nt":
+            assert any(k.upper() == "SYSTEMROOT" for k in env_passed)
+        # Never ends with a blank "(rc=1): "
+        assert "Vivado 未输出任何诊断信息" in str(exc_info.value)
+
+    def test_watch_cli_compact_bar_and_signature_ignores_volatile_elapsed_ram(self):
+        from vivado_mcp.watch_cli import (
+            _progress_change_signature,
+            format_terminal_progress_bar,
+        )
+
+        bar = format_terminal_progress_bar(69.0, "布线 (5/6)", encoding="utf-8")
+        assert len(bar) < 42
+        sig1 = _progress_change_signature(
+            69.0,
+            "布局布线 · 布线 (5/6) | Phase 2.4 Update Timing "
+            "| WNS +0.562ns | 已用 39m37s | RAM 63%",
+        )
+        sig2 = _progress_change_signature(
+            69.0,
+            "布局布线 · 布线 (5/6) | Phase 2.4 Update Timing "
+            "| WNS +0.562ns | 已用 40m17s | RAM 64%",
+        )
+        sig3 = _progress_change_signature(
+            73.0,
+            "布局布线 · 布线 (5/6) | Phase 4 Initial Routing "
+            "| WNS +0.562ns | 已用 41m44s | RAM 63%",
+        )
+        assert sig1 == sig2
+        assert sig1 != sig3

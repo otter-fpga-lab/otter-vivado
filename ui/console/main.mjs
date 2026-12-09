@@ -239,7 +239,7 @@ const ui = {
   hierView: "tree", // "tree" | "flat"
   hierSort: "lut", // "lut" | "ff" | "bram" | "uram" | "dsp"
   hierBasis: "design", // "design" | "chip"
-  hierMaxDepth: 3,
+  hierMaxDepth: 2,
   hierSearch: "",
   hierHideSelf: false,
   hierHotspotOnly: false,
@@ -3518,6 +3518,56 @@ function resolveItemHierInfo(item) {
   return { rptPath, dcp, entry };
 }
 
+function sortHierTreeRows(rows, metricVal) {
+  if (!Array.isArray(rows) || rows.length <= 1) return rows || [];
+  const nodes = rows.map((row, idx) => ({ row, idx, children: [] }));
+  const roots = [];
+  const stack = [];
+  for (const node of nodes) {
+    const d = Number(node.row.depth || 0);
+    if (node.row.is_self) {
+      let parent = null;
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (Number(stack[i].row.depth || 0) < d) {
+          parent = stack[i];
+          break;
+        }
+      }
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+    } else {
+      while (stack.length && Number(stack[stack.length - 1].row.depth || 0) >= d) {
+        stack.pop();
+      }
+      if (stack.length) stack[stack.length - 1].children.push(node);
+      else roots.push(node);
+      stack.push(node);
+    }
+  }
+  const sortChildren = (arr) => {
+    arr.sort((a, b) => {
+      const diff = metricVal(b.row) - metricVal(a.row);
+      if (diff !== 0) return diff;
+      const lutDiff = Number(b.row.lut || 0) - Number(a.row.lut || 0);
+      if (lutDiff !== 0) return lutDiff;
+      return a.idx - b.idx;
+    });
+    for (const n of arr) {
+      if (n.children.length) sortChildren(n.children);
+    }
+  };
+  sortChildren(roots);
+  const out = [];
+  const walk = (arr) => {
+    for (const n of arr) {
+      out.push(n.row);
+      if (n.children.length) walk(n.children);
+    }
+  };
+  walk(roots);
+  return out;
+}
+
 function renderHierUtilSection(item) {
   const { rptPath, dcp, entry } = resolveItemHierInfo(item);
   if (!rptPath && !dcp && !entry) return "";
@@ -3646,10 +3696,20 @@ function renderHierUtilSection(item) {
            </button>`
         );
       });
+      const restCount = Math.max(0, distPool.length - top5.length);
       const restPct = Math.max(0, 100 - coveredPct);
-      if (restPct >= 0.5) {
+      if (restPct >= 0.3 && (restCount > 0 || restPct >= 0.5)) {
+        const restLabel = restCount > 0 ? `其余 ${restCount} 个模块` : "其余";
+        const restChipPct = hasChipAvail ? (restPct / 100) * ((designDenom / chipAvail) * 100) : null;
         segs.push(
-          `<div class="hier-dist-seg" data-slot="other" data-pct="${restPct.toFixed(2)}" title="其余模块合计 ${restPct.toFixed(1)}%"></div>`
+          `<div class="hier-dist-seg" data-slot="other" data-pct="${restPct.toFixed(2)}" title="${escapeHtml(`${restLabel}合计 ${restPct.toFixed(1)}%`)}"></div>`
+        );
+        chips.push(
+          `<span class="hier-dist-chip hier-dist-chip-other" title="${escapeHtml(`${restLabel}合计占本设计 ${restPct.toFixed(1)}%`)}">
+             <span class="hier-dist-dot" data-slot="other"></span>
+             <span class="hier-dist-name">${escapeHtml(restLabel)}</span>
+             <span class="mono hier-dist-val">${restPct.toFixed(1)}%${restChipPct !== null ? `<span class="muted"> (片${restChipPct.toFixed(1)}%)</span>` : ""}</span>
+           </span>`
         );
       }
       distHtml = `
@@ -3663,11 +3723,13 @@ function renderHierUtilSection(item) {
         </div>`;
     }
 
+    const orderedRows = ui.hierView === "tree" ? sortHierTreeRows(rows, metricVal) : rows;
+
     // Precompute which tree nodes have children
     const hasChild = new Set();
-    for (let i = 0; i < rows.length - 1; i += 1) {
-      if (!rows[i].is_self && Number(rows[i + 1].depth || 0) > Number(rows[i].depth || 0)) {
-        hasChild.add(rows[i].path || rows[i].instance);
+    for (let i = 0; i < orderedRows.length - 1; i += 1) {
+      if (!orderedRows[i].is_self && Number(orderedRows[i + 1].depth || 0) > Number(orderedRows[i].depth || 0)) {
+        hasChild.add(orderedRows[i].path || orderedRows[i].instance);
       }
     }
 
@@ -3677,8 +3739,9 @@ function renderHierUtilSection(item) {
       return (metricVal(r) / activeDenom) * 100 >= 1.0;
     };
     let displayRows = [];
+    let matchedCount = 0;
     if (ui.hierView === "flat") {
-      displayRows = rows
+      const flatAll = orderedRows
         .filter((r, idx) => {
           if (idx === 0 && !q) return false;
           if (ui.hierHideSelf && r.is_self) return false;
@@ -3686,11 +3749,13 @@ function renderHierUtilSection(item) {
           if (!q) return true;
           return `${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q);
         })
-        .sort((a, b) => metricVal(b) - metricVal(a) || Number(b.lut || 0) - Number(a.lut || 0))
-        .slice(0, 80);
+        .sort((a, b) => metricVal(b) - metricVal(a) || Number(b.lut || 0) - Number(a.lut || 0));
+      matchedCount = flatAll.length;
+      displayRows = flatAll.slice(0, 120);
     } else {
       let skipDepth = null;
-      for (const r of rows) {
+      const treeAll = [];
+      for (const r of orderedRows) {
         const d = Number(r.depth || 0);
         if (skipDepth !== null) {
           if (d > skipDepth) continue;
@@ -3700,13 +3765,14 @@ function renderHierUtilSection(item) {
         if (!q && d > ui.hierMaxDepth) continue;
         if (!q && !isHotspot(r)) continue;
         if (q && !`${r.instance} ${r.module} ${r.path}`.toLowerCase().includes(q)) continue;
-        displayRows.push(r);
+        treeAll.push(r);
         const pKey = r.path || r.instance;
         if (!q && !r.is_self && ui.hierCollapsed.has(pKey)) {
           skipDepth = d;
         }
       }
-      displayRows = displayRows.slice(0, 140);
+      matchedCount = treeAll.length;
+      displayRows = treeAll.slice(0, 400);
     }
 
     const sortPills = [
@@ -3827,6 +3893,7 @@ function renderHierUtilSection(item) {
           <tbody>${trHtml}</tbody>
         </table>
       </div>
+      ${matchedCount > displayRows.length || h.truncated ? `<div class="hier-table-foot">已按 ${escapeHtml(sortKey.toUpperCase())} 排序展示 ${displayRows.length}${matchedCount > displayRows.length ? ` / ${matchedCount}` : ""} 项${h.truncated ? `（报告共 ${escapeHtml(h.total_rows || rows.length)} 节点，已完整保留所有顶层与热点模块）` : ""}</div>` : ""}
     `;
   }
 

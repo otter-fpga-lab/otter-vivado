@@ -2181,7 +2181,9 @@ def inspect_offline_dir(
         project_name = xpr_path.stem
         top = cfg.top
         part = cfg.part
-        vivado_version = f"{cfg.version}.{cfg.minor}".strip(".") if cfg.version else ""
+        # Use the Vivado release version from header comment (e.g. "2024.2"),
+        # NEVER the XML project schema Version/Minor (e.g. "7.68").
+        vivado_version = (cfg.product_version or "").strip()
         runs_dir = xpr_path.parent / f"{xpr_path.stem}.runs"
         scan_dir = runs_dir if runs_dir.is_dir() else xpr_path.parent
         run_ids = [r.run_id for r in cfg.runs]
@@ -4148,15 +4150,25 @@ class BatchJobRegistry:
             ]
 
         updates: dict[str, tuple[dict[str, Any], tuple[int, int, int] | None]] = {}
-        for target_path, _cached, prev_sig in snapshot:
+        needs_persist = False
+        for target_path, cached, prev_sig in snapshot:
+            cached_ver = str(cached.get("vivado_version") or "").strip()
+            stale_schema_ver = bool(re.fullmatch(r"\d{1,2}\.\d+", cached_ver))
             cur_sig = _dir_report_signature(Path(target_path))
-            if prev_sig is not None and cur_sig is not None and prev_sig == cur_sig:
+            if (
+                not stale_schema_ver
+                and prev_sig is not None
+                and cur_sig is not None
+                and prev_sig == cur_sig
+            ):
                 continue
             try:
                 updated = inspect_offline_dir(
                     target_path, max_cw_items=8, log_tail_lines=40
                 )
                 updates[target_path] = (updated, cur_sig)
+                if stale_schema_ver:
+                    needs_persist = True
             except (OSError, ValueError):
                 pass
 
@@ -4165,6 +4177,9 @@ class BatchJobRegistry:
                 if target_path in self._inspected:
                     self._inspected[target_path] = updated
                     self._inspected_sigs[target_path] = cur_sig
+            if needs_persist:
+                with contextlib.suppress(OSError):
+                    self._persist_inspected()
             ordered = [copy.deepcopy(v) for v in self._inspected.values()]
         ordered.sort(key=lambda item: float(item.get("inspected_at", 0.0)), reverse=True)
         return ordered

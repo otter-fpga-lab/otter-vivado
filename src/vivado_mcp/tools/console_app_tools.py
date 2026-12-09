@@ -27,6 +27,7 @@ from vivado_mcp.analysis.util_parser import (
     is_hierarchical_utilization_text,
     parse_hierarchical_utilization,
 )
+from vivado_mcp.analysis.xpr_parser import parse_xpr
 from vivado_mcp.batch_jobs import (
     _decode_utf8_or_fallback,
     _is_link_or_junction,
@@ -58,25 +59,28 @@ from vivado_mcp.mcp_proxy import (
     request_backend_reload,
     write_worker_proxy_state,
 )
-from vivado_mcp.server import (
+
+CONSOLE_APP_URI = "ui://otter-vivado/console.html"
+BUILD_CARD_URI = "ui://otter-vivado/build-card.html"
+
+from vivado_mcp.server import (  # noqa: E402
     AppContext,
     compute_worker_busy_state,
     get_app_context,
     mcp,
 )
-from vivado_mcp.shared_registry import detect_client_source, is_pid_alive
-from vivado_mcp.system_telemetry import (
+from vivado_mcp.shared_registry import detect_client_source, is_pid_alive  # noqa: E402
+from vivado_mcp.system_telemetry import (  # noqa: E402
     collect_system_telemetry,
     get_host_commit_memory,
     infer_pids_clients,
     kill_eda_process,
 )
-from vivado_mcp.vivado.tcl_utils import to_tcl_path
+from vivado_mcp.vivado.child_env import sanitize_vivado_child_env  # noqa: E402
+from vivado_mcp.vivado.tcl_utils import to_tcl_path  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-CONSOLE_APP_URI = "ui://otter-vivado/console.html"
-BUILD_CARD_URI = "ui://otter-vivado/build-card.html"
 _APP_HTML_ENV = "VIVADO_CONSOLE_APP_HTML"
 _BUILD_CARD_HTML_ENV = "VIVADO_BUILD_CARD_HTML"
 _MAX_STRUCTURED_BYTES = 240 * 1024
@@ -1807,7 +1811,7 @@ def _allowed_folder_roots(app_ctx: AppContext) -> list[Path]:
 def _read_guarded_hier_utilization(
     app_ctx: AppContext,
     report_path: str,
-    max_rows: int = 400,
+    max_rows: int = 1200,
 ) -> dict[str, Any]:
     """白名单校验后有界读取并解析 report_utilization -hierarchical 报告。"""
     if not report_path or not isinstance(report_path, str) or "\x00" in report_path:
@@ -1847,8 +1851,64 @@ def _read_guarded_hier_utilization(
     return {
         "path": str(resolved),
         "name": resolved.name,
-        "hier": rep.to_dict(max_rows=max(20, min(int(max_rows), 800))),
+        "hier": rep.to_dict(max_rows=max(20, min(int(max_rows), 2000))),
     }
+
+
+def _resolve_vivado_for_dcp(dcp: Path) -> str:
+    """Pick the Vivado installation matching the DCP's project .xpr version when possible."""
+    target_ver = ""
+    parent = dcp.parent
+    for _ in range(3):
+        if parent is None or not parent.is_dir():
+            break
+        xprs = sorted(
+            p
+            for p in parent.iterdir()
+            if p.is_file() and not _is_link_or_junction(p) and p.suffix.lower() == ".xpr"
+        )
+        if len(xprs) == 1:
+            with contextlib.suppress(Exception):
+                cfg = parse_xpr(str(xprs[0]))
+                if cfg.product_version:
+                    target_ver = cfg.product_version.strip()
+            break
+        if parent.parent == parent:
+            break
+        parent = parent.parent
+
+    if target_ver:
+        with contextlib.suppress(Exception):
+            installs = list_vivado_installations().get("installations") or []
+            exact_std = [
+                inst
+                for inst in installs
+                if inst.get("version_from_path") == target_ver and not inst.get("variant")
+            ]
+            if exact_std and exact_std[0].get("path"):
+                return str(exact_std[0]["path"])
+            any_match = [
+                inst for inst in installs if inst.get("version_from_path") == target_ver
+            ]
+            if any_match and any_match[0].get("path"):
+                return str(any_match[0]["path"])
+    return find_vivado()
+
+
+def _summarize_dcp_extract_error(stdout: str, stderr: str, vivado_bin: str) -> str:
+    """Build a non-empty diagnostic summary from Vivado stdout + stderr on DCP extract failure."""
+    chunks = [s.strip() for s in (stdout or "", stderr or "") if s and s.strip()]
+    if not chunks:
+        return f"Vivado 未输出任何诊断信息（可能缺少系统环境变量或启动器异常；bin={vivado_bin}）"
+    combined = "\n".join(chunks)
+    err_lines = [
+        line.strip()
+        for line in combined.splitlines()
+        if line.strip().startswith(("ERROR:", "FATAL:", "CRITICAL WARNING:"))
+    ]
+    if err_lines:
+        return " | ".join(err_lines[-4:])[:600]
+    return combined[-600:]
 
 
 def _extract_hier_from_dcp(app_ctx: AppContext, target_path: str) -> dict[str, Any]:
@@ -1889,7 +1949,7 @@ def _extract_hier_from_dcp(app_ctx: AppContext, target_path: str) -> dict[str, A
     cache_rpt = _hier_cache_path_for_dcp(dcp)
     from_cache = cache_rpt.is_file() and cache_rpt.stat().st_size > 0
     if not from_cache:
-        vivado_bin = find_vivado()
+        vivado_bin = _resolve_vivado_for_dcp(dcp)
         cache_tcl = to_tcl_path(str(cache_rpt))
         tcl_lines = [
             f"open_checkpoint -quiet {to_tcl_path(str(dcp))}",
@@ -1911,18 +1971,26 @@ def _extract_hier_from_dcp(app_ctx: AppContext, target_path: str) -> dict[str, A
                 "-source",
                 str(tcl_file),
             ]
-            proc = subprocess.run(
-                cmd,
-                cwd=td,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=110,
-                check=False,
-            )
+            run_kwargs: dict[str, Any] = {
+                "cwd": td,
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 110,
+                "check": False,
+                "env": sanitize_vivado_child_env(),
+            }
+            if sys.platform == "win32":
+                no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if no_win:
+                    run_kwargs["creationflags"] = no_win
+            proc = subprocess.run(cmd, **run_kwargs)
             if proc.returncode != 0 or not cache_rpt.is_file() or cache_rpt.stat().st_size == 0:
-                tail = (proc.stdout or proc.stderr or "")[-600:]
+                tail = _summarize_dcp_extract_error(
+                    proc.stdout or "", proc.stderr or "", vivado_bin
+                )
                 raise RuntimeError(
                     f"从 {dcp.name} 提取模块级资源失败 (rc={proc.returncode}): {tail}"
                 )
@@ -1936,7 +2004,7 @@ def _extract_hier_from_dcp(app_ctx: AppContext, target_path: str) -> dict[str, A
         "name": f"{dcp.stem} (模块资源)",
         "dcp_path": str(dcp.resolve()),
         "from_cache": from_cache,
-        "hier": rep.to_dict(max_rows=400),
+        "hier": rep.to_dict(max_rows=1200),
     }
 
 
@@ -2028,8 +2096,9 @@ async def execute_console_action(
     if act == "read_hier_utilization":
         if not report_path or not report_path.strip():
             raise ValueError("read_hier_utilization 操作需要传入 report_path")
+        hier_limit = max_lines if (max_lines and max_lines != 300) else 1200
         res = await asyncio.to_thread(
-            _read_guarded_hier_utilization, app_ctx, report_path.strip(), max_lines or 400
+            _read_guarded_hier_utilization, app_ctx, report_path.strip(), hier_limit
         )
         return f"hier {res['name']}", {"action": act, **res}
 

@@ -4205,8 +4205,9 @@ td.mono {
 .hier-dist-dot[data-slot="4"] {
   background: #06b6d4;
 }
-.hier-dist-seg[data-slot="other"] {
-  background: color-mix(in srgb, var(--label) 22%, transparent);
+.hier-dist-seg[data-slot="other"],
+.hier-dist-dot[data-slot="other"] {
+  background: color-mix(in srgb, var(--label) 26%, transparent);
 }
 .hier-dist-legend {
   display: flex;
@@ -4225,6 +4226,14 @@ td.mono {
   font-size: 11px;
   cursor: pointer;
 }
+.hier-dist-chip-other {
+  cursor: default;
+  opacity: 0.82;
+}
+.hier-dist-chip-other:hover {
+  background: var(--control);
+  border-color: var(--hairline);
+}
 .hier-dist-chip:hover {
   background: var(--control-hover);
   border-color: var(--accent);
@@ -4241,13 +4250,19 @@ td.mono {
   flex-shrink: 0;
 }
 .hier-dist-name {
-  max-width: 140px;
+  max-width: 185px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .hier-dist-val {
   color: var(--label-2);
+}
+.hier-table-foot {
+  padding: 6px 12px 2px;
+  font-size: 11px;
+  color: var(--label-3);
+  text-align: right;
 }
 .hier-inst-btn {
   padding: 0;
