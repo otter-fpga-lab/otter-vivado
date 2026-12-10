@@ -51,6 +51,11 @@ def main() -> None:
 
         sys.exit(run_batch_main(sys.argv[2:]))
 
+    if len(sys.argv) > 1 and sys.argv[1] == "preflight":
+        from vivado_mcp.preflight import preflight_main
+
+        sys.exit(preflight_main(sys.argv[2:]))
+
     if len(sys.argv) > 1 and sys.argv[1] == "desktop-window":
         from vivado_mcp.desktop_window import desktop_window_main
 
@@ -250,6 +255,11 @@ def main() -> None:
     )
     add_watch_arguments(
         sub.add_parser("watch", help="零 Token 后台只读观察 Vivado 运行/批处理任务。")
+    )
+    from vivado_mcp.preflight import add_preflight_arguments
+
+    add_preflight_arguments(
+        sub.add_parser("preflight", help="不启动 Vivado 的工程预检（文件/顶层/BD-IP 过期/lint）。")
     )
     p_summary = sub.add_parser(
         "report-summary", help="只读提取目录中的时序、资源和 Critical Warning。"

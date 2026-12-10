@@ -38,6 +38,20 @@ async def parse_xpr(file_path: str, ctx: Context = None) -> str:
 
 
 @mcp.tool()
+async def preflight_xpr(
+    xpr: str,
+    start: str = "",
+    lint: bool = True,
+    ctx: Context = None,
+) -> str:
+    """离线工程预检（缺文件/顶层/BD-IP 与 OOC 过期/RTL lint/增量 DCP），无需 Vivado。"""
+    from vivado_mcp.preflight import run_preflight
+
+    res = await asyncio.to_thread(run_preflight, xpr, start=start or None, lint=lint)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+
+
+@mcp.tool()
 async def parse_bd(
     file_path: str,
     section: str = "summary",

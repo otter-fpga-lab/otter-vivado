@@ -24,6 +24,7 @@ from vivado_mcp.concurrency import (
     extract_tcl_project_access,
 )
 from vivado_mcp.console_http import preferred_console_port
+from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
 from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
@@ -299,11 +300,12 @@ async def run_batch_tcl(
     allow_destructive_create_project: bool = False,
     goal: str | None = None,
     xpr_build: dict[str, Any] | None = None,
+    skip_preflight: bool = False,
     ctx: Context = None,
 ) -> str:
     """托管运行 ``vivado -mode batch``（profile、BOM 剥离、``goal``、``create_project -force``
     护栏），返回紧凑摘要；长构建 ``wait=False`` 后挂 ``watch_cmd``。已有 .xpr 构建免写 Tcl：
-    ``xpr_build={xpr, from:auto|synth|impl(只改XDC), to_step, export_xsa}``。"""
+    ``xpr_build={xpr, from:auto|synth|impl(只改XDC), to_step, export_xsa}``。写工程前先预检。"""
     try:
         if xpr_build:
             if tcl_file or tcl_content:
@@ -321,6 +323,21 @@ async def run_batch_tcl(
                 jobs=spec.get("jobs"),
             )
             goal = goal or f"xpr_build from={start} to={to_step}"
+        preflight_res: dict[str, Any] | None = None
+        if not skip_preflight:
+            target = preflight_target(
+                xpr_build=xpr_build,
+                tcl_file=tcl_file,
+                tcl_content=tcl_content,
+                cwd=cwd,
+                tcl_args=tcl_args,
+            )
+            if target:
+                preflight_res = await asyncio.to_thread(
+                    run_preflight, target[0], start=target[1]
+                )
+                if preflight_res.get("errors"):
+                    return _json_compact(blocked_payload(preflight_res))
         cw_limit = max(0, min(int(max_cw_items), 50))
         requested_wait = (
             None
@@ -386,6 +403,9 @@ async def run_batch_tcl(
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
+        pf_brief = warnings_brief(preflight_res) if preflight_res else None
+        if pf_brief:
+            summary["preflight"] = pf_brief
         _attach_parallel_info(summary, admission, max_bytes=2000)
         return _json_compact(summary)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:

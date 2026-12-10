@@ -451,18 +451,7 @@ async def get_ip_status(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """检查项目中所有 IP 的版本状态(哪个需要升级、哪个已锁定)。
-
-    老项目打开后 Vivado 常提示"N 个 IP 需要升级"。这个工具一次性列出:
-    - 需要升级的 IP(Vivado 更新了更好的版本)
-    - 已锁定的 IP(IS_LOCKED 属性为 TRUE,改动需先解锁)
-    - 已最新的 IP
-
-    附带升级建议(单个升级 / 全部升级 / 升级后验证)。
-
-    Args:
-        session_id: 目标会话 ID。
-    """
+    """检查当前项目所有 IP 的版本状态（待升级/已锁定/最新）并给升级建议。"""
     session = await _require_session(ctx, session_id)
     if not session:
         return _NO_SESSION.format(sid=session_id)

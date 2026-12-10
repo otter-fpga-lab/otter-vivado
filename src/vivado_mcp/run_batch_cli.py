@@ -22,6 +22,7 @@ from pathlib import Path
 
 from vivado_mcp.batch_jobs import BatchJobRegistry
 from vivado_mcp.console_http import preferred_console_port
+from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
 from vivado_mcp.watch_cli import (
     _NON_TTY_HEARTBEAT_SEC,
     _parse_auto_or_int,
@@ -94,6 +95,11 @@ def add_run_batch_arguments(parser: argparse.ArgumentParser) -> argparse.Argumen
     parser.add_argument("--no-mem-guard", action="store_true", help="禁用主机内存危急提前唤醒。")
     parser.add_argument("--quiet", action="store_true", help="关闭 stderr 进度条输出。")
     parser.add_argument(
+        "--no-preflight",
+        action="store_true",
+        help="跳过写工程前的离线预检（errors 默认阻断启动）。",
+    )
+    parser.add_argument(
         "tclargs",
         nargs=argparse.REMAINDER,
         help="-- 之后的参数原样传给 Vivado -tclargs。",
@@ -147,6 +153,31 @@ async def run_batch_cli_async(
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
+    preflight_res = None
+    if not getattr(args, "no_preflight", False):
+        target = preflight_target(
+            xpr_build=(
+                {"xpr": args.xpr, "from": getattr(args, "flow_from", "auto")} if flow else None
+            ),
+            tcl_file=tcl_file,
+            cwd=getattr(args, "workspace", None),
+            tcl_args=tclargs,
+        )
+        if target:
+            preflight_res = run_preflight(target[0], start=target[1])
+            if preflight_res.get("errors"):
+                print(
+                    json.dumps(
+                        blocked_payload(preflight_res, cli=True),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                )
+                return 1
+    pf_brief = warnings_brief(preflight_res) if preflight_res else None
+    if pf_brief and not getattr(args, "quiet", False):
+        print(f"[preflight] {json.dumps(pf_brief, ensure_ascii=False)}", file=sys.stderr)
+
     registry = BatchJobRegistry(jobs_dir=jobs_dir)
     try:
         job = await registry.start_batch_tcl(
@@ -178,9 +209,14 @@ async def run_batch_cli_async(
         "console_url": console_url,
         "watch_cmd": watch_cmd,
     }
+    if pf_brief:
+        launch_info["preflight"] = pf_brief
 
     if job.status != "running":
-        print(json.dumps(job.to_dict(), ensure_ascii=False, separators=(",", ":")))
+        done_info = job.to_dict()
+        if pf_brief:
+            done_info["preflight"] = pf_brief
+        print(json.dumps(done_info, ensure_ascii=False, separators=(",", ":")))
         return 0 if job.status == "completed" else 2
 
     if bool(getattr(args, "detach", False)):
@@ -302,6 +338,8 @@ async def run_batch_cli_async(
         payload["job_status"] = final_job.status
         payload["job_elapsed_sec"] = final_job.elapsed_sec
         payload["console_url"] = console_url
+    if pf_brief:
+        payload["preflight"] = pf_brief
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return int(result.exit_code)
 

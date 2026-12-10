@@ -95,16 +95,7 @@ async def compare_xci(
     show_all: bool = False,
     ctx: Context = None,
 ) -> str:
-    """对比两个 XCI 文件的 IP 配置差异。
-
-    无需 Vivado 会话，直接读取 XML 文件对比参数。
-    适用于版本对比、不同板卡间配置迁移验证、调试 IP 参数差异。
-
-    Args:
-        file_a: 第一个 XCI 文件路径（如基准/正常配置）。
-        file_b: 第二个 XCI 文件路径（如待检查/异常配置）。
-        show_all: 是否显示所有参数（默认仅显示差异）。
-    """
+    """离线对比两个 .xci 文件的 IP 参数差异（无需 Vivado）；show_all=true 显示全部参数。"""
     # 解析两个 XCI 文件
     try:
         config_a = parse_xci(file_a)
@@ -128,15 +119,8 @@ async def inspect_ip_params(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """查询 IP 实例（独立 .xci 或 BD cell）的所有配置参数（含 GUI 中隐藏的参数）。
-
-    通过 Vivado Tcl API 获取指定 IP / BD cell 的所有 CONFIG.* 属性及其当前值。
-    支持按关键词过滤（如 "gt"、"loc"、"lane"），不区分大小写。
-
-    Args:
-        ip_name: IP 实例名称或 BD cell 路径（如 "xdma_0"、"/clk_wiz_0"）。
-        filter_keyword: 可选过滤关键词（如 "gt"、"loc"、"lane"），不区分大小写。
-        session_id: 目标会话 ID。
+    """查询 IP 实例（独立 .xci 或 BD cell，如 "xdma_0"、"/clk_wiz_0"）的所有 CONFIG.* 参数
+    （含 GUI 隐藏参数）；filter_keyword 不区分大小写过滤（如 "gt"、"loc"、"lane"）。
     """
     try:
         ip_name = validate_ip_or_cell_name(ip_name, "ip_name")
