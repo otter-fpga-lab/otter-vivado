@@ -188,7 +188,7 @@ def test_estimate_watch_profile_historical_rpt_elapsed_and_speed(tmp_path):
     assert prof.timeout_seconds == 1250  # clamp(int(500 * 2.5), 180, 1800)
     assert prof.stall_seconds == 600     # max(600, int(500 * 0.45))
 
-    # Prior completed BatchJobRegistry record override
+    # Prior completed BatchJobRegistry record override (VIV-1: same xpr + same flow only)
     jobs_dir = tmp_path / "jobs"
     jobs_dir.mkdir()
     (jobs_dir / "20261124_010000_tcl_abc123.json").write_text(
@@ -198,13 +198,22 @@ def test_estimate_watch_profile_historical_rpt_elapsed_and_speed(tmp_path):
                 "kind": "batch_tcl",
                 "status": "completed",
                 "top": "isp_top",
+                "xpr_path": str(xpr),
+                "flow": "full",
                 "elapsed_sec": 700.0,
             }
         ),
         encoding="utf-8",
     )
     prof_job = estimate_watch_profile(
-        job={"job_id": "cur", "kind": "batch_tcl", "top": "isp_top", "part": "xc7z020clg400-1"},
+        job={
+            "job_id": "cur",
+            "kind": "batch_tcl",
+            "top": "isp_top",
+            "part": "xc7z020clg400-1",
+            "xpr_path": str(xpr),
+            "flow": "full",
+        },
         jobs_dir=jobs_dir,
     )
     assert prof_job.tier == "large"

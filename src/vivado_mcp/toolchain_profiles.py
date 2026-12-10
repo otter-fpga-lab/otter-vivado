@@ -150,6 +150,9 @@ def list_toolchain_profiles(config_path: Path | None = None) -> list[dict[str, A
     return [merged[k].to_dict() for k in sorted(merged)]
 
 
+_WATCH_TIERS = frozenset({"small", "medium", "large", "auto"})
+
+
 def resolve_toolchain_profile(
     profile_name: str, *, config_path: Path | None = None
 ) -> ToolchainProfile:
@@ -157,10 +160,18 @@ def resolve_toolchain_profile(
     key = str(profile_name or "").strip()
     if not key:
         raise ValueError("profile 名称不能为空。")
+    if key.lower() in _WATCH_TIERS:
+        raise ValueError(
+            f"profile={key!r}：profile 是工具链配置名，不是 watch 档位；watch 档位自动判定。"
+            "Xilinx 不传 profile（或用 xilinx_2024_2 等已注册名）。"
+        )
     merged = _discover_auto_profiles()
     merged.update(_load_configured_profiles(config_path))
     if key not in merged:
-        avail = ", ".join(sorted(merged)) or "(无)"
+        names = sorted(merged)
+        avail = ", ".join(names[:6]) or "(无)"
+        if len(names) > 6:
+            avail += f" 等共 {len(names)} 个"
         raise ValueError(
             f"未找到工具链 profile {key!r}；当前可用：{avail}。"
             f"可在 {profiles_config_path()} 中配置 [profiles.{key}]。"

@@ -31,6 +31,7 @@ from vivado_mcp.system_telemetry import (
     get_host_commit_memory,
 )
 from vivado_mcp.tools.console_app_tools import BUILD_CARD_URI
+from vivado_mcp.xpr_build_flow import build_xpr_build_tcl
 
 DEFAULT_MAX_MCP_WAIT_SECONDS = 45
 ENV_MAX_MCP_WAIT_SEC = "OTTER_VIVADO_MAX_MCP_WAIT_SEC"
@@ -297,12 +298,29 @@ async def run_batch_tcl(
     mem_guard: bool = True,
     allow_destructive_create_project: bool = False,
     goal: str | None = None,
+    xpr_build: dict[str, Any] | None = None,
     ctx: Context = None,
 ) -> str:
-    """托管运行 ``vivado -mode batch``（支持命名 profile、BOM 剥离、``goal`` 意图说明与
-    ``create_project -force`` 防清空护栏），返回紧凑摘要。长构建建议 ``wait=False`` 后挂
-    返回的 ``watch_cmd`` 异步精准唤醒，或分段 ``get_batch_job``（<=45s）。"""
+    """托管运行 ``vivado -mode batch``（profile、BOM 剥离、``goal``、``create_project -force``
+    护栏），返回紧凑摘要；长构建 ``wait=False`` 后挂 ``watch_cmd``。已有 .xpr 构建免写 Tcl：
+    ``xpr_build={xpr, from:auto|synth|impl(只改XDC), to_step, export_xsa}``。"""
     try:
+        if xpr_build:
+            if tcl_file or tcl_content:
+                raise ValueError("xpr_build 时不要再传 tcl_file/tcl_content")
+            spec = dict(xpr_build)
+            if not spec.get("xpr"):
+                raise ValueError("xpr_build 需要 xpr（.xpr 工程路径）")
+            start = str(spec.get("from") or spec.get("start") or "auto")
+            to_step = str(spec.get("to_step") or "write_bitstream")
+            tcl_content = build_xpr_build_tcl(
+                spec["xpr"],
+                start=start,
+                to_step=to_step,
+                export_xsa=bool(spec.get("export_xsa", False)),
+                jobs=spec.get("jobs"),
+            )
+            goal = goal or f"xpr_build from={start} to={to_step}"
         cw_limit = max(0, min(int(max_cw_items), 50))
         requested_wait = (
             None

@@ -32,8 +32,9 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 **独立 OOC 综合与批处理 Tcl（省 Token、禁 shell sleep）**：
 - 无 `.xpr` 独立综合优先用 `run_ooc_synth`（1 次调用生成 Tcl、可选时钟约束并自动解析 WNS/TNS/WHS/THS、LUT/FF/BRAM/DSP 与去重告警，返回 < 2 KB 紧凑 JSON）；跑批处理 Tcl 脚本优先用 `run_batch_tcl`。
+- **已有 `.xpr` 的综合/实现/出 bit 不手写 Tcl**：`run_batch_tcl(xpr_build={"xpr": ..., "from": "auto|synth|impl", "to_step": "write_bitstream", "export_xsa": false}, wait=False)`，CLI `run-batch --flow xpr_build --xpr X --from impl [--export-xsa] [--print-tcl]`。默认 `auto` 只在综合过期时重综；**只改实现约束（XDC 时序/位置）用 `impl`**，跳过综合（Force Up-to-Date）直接从已有综合 DCP 跑实现，不要 `reset_run synth_1`；改 RTL/IP/综合属性才用 `auto`/`synth`。全编前确认用户同意，输出里的 `OTTER 1-19` 表示增量 DCP 缺失（将非增量运行）。
 - 禁止用裸 shell `vivado -mode batch` + `sleep` 轮询！两条零浪费等待路径：
-  - **推荐标准闭环（零 Token 精确自动唤醒 + 对话内实时微卡片）**：用 `run_batch_tcl(..., wait=False, goal="简述本次构建目的")` / `run_ooc_synth(..., wait=False, goal=...)` 秒级启动（Antigravity 对话内自动弹出零 Token 自刷新的实时进度微卡片，并附带 `?job=` 独立控制台深链接）；紧接着用宿主原生异步 shell 任务执行返回值里的只读 `watch_cmd`（`vivado-mcp watch --job <id>`，退出码 `0` 完成 / `2` 失败或早错 / `3` 卡死 / `4` 超时 / `5` 内存危急）——Vivado 结束或早错瞬间自动唤醒对话，**杜绝猜 `schedule` 闹钟时间或漏挂导致静默停掉**（只要 `still_running=true`，严禁仅回复纯文本结束本轮）；
+  - **推荐标准闭环（零 Token 精确自动唤醒 + 对话内实时微卡片）**：用 `run_batch_tcl(..., wait=False, goal="简述本次构建目的")` / `run_ooc_synth(..., wait=False, goal=...)` 秒级启动（Antigravity 对话内自动弹出零 Token 自刷新的实时进度微卡片，并附带 `?job=` 独立控制台深链接）；紧接着用宿主原生异步 shell 任务执行返回值里的只读 `watch_cmd`（`vivado-mcp watch --job <id>`，退出码 `0` 完成 / `2` 失败或早错 / `3` 卡死 / `4` 超时 / `5` 内存危急；`auto` 超时在健康运行时自动续挂至 7200s，无需反复 re-watch）——Vivado 结束或早错瞬间自动唤醒对话，**杜绝猜 `schedule` 闹钟时间或漏挂导致静默停掉**（只要 `still_running=true`，严禁仅回复纯文本结束本轮）；
   - **无 MCP 工具的子智能体 / Swarm Worker 标准 CLI**：直接执行 `python -B -m vivado_mcp run-batch --tcl <脚本> --goal "..."`（内置同工程锁、文件化 stdio 防管道死锁、控制台实时同步与异步 watch 进度，需后台托管时加 `--detach` 返回 `job_id` + `watch_cmd`）；**严禁**手写 Python 导入 `run_batch_tcl` 并在同一 `asyncio` 协程里套阻塞 `subprocess.run(watch)`。
   - **分段 MCP 续等（无异步 shell 宿主回退）**：`wait_run` / `get_batch_job` 内置 10s 进度心跳与自适应早醒，单次 `wait_seconds<=45` 避开宿主 60s `-32001` 超时。
 - 综合完成后顺手核对 `[Synth 8-3848]`（未驱动网表接地，仿真通过时也可能潜伏）与异常资源量级，不擅加 `-no_srlextract` / `use_dsp="no"` 偏方掩盖问题。

@@ -81,6 +81,45 @@ def norm_project_key(path: str | Path | None) -> str:
     return os.path.normcase(str(resolved).rstrip("\\/"))
 
 
+_RE_FLOW_LAUNCH = re.compile(r"\blaunch_runs\b([^\n;]*)", re.IGNORECASE)
+_RE_FLOW_RESET_SYNTH = re.compile(r"\breset_runs?\b[^\n;]*\bsynth_\w*", re.IGNORECASE)
+_RE_FLOW_SYNTH_DESIGN = re.compile(r"\bsynth_design\b([^\n;]*)", re.IGNORECASE)
+_RE_FLOW_IMPL_CMDS = re.compile(r"\b(?:place_design|route_design)\b", re.IGNORECASE)
+
+
+def classify_tcl_flow(text: str) -> str:
+    """粗分类批处理 Tcl 的构建流程，用于 watch 历史耗时只比较同类作业。
+
+    返回 ``full``（综合+实现）、``impl``（仅实现，如只改 XDC）、``synth``、``elab``
+    （``synth_design -rtl``）、``ooc`` 或 ``other``。
+    """
+    body = _strip_tcl_comments(str(text or "").replace("\\\r\n", " ").replace("\\\n", " "))
+    if not body.strip():
+        return "other"
+    has_impl = bool(_RE_FLOW_IMPL_CMDS.search(body))
+    has_synth = bool(_RE_FLOW_RESET_SYNTH.search(body))
+    for m in _RE_FLOW_LAUNCH.finditer(body):
+        args = m.group(1).lower()
+        if re.search(r"\bimpl_\w*", args) or "write_bitstream" in args:
+            has_impl = True
+        if re.search(r"\bsynth_\w*", args):
+            has_synth = True
+    has_elab = False
+    for m in _RE_FLOW_SYNTH_DESIGN.finditer(body):
+        args = m.group(1).lower()
+        if "-rtl" in args:
+            has_elab = True
+        elif "out_of_context" in args and not has_impl:
+            return "ooc"
+        else:
+            has_synth = True
+    if has_impl:
+        return "full" if has_synth else "impl"
+    if has_synth:
+        return "synth"
+    return "elab" if has_elab else "other"
+
+
 def short_project_path(path: str | Path | None) -> str:
     """缩短工程路径展示，保留 worktree/仓名 与工程目录名以便区分同名工程不同分支。"""
     raw = str(path or "").strip()

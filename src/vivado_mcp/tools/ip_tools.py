@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.mcpserver import Context
@@ -34,6 +35,53 @@ from vivado_mcp.ip_configurator import (
 )
 from vivado_mcp.server import _NO_SESSION, _require_session, mcp
 from vivado_mcp.tcl_scripts import INSPECT_IP_PARAMS
+
+
+def _read_xci_offline(path: str) -> tuple[str, str, dict[str, str]]:
+    """离线读取 .xci：JSON（2019+）优先，XML 旧格式尽力解析。返回 (vlnv, instance, CONFIG 参数)。"""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"XCI 文件不存在: {path}")
+    text = p.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").lstrip()
+    if text.startswith("{"):
+        data = json.loads(text)
+        inst = data.get("ip_inst") or {}
+        comp = (inst.get("parameters") or {}).get("component_parameters") or {}
+        params: dict[str, str] = {}
+        for name, entries in comp.items():
+            val = entries[0].get("value", "") if isinstance(entries, list) and entries else entries
+            params[str(name)] = "" if isinstance(val, (dict, list)) else str(val)
+        return str(inst.get("component_reference", "")), str(inst.get("xci_name", "")), params
+    cfg = parse_xci(str(p))
+    pv = {k[len("PARAM_VALUE."):]: v for k, v in cfg.params.items() if k.startswith("PARAM_VALUE.")}
+    vlnv = f"{cfg.ip_name}:{cfg.ip_version}" if cfg.ip_name else ""
+    return vlnv, cfg.instance_name, pv or dict(cfg.params)
+
+
+def _offline_xci_params(path: str, filter_keyword: str, max_params: int) -> dict[str, Any]:
+    try:
+        vlnv, inst, params = _read_xci_offline(path)
+    except (OSError, ValueError) as e:
+        return {"status": "error", "error_type": "XCI_PARSE_ERROR", "error_message": str(e)}
+    kws = [k.strip().lower() for k in filter_keyword.split(",") if k.strip()]
+    items = [
+        {"key": f"CONFIG.{k}", "value": v}
+        for k, v in sorted(params.items())
+        if not kws or any(w in k.lower() for w in kws)
+    ]
+    cap = max(1, min(int(max_params), 300))
+    res: dict[str, Any] = {
+        "status": "ok",
+        "source": "offline_xci",
+        "vlnv": vlnv,
+        "instance": inst,
+        "total_params": len(items),
+        "params": items[:cap],
+        "notes": ["离线解析 .xci 已保存值；未校验器件/可选范围，需会话才能确认。"],
+    }
+    if len(items) > cap:
+        res["truncated"] = True
+    return res
 
 
 def _compact_json(payload: dict[str, Any]) -> str:
@@ -140,14 +188,17 @@ async def discover_ip_params(
     list_params: bool = True,
     max_params: int = 80,
     session_id: str = "default",
+    xci_path: str = "",
     ctx: Context = None,
 ) -> str:
     """发现任意 Vivado IP 的精确 VLNV、器件兼容性与真实 CONFIG.*（不污染工程目录）。
 
     传 ``vlnv``（如 ``"clk_wiz"``、``"*axi_gpio*"``）查目录并在用户缓存临时探针后清理；
     传 ``instance_name`` 直接读已有独立 IP (.xci) 或 BD cell (.bd)。
-    可用 ``filter_keyword``（逗号分隔多词）与 ``max_params`` 控量。
+    可用 ``filter_keyword``（逗号分隔多词）与 ``max_params`` 控量；无会话传 ``xci_path`` 离线读。
     """
+    if xci_path and not (vlnv or instance_name):
+        return _compact_json(_offline_xci_params(xci_path, filter_keyword, max_params))
     try:
         tcl = build_discover_ip_tcl(
             vlnv=vlnv,
@@ -163,11 +214,14 @@ async def discover_ip_params(
 
     session = await _require_session(ctx, session_id)
     if not session:
+        if xci_path:
+            return _compact_json(_offline_xci_params(xci_path, filter_keyword, max_params))
         return _compact_json(
             {
                 "status": "error",
                 "error_type": "NO_SESSION",
                 "error_message": _NO_SESSION.format(sid=session_id),
+                "hint": "无会话时可传 xci_path=<.xci 路径> 离线读取已保存参数。",
             }
         )
 

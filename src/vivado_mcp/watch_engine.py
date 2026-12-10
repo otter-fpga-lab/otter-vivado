@@ -31,6 +31,7 @@ from vivado_mcp.analysis.warning_parser import (
     scan_nonstandard_errors,
 )
 from vivado_mcp.analysis.xpr_parser import parse_xpr
+from vivado_mcp.concurrency import classify_tcl_flow, extract_tcl_project_access
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.shared_registry import is_pid_alive
 from vivado_mcp.system_telemetry import get_host_commit_memory, get_host_memory
@@ -140,6 +141,20 @@ def _is_link_or_junction(path: Path) -> bool:
     return False
 
 
+_ABS_PATH_IN_LINE_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/(?=[^\s/]+/))[^\s'\"{}\[\]]+")
+
+
+def _shorten_error_line(line: str, limit: int) -> str:
+    """VIV-4: 缩短错误行中的长绝对路径（保留末 3 段），再按 limit 截断。"""
+
+    def _rep(m: re.Match[str]) -> str:
+        parts = [p for p in re.split(r"[\\/]", m.group(0)) if p]
+        return m.group(0) if len(parts) <= 4 else ".../" + "/".join(parts[-3:])
+
+    text = _ABS_PATH_IN_LINE_RE.sub(_rep, str(line or ""))
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def _clamp(val: int, low: int, high: int) -> int:
     return max(low, min(int(val), high))
 
@@ -237,7 +252,10 @@ class WatchResult:
         if self.summary is not None:
             payload["summary"] = dict(self.summary)
         if self.error_lines:
-            payload["errors"] = [ln[:160] for ln in self.error_lines[:4]]
+            payload["errors"] = [
+                _shorten_error_line(ln, 400 if idx == 0 else 200)
+                for idx, ln in enumerate(self.error_lines[:4])
+            ]
         if self.hint:
             payload["hint"] = self.hint[:200]
         if self.next_action:
@@ -260,7 +278,7 @@ class WatchResult:
                 if _encoded_len(payload) < max_bytes:
                     return payload
         if "errors" in payload and len(payload["errors"]) > 1:
-            payload["errors"] = [payload["errors"][0][:120]]
+            payload["errors"] = [payload["errors"][0]]
             if _encoded_len(payload) < max_bytes:
                 return payload
         if isinstance(payload.get("target"), str) and len(payload["target"]) > 48:
@@ -270,6 +288,8 @@ class WatchResult:
         for drop_key in ("hint", "next", "phase"):
             if drop_key in payload and _encoded_len(payload) >= max_bytes:
                 payload.pop(drop_key, None)
+        if payload.get("errors") and _encoded_len(payload) >= max_bytes:
+            payload["errors"] = [_shorten_error_line(payload["errors"][0], 200)]
         if isinstance(payload.get("summary"), dict) and _encoded_len(payload) >= max_bytes:
             payload["summary"] = {
                 k: v for k, v in payload["summary"].items() if v is not None
@@ -530,15 +550,68 @@ def _parse_prior_runme_elapsed(run_dir: Path) -> float | None:
     return None
 
 
+def _norm_xpr_key(path: str | Path | None) -> str:
+    raw = str(path or "").strip().strip('"')
+    if not raw:
+        return ""
+    with contextlib.suppress(OSError, ValueError):
+        raw = str(Path(raw).expanduser().resolve(strict=False))
+    return os.path.normcase(os.path.normpath(raw))
+
+
+def resolve_job_xpr_and_flow(job: Any) -> tuple[str, str]:
+    """返回作业的 (.xpr 路径, flow)；旧作业记录缺字段时从其 Tcl 静态推断（只读）。"""
+    xpr = str(_job_field(job, "xpr_path", "") or "").strip()
+    flow = str(_job_field(job, "flow", "") or "").strip()
+    kind = str(_job_field(job, "kind", "") or "")
+    if kind == "ooc_synth":
+        return "", flow or "ooc"
+    if xpr and flow:
+        return xpr, flow
+    tcl_raw = str(_job_field(job, "tcl_path", "") or "").strip()
+    text = ""
+    if tcl_raw:
+        tpath = Path(tcl_raw)
+        with contextlib.suppress(OSError):
+            if tpath.is_file() and not _is_link_or_junction(tpath):
+                text = tpath.read_text(encoding="utf-8-sig", errors="replace")[:131072]
+    if text:
+        if not flow:
+            flow = classify_tcl_flow(text)
+        if not xpr:
+            raw_args = _job_field(job, "tcl_args", None)
+            cwd_raw = str(_job_field(job, "cwd", "") or "").strip()
+            with contextlib.suppress(Exception):
+                access = extract_tcl_project_access(
+                    text,
+                    cwd=cwd_raw or None,
+                    tcl_args=[str(a) for a in raw_args] if isinstance(raw_args, list) else None,
+                    kind=kind or "batch_tcl",
+                )
+                xpr = str(access.get("xpr_path") or "")
+    return xpr, flow
+
+
 def _find_prev_job_elapsed(
     jobs_dir: Path,
     *,
-    top: str,
-    project: str,
+    top: str = "",
+    project: str = "",
     exclude_job_id: str = "",
     kind: str = "",
+    xpr: str = "",
+    flow: str = "",
 ) -> float | None:
-    if not (top or project) or not jobs_dir.is_dir() or _is_link_or_junction(jobs_dir):
+    """查找同类已完成作业耗时。
+
+    VIV-1：工程作业只认同一 .xpr（规范化路径）且同一 flow；同名不同目录的工程、
+    不同 flow（如 300s 的 elaboration 与 45min 全量构建）不再互相污染。
+    无 .xpr 时仅 OOC 作业可按 top 匹配；空 top/project 绝不匹配。
+    """
+    xpr_key = _norm_xpr_key(xpr)
+    ooc_top = bool(top and kind == "ooc_synth" and not xpr_key)
+    del project  # 工程名不唯一（同名工程可在多个 worktree），不再作为匹配依据
+    if not (xpr_key or ooc_top) or not jobs_dir.is_dir() or _is_link_or_junction(jobs_dir):
         return None
     candidates: list[tuple[float, Path]] = []
     try:
@@ -572,9 +645,13 @@ def _find_prev_job_elapsed(
             continue
         if kind and data.get("kind") and data.get("kind") != kind:
             continue
-        same_top = bool(top and data.get("top") == top)
-        same_proj = bool(project and data.get("project") == project)
-        if not (same_top or same_proj):
+        if xpr_key:
+            cand_xpr, cand_flow = resolve_job_xpr_and_flow(data)
+            if _norm_xpr_key(cand_xpr) != xpr_key:
+                continue
+            if flow and cand_flow != flow:
+                continue
+        elif not (top and data.get("top") == top):
             continue
         elapsed = data.get("elapsed_sec")
         if isinstance(elapsed, (int, float)) and elapsed > 0:
@@ -606,6 +683,8 @@ def estimate_watch_profile(
     eff_project = ""
     job_id = ""
     job_kind = ""
+    job_xpr = ""
+    job_flow = ""
 
     rdir: Path | None = Path(run_dir) if run_dir else None
     xpath: Path | None = Path(xpr_path) if xpr_path else None
@@ -624,6 +703,11 @@ def estimate_watch_profile(
         out_dir = _job_field(job, "output_dir", "")
         if rdir is None and out_dir:
             rdir = Path(str(out_dir))
+        job_xpr, job_flow = resolve_job_xpr_and_flow(job)
+        if xpath is None and job_xpr:
+            cand_x = Path(job_xpr)
+            if cand_x.is_file() and not _is_link_or_junction(cand_x):
+                xpath = cand_x
 
     if rdir is not None:
         if rdir.parent.name.lower().endswith(".runs") and run_name == "impl_1":
@@ -655,7 +739,7 @@ def estimate_watch_profile(
         if rdir.parent.name.lower().endswith(".runs"):
             for sib in ("impl_1", "synth_1"):
                 search_dirs.append(rdir.parent / sib)
-    elif xpath is not None:
+    if xpath is not None:
         runs_root = xpath.parent / f"{xpath.stem}.runs"
         search_dirs.extend([runs_root / eff_run_name, runs_root / "impl_1", runs_root / "synth_1"])
 
@@ -681,9 +765,10 @@ def estimate_watch_profile(
         prev_elapsed_sec = _find_prev_job_elapsed(
             jdir,
             top=eff_top,
-            project=eff_project,
             exclude_job_id=job_id,
             kind=job_kind,
+            xpr=job_xpr or (str(xpath) if xpath is not None else ""),
+            flow=job_flow,
         )
 
     # Signal B: 分档判定
@@ -746,6 +831,8 @@ def estimate_watch_profile(
         basis_parts.append(f"lut={lut_count}")
     if eff_files or eff_ips:
         basis_parts.append(f"files={eff_files},ips={eff_ips}")
+    if job_flow:
+        basis_parts.append(f"flow={job_flow}")
     if prev_elapsed_sec is not None:
         basis_parts.append(f"prev={prev_elapsed_sec:.0f}s")
     step_label = eff_until if eff_until != "complete" else eff_run_name
@@ -1626,8 +1713,10 @@ async def watch_target_async(
     )
 
     if timeout_seconds is None or str(timeout_seconds).strip().lower() == "auto":
+        auto_timeout = True
         eff_timeout = _clamp(profile.timeout_seconds, 1, max_timeout_seconds)
     else:
+        auto_timeout = False
         eff_timeout = _clamp(int(timeout_seconds), 1, max_timeout_seconds)
 
     if stall_seconds is None or str(stall_seconds).strip().lower() == "auto":
@@ -1639,6 +1728,11 @@ async def watch_target_async(
 
     started = time.monotonic()
     deadline = started + eff_timeout
+    # VIV-1: auto 超时只是观察窗口；窗口内仍有日志/阶段活动或 CPU 活跃则自动续挂，
+    # 直到 max_timeout_seconds 硬上限，避免健康长构建反复唤醒智能体手动 re-watch。
+    hard_deadline = started + max(eff_timeout, int(max_timeout_seconds))
+    window_start = started
+    rearm_count = 0
     tracker = LogWatchState(
         started_monotonic=started,
         stall_seconds=eff_stall,
@@ -2166,12 +2260,33 @@ async def watch_target_async(
 
         # 事件 4 (timeout): 健康运行中达到观察上限（绝不杀进程）
         remaining = deadline - now
+        if remaining <= 0 and auto_timeout and now < hard_deadline and (
+            tracker.last_activity_at > window_start or tracker.cpu_active_grace
+        ):
+            rearm_count += 1
+            window_start = now
+            deadline = min(now + eff_timeout, hard_deadline)
+            remaining = deadline - now
+            await _emit_progress(
+                on_progress,
+                None,
+                f"观察窗口到期但仍健康运行，自动续挂 #{rearm_count}（+{int(remaining)}s）",
+            )
         if remaining <= 0:
             next_cmd = (
                 f"vivado-mcp watch --job {target_label}"
                 if mode == "job"
                 else f"vivado-mcp watch --run-dir {target_label} --until {eff_until}"
             )
+            if auto_timeout and now >= hard_deadline:
+                hint = (
+                    f"已达观察硬上限 {int(max_timeout_seconds)}s（自动续挂 {rearm_count} 次），"
+                    "Vivado 仍在运行（未终止）。"
+                )
+            elif auto_timeout:
+                hint = "观察窗口内无日志/阶段活动，停止自动续挂（未终止 Vivado）。"
+            else:
+                hint = "达到显式 --timeout 观察上限，Vivado 仍在健康运行（未终止）。"
             return WatchResult(
                 event="timeout",
                 exit_code=4,
@@ -2187,7 +2302,7 @@ async def watch_target_async(
                 ram_pct=ram_pct,
                 ram_avail_gb=ram_avail,
                 profile=profile,
-                hint="达到观察超时上限，Vivado 仍在健康运行（未终止）。",
+                hint=hint,
                 next_action=next_cmd,
             )
 

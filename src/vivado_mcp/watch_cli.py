@@ -41,11 +41,14 @@ class _WatchArgumentParser(argparse.ArgumentParser):
 def add_watch_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """为 `watch` 子命令注册全部 CLI 参数。"""
     target_grp = parser.add_mutually_exclusive_group(required=False)
-    target_grp.add_argument("--job", help="批处理 / OOC 任务 job_id。")
+    target_grp.add_argument("--job", "--job-id", dest="job", help="批处理 / OOC 任务 job_id。")
     target_grp.add_argument("--run-dir", help=".runs/<run_name> 运行目录路径。")
     target_grp.add_argument("--xpr", help="Vivado .xpr 工程文件路径。")
 
-    parser.add_argument("--run", default="impl_1", help="配合 --xpr 使用的 run 名（默认 impl_1）。")
+    parser.add_argument(
+        "--run", "--run-name", dest="run", default="impl_1",
+        help="配合 --xpr 使用的 run 名（默认 impl_1）。",
+    )
     parser.add_argument(
         "--until",
         default="complete",
@@ -54,13 +57,20 @@ def add_watch_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
     )
     parser.add_argument(
         "--stall-seconds",
+        "--stall",
+        dest="stall_seconds",
         default="auto",
         help="卡死阈值秒数，auto 按工程规模估算，0 关闭（默认 auto）。",
     )
     parser.add_argument(
         "--timeout",
+        "--timeout-seconds",
+        dest="timeout",
         default="auto",
-        help="观察超时秒数，auto 按工程规模估算，范围 1..7200（默认 auto）。",
+        help=(
+            "观察超时秒数（别名 --timeout-seconds），auto 按工程规模估算且健康运行时"
+            "自动续挂至 7200s，显式数值不续挂（默认 auto）。"
+        ),
     )
     parser.add_argument(
         "--poll-seconds",

@@ -313,8 +313,12 @@ def main() -> None:
         "normalize-xpr",
         help="检查或还原 .xpr 顶行被 Vivado 改写的绝对 Path 为相对文件名。",
     )
-    p_norm.add_argument("xpr", help="目标 .xpr 文件路径。")
-    p_norm.add_argument("--check", action="store_true", help="仅检查不写入；存在漂移时退出码 1。")
+    p_norm.add_argument("xpr", nargs="?", help="目标 .xpr 文件路径（也可用 --xpr）。")
+    p_norm.add_argument("--xpr", dest="xpr_opt", metavar="XPR", help="同位置参数 xpr。")
+    p_norm.add_argument(
+        "--check", "--check-only", dest="check", action="store_true",
+        help="仅检查不写入；存在漂移时退出码 1。",
+    )
 
     p_connect = sub.add_parser("connect", help="一次接入源码 MCP 与原地 Skill 目录引用。")
     p_connect.add_argument(
@@ -532,8 +536,12 @@ def main() -> None:
         from vivado_mcp.project_layout import LayoutError
         from vivado_mcp.project_scaffold import normalize_xpr_project_path
 
+        xpr = args.xpr or args.xpr_opt
+        if not xpr or (args.xpr and args.xpr_opt and args.xpr != args.xpr_opt):
+            print("[ERROR] 需要且只能指定一个 .xpr：位置参数或 --xpr <path>。", file=sys.stderr)
+            sys.exit(2)
         try:
-            res = normalize_xpr_project_path(args.xpr, check_only=args.check)
+            res = normalize_xpr_project_path(xpr, check_only=args.check)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             if args.check and res["drifted"]:
                 sys.exit(1)

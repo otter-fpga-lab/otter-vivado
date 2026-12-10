@@ -29,6 +29,7 @@ from vivado_mcp.watch_cli import (
     format_terminal_progress_bar,
 )
 from vivado_mcp.watch_engine import watch_target_async
+from vivado_mcp.xpr_build_flow import build_xpr_build_tcl
 
 
 class _RunBatchArgumentParser(argparse.ArgumentParser):
@@ -39,7 +40,33 @@ class _RunBatchArgumentParser(argparse.ArgumentParser):
 
 
 def add_run_batch_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser.add_argument("--tcl", required=True, help="要执行的 Vivado Tcl 脚本路径。")
+    parser.add_argument("--tcl", help="要执行的 Vivado Tcl 脚本路径（与 --flow 二选一）。")
+    parser.add_argument(
+        "--flow",
+        choices=("xpr_build",),
+        help="内置流程：xpr_build 按 --xpr 生成工程构建 Tcl（不必手写）。",
+    )
+    parser.add_argument("--xpr", help="--flow xpr_build 的 .xpr 工程路径。")
+    parser.add_argument(
+        "--from",
+        dest="flow_from",
+        default="auto",
+        choices=("auto", "synth", "impl"),
+        help="auto=综合过期才重综；synth=强制全编；impl=只改 XDC 时跳过综合。",
+    )
+    parser.add_argument(
+        "--to-step",
+        default="write_bitstream",
+        choices=("synth", "route_design", "write_bitstream"),
+        help="流程终点（默认 write_bitstream）。",
+    )
+    parser.add_argument("--export-xsa", action="store_true", help="实现后导出 XSA。")
+    parser.add_argument("--jobs", type=int, default=None, help="launch_runs -jobs（默认 ≤ 8）。")
+    parser.add_argument(
+        "--print-tcl",
+        action="store_true",
+        help="只打印 --flow 生成的 Tcl，不启动 Vivado。",
+    )
     parser.add_argument("--workspace", help="Vivado 工作目录（默认 Tcl 所在目录或当前目录）。")
     parser.add_argument("--output-dir", help="日志与报告输出目录（默认自动创建在 jobs/<job_id>）。")
     parser.add_argument("--vivado-path", help="显式指定 Vivado 路径；默认按插件查找顺序。")
@@ -52,6 +79,8 @@ def add_run_batch_arguments(parser: argparse.ArgumentParser) -> argparse.Argumen
     )
     parser.add_argument(
         "--timeout",
+        "--timeout-seconds",
+        dest="timeout",
         default="auto",
         help="等待观察超时秒数，auto 按工程规模估算，范围 1..7200（默认 auto）。",
     )
@@ -93,16 +122,42 @@ async def run_batch_cli_async(
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
+    tcl_file = getattr(args, "tcl", None)
+    tcl_content: str | None = None
+    goal = getattr(args, "goal", "") or ""
+    flow = getattr(args, "flow", None)
+    try:
+        if bool(flow) == bool(tcl_file):
+            raise ValueError("必须且只能指定 --tcl 或 --flow 之一")
+        if flow:
+            if not getattr(args, "xpr", None):
+                raise ValueError("--flow xpr_build 需要 --xpr")
+            tcl_content = build_xpr_build_tcl(
+                args.xpr,
+                start=getattr(args, "flow_from", "auto"),
+                to_step=getattr(args, "to_step", "write_bitstream"),
+                export_xsa=bool(getattr(args, "export_xsa", False)),
+                jobs=getattr(args, "jobs", None),
+            )
+            if getattr(args, "print_tcl", False):
+                print(tcl_content)
+                return 0
+            goal = goal or f"xpr_build from={args.flow_from} to={args.to_step}"
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
     registry = BatchJobRegistry(jobs_dir=jobs_dir)
     try:
         job = await registry.start_batch_tcl(
-            tcl_file=args.tcl,
+            tcl_file=tcl_file,
+            tcl_content=tcl_content,
             cwd=getattr(args, "workspace", None),
             output_dir=getattr(args, "output_dir", None),
             vivado_path=getattr(args, "vivado_path", None),
             profile=getattr(args, "profile", None),
             tcl_args=tclargs,
-            goal=getattr(args, "goal", "") or "",
+            goal=goal,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

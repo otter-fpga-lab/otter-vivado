@@ -46,6 +46,7 @@ from vivado_mcp.analysis.warning_parser import (
 )
 from vivado_mcp.analysis.xpr_parser import parse_xpr
 from vivado_mcp.concurrency import (
+    classify_tcl_flow,
     extract_tcl_project_access,
     release_project_lock,
     try_acquire_project_lock,
@@ -929,7 +930,8 @@ def enrich_batch_job_from_runs(job: dict[str, Any]) -> dict[str, Any]:
         cand = primary_rd.parent / f"{proj_name}.xpr"
         if cand.is_file() and not _is_link_or_junction(cand):
             xpr_cand = cand
-            job.setdefault("xpr_path", str(cand))
+            if not job.get("xpr_path"):
+                job["xpr_path"] = str(cand)
     if xpr_cand is None and job.get("xpr_path"):
         cand = Path(str(job["xpr_path"]))
         if cand.is_file() and not _is_link_or_junction(cand):
@@ -2805,6 +2807,8 @@ class BatchJob:
     goal: str = ""
     project_root: str = ""
     access_mode: str = ""
+    xpr_path: str = ""
+    flow: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2821,6 +2825,8 @@ class BatchJob:
             "goal": self.goal,
             "project_root": self.project_root,
             "access_mode": self.access_mode,
+            "xpr_path": self.xpr_path,
+            "flow": self.flow,
             "is_local_owner": (self.owner_pid == os.getpid()),
             "top": self.top,
             "part": self.part,
@@ -2900,6 +2906,8 @@ class BatchJob:
             goal=str(data.get("goal") or ""),
             project_root=str(data.get("project_root") or ""),
             access_mode=str(data.get("access_mode") or ""),
+            xpr_path=str(data.get("xpr_path") or ""),
+            flow=str(data.get("flow") or ""),
         )
 
 
@@ -3767,6 +3775,8 @@ class BatchJobRegistry:
             top=top,
             part=part,
             project=access["project_name"],
+            xpr_path=access["xpr_path"],
+            flow="ooc" if kind == "ooc_synth" else classify_tcl_flow(raw_tcl_text),
             tcl_path=str(script_path),
             tcl_args=list(args_list),
             output_dir=str(resolved_out),
