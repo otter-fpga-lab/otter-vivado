@@ -32,7 +32,7 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 **独立 OOC 综合与批处理 Tcl（省 Token、禁 shell sleep）**：
 - 无 `.xpr` 独立综合优先用 `run_ooc_synth`（1 次调用生成 Tcl、可选时钟约束并自动解析 WNS/TNS/WHS/THS、LUT/FF/BRAM/DSP 与去重告警，返回 < 2 KB 紧凑 JSON）；跑批处理 Tcl 脚本优先用 `run_batch_tcl`。
-- **已有 `.xpr` 的综合/实现/出 bit 不手写 Tcl**：`run_batch_tcl(xpr_build={"xpr": ..., "from": "auto|synth|impl", "to_step": "write_bitstream", "export_xsa": false}, wait=False)`，CLI `run-batch --flow xpr_build --xpr X --from impl [--export-xsa] [--print-tcl]`。默认 `auto` 只在综合过期时重综；**只改实现约束（XDC 时序/位置）用 `impl`**，跳过综合（Force Up-to-Date）直接从已有综合 DCP 跑实现，不要 `reset_run synth_1`；改 RTL/IP/综合属性才用 `auto`/`synth`。全编前确认用户同意，输出里的 `OTTER 1-19` 表示增量 DCP 缺失（将非增量运行）。
+- **已有 `.xpr` 的综合/实现/出 bit 不手写 Tcl**：`run_batch_tcl(xpr_build={"xpr": ..., "from": "auto|synth|impl", "to_step": "write_bitstream", "export_xsa": false, "incremental": "keep|auto|off|<dcp>", "route_mode": "safe|fast_fallback|fast_bit_first", "route_threads": 4, "host": "<linux主机>"}, wait=False)`，CLI `run-batch --flow xpr_build --xpr X --from impl [--incremental auto] [--route-mode fast_fallback] [--host <alias>] [--export-xsa] [--print-tcl]`。默认 `auto` 只在综合过期时重综；**只改实现约束（XDC 时序/位置）用 `impl`**；`incremental=auto` 会在 `reset_run` 前自动把最新 routed DCP 快照到用户缓存目录复用（不污染工程目录）；Windows 2024.2 如需兼顾速度与防 `0xC0000374` 崩溃，可用 `route_mode=fast_fallback`（多线程试跑布线，遇堆崩溃自动 `reset_run -prev_step` 切单线程仅补跑布线，不重跑综合/布局）或 `fast_bit_first`（先写 `.bit/.ltx` 后写 `.dcp`）。全编前确认用户同意。
 - 写工程批处理启动前自动离线预检（缺文件/顶层/BD-IP 过期与将重综 OOC run/`ifdef` 与重复声明/增量 DCP，秒级无 Vivado）：`errors` 阻断返回 `preflight_blocked`，确认可忽略才 `skip_preflight=true`/`--no-preflight`；单独跑 `preflight_xpr` 或 `vivado-mcp preflight --xpr X [--from impl]`。
 - 禁止用裸 shell `vivado -mode batch` + `sleep` 轮询！两条零浪费等待路径：
   - **推荐标准闭环（零 Token 精确自动唤醒 + 对话内实时微卡片）**：用 `run_batch_tcl(..., wait=False, goal="简述本次构建目的")` / `run_ooc_synth(..., wait=False, goal=...)` 秒级启动（Antigravity 对话内自动弹出零 Token 自刷新的实时进度微卡片，并附带 `?job=` 独立控制台深链接）；紧接着用宿主原生异步 shell 任务执行返回值里的只读 `watch_cmd`（`vivado-mcp watch --job <id>`，退出码 `0` 完成 / `2` 失败或早错 / `3` 卡死 / `4` 超时 / `5` 内存危急；`auto` 超时在健康运行时自动续挂至 7200s，无需反复 re-watch）——Vivado 结束或早错瞬间自动唤醒对话，**杜绝猜 `schedule` 闹钟时间或漏挂导致静默停掉**（只要 `still_running=true`，严禁仅回复纯文本结束本轮）；
@@ -56,7 +56,7 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 |---|---|---|
 | 接续工程、综合、实现或导出 XSA | [workflows.md](references/workflows.md#工程与构建) | `list_sessions`、`start_session`、`run_synthesis`、`run_implementation`、`export_hardware` |
 | 独立 OOC 综合与托管 Batch Tcl | [workflows.md](references/workflows.md#独立-ooc-与批处理-tcl) | `run_ooc_synth`、`run_batch_tcl`、`get_batch_job` |
-| Linux 远程构建、原生 Tcl、队列与结果交付 | [远程构建](../../docs/REMOTE_BUILD.md)、[原生 Tcl](../../docs/REMOTE_TCL.md) | `vivado-mcp remote`；当前没有远程 MCP 工具 |
+| Linux 远程构建、原生 Tcl、队列与结果交付 | [远程构建](../../docs/REMOTE_BUILD.md)、[原生 Tcl](../../docs/REMOTE_TCL.md) | `remote_build` MCP、`run_batch_tcl(xpr_build={host})`、`vivado-mcp remote` 与 `18765` 控制台 |
 | 看进度、日志、报告或 Vivado 控制台 | [workflows.md](references/workflows.md#进度与报告) | `open_vivado_console`、`open_run_monitor`、`get_run_snapshot`、`get_run_progress` |
 | 按工程生成页面/可视化 | [visualization.md](references/visualization.md) | 状态/报告 JSON、`DebugService`；可选参考页 |
 | 调试构建与产物交付 | [debug-delivery.md](references/debug-delivery.md) | 已有构建工具、`export_debug_bundle`、`check_debug_artifacts` |
@@ -72,7 +72,7 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 先从工程、已有会话和文件中发现输入，再补无法发现的信息。本地执行明确工程、实际 Vivado 版本、session、run 与目标阶段；远程执行明确主机配置、workspace、工程/清单与 handle，不套本地会话字段。所有完成结论都带真实状态或产物依据。
 
-远程任务使用同一产品 CLI，可直接运行 `python -m vivado_mcp.remote_build`。先按任务区分本地离线检查与远程执行：`inspect`、`report --results` 不读主机配置、不连接 SSH；提交、查询远端和清理沿用任务已有的主机与动作授权。不要生成空 MCP 工具或为一次远程任务修改客户端配置。上表的产品 `docs/` 从 Skill 链接的真实目标定位仓根后读取。
+远程任务优先通过 `remote_build` MCP 工具（`hosts/probe/submit/status/fetch/logs`）、`run_batch_tcl(xpr_build={xpr, host})` 或 CLI `vivado-mcp remote` / `python -m vivado_mcp.remote_build` 执行，且自动与 `18765` 桌面控制台同步。先按任务区分本地离线检查与远程执行：`hosts` / `inspect` / `report --results` 纯离线不连 SSH；提交前自动运行本地秒级预检，查询远端、取回和清理沿用任务已有的主机与动作授权。上表的产品 `docs/` 从 Skill 链接的真实目标定位仓根后读取。
 
 ## 原地接入与持续运行
 

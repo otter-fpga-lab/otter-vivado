@@ -67,10 +67,29 @@ _ALLOWED_ACTIONS = frozenset(
         "kill_all_orphans",
         "cleanup_stale_registry",
         "reload_backend",
+        "remote_probe",
+        "remote_submit",
+        "remote_refresh",
+        "remote_fetch",
+        "remote_logs",
     }
 )
 _ALLOWED_KEYS = frozenset(
-    {"action", "path", "job_id", "report_path", "max_lines", "pid", "force"}
+    {
+        "action",
+        "path",
+        "job_id",
+        "report_path",
+        "max_lines",
+        "pid",
+        "force",
+        "host",
+        "handle",
+        "target",
+        "reference",
+        "jobs",
+        "goal",
+    }
 )
 
 
@@ -444,22 +463,27 @@ def _validate_action_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(action, str) or action.strip() not in _ALLOWED_ACTIONS:
         raise ValueError("无效的控制台操作")
     clean: dict[str, Any] = {"action": action.strip()}
-    for str_key in ("path", "job_id", "report_path"):
+    for str_key in (
+        "path",
+        "job_id",
+        "report_path",
+        "host",
+        "handle",
+        "target",
+        "reference",
+        "goal",
+    ):
         val = payload.get(str_key)
         if val is not None:
             if not isinstance(val, str):
                 raise ValueError(f"{str_key} 必须是字符串")
             clean[str_key] = val
-    max_lines = payload.get("max_lines")
-    if max_lines is not None:
-        if type(max_lines) is not int or max_lines < 1:
-            raise ValueError("max_lines 必须是正整数")
-        clean["max_lines"] = max_lines
-    pid = payload.get("pid")
-    if pid is not None:
-        if type(pid) is not int or pid < 1:
-            raise ValueError("pid 必须是正整数")
-        clean["pid"] = pid
+    for int_key in ("max_lines", "pid", "jobs"):
+        val = payload.get(int_key)
+        if val is not None:
+            if type(val) is not int or val < 1:
+                raise ValueError(f"{int_key} 必须是正整数")
+            clean[int_key] = val
     force = payload.get("force")
     if force is not None:
         if not isinstance(force, bool):
@@ -860,19 +884,31 @@ class ConsoleHttpServer:
                         return
 
                     try:
-                        act_timeout = (
-                            120.0 if req["action"] == "extract_hier_utilization" else 20.0
-                        )
+                        act_name = req["action"]
+                        if act_name in {"remote_submit", "remote_fetch"}:
+                            act_timeout = 180.0
+                        elif act_name in {"extract_hier_utilization"}:
+                            act_timeout = 120.0
+                        elif act_name in {"remote_probe", "remote_refresh", "remote_logs"}:
+                            act_timeout = 35.0
+                        else:
+                            act_timeout = 20.0
                         _, structured = parent._run_coro(
                             lambda: execute_console_action(
                                 app_ctx,
-                                action=req["action"],
+                                action=act_name,
                                 path=req.get("path"),
                                 job_id=req.get("job_id"),
                                 report_path=req.get("report_path"),
                                 max_lines=req.get("max_lines", 300),
                                 pid=req.get("pid"),
                                 force=bool(req.get("force", False)),
+                                host=req.get("host"),
+                                handle=req.get("handle"),
+                                target=req.get("target"),
+                                reference=req.get("reference"),
+                                jobs=req.get("jobs"),
+                                goal=req.get("goal"),
                             ),
                             timeout=act_timeout,
                         )

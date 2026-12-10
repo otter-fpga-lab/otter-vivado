@@ -947,10 +947,13 @@ function buildItems(state) {
 
   for (const job of state.batch_jobs || []) {
     const isOoc = job.kind === "ooc_synth";
+    const isRemoteHost = Boolean(job.is_remote_host);
     const isExt = Boolean(job.external);
     const isLocalOwner = job.is_local_owner !== false;
     const role = job.job_role || (isOoc ? "ooc_synth" : "full_build");
-    const scriptLabel = job.script_label || basename(job.tcl_path) || (isOoc ? "OOC 综合" : "Batch Tcl");
+    const scriptLabel =
+      job.script_label ||
+      (isRemoteHost ? `Linux · ${job.remote_host || "remote"}` : basename(job.tcl_path) || (isOoc ? "OOC 综合" : "Batch Tcl"));
     const pipeBuildEl =
       typeof job.pipeline?.build_elapsed_sec === "number" ? job.pipeline.build_elapsed_sec : null;
     const bestEl =
@@ -963,17 +966,26 @@ function buildItems(state) {
       uid: `job:${job.job_id}`,
       jobId: job.job_id,
       category: "batch_job",
-      categoryLabel: isExt ? "外部运行" : "Batch / OOC",
-      kindBadge: isExt
-        ? isOoc
-          ? "外部 OOC"
-          : "外部构建"
-        : isOoc
-          ? "OOC 综合"
-          : role === "aux_script"
-            ? "辅助脚本"
-            : "工程构建",
+      categoryLabel: isRemoteHost ? "远程 Linux" : isExt ? "外部运行" : "Batch / OOC",
+      kindBadge: isRemoteHost
+        ? `Linux · ${job.remote_host || "remote"}`
+        : isExt
+          ? isOoc
+            ? "外部 OOC"
+            : "外部构建"
+          : isOoc
+            ? "OOC 综合"
+            : role === "aux_script"
+              ? "辅助脚本"
+              : "工程构建",
       isExternal: isExt,
+      isRemoteHost,
+      remoteHost: job.remote_host || "",
+      remoteHandle: job.remote_handle || "",
+      remoteState: job.remote_state || "",
+      remoteTarget: job.remote_target || "",
+      fetchedDir: job.fetched_dir || "",
+      canFetch: Boolean(job.can_fetch),
       clientSource: job.client || (isLocalOwner ? localClient : "外部"),
       isLocalOwner,
       isRemote: !isLocalOwner,
@@ -981,7 +993,9 @@ function buildItems(state) {
       vivadoPid: typeof job.pid === "number" ? job.pid : null,
       goal: job.goal || "",
       title: job.top || job.project || basename(job.tcl_path) || job.job_id,
-      subtitle: `${job.part || job.project || "未指定 Part"} · ${isExt ? `PID ${job.pid}` : job.job_id}`,
+      subtitle: isRemoteHost
+        ? `${job.remote_host || "linux"} · ${job.remote_target || "bitstream"} · ${job.remote_state || job.status || ""}`
+        : `${job.part || job.project || "未指定 Part"} · ${isExt ? `PID ${job.pid}` : job.job_id}`,
       status: job.status || "unknown",
       top: job.top || "",
       part: job.part || "",
@@ -2161,16 +2175,38 @@ function renderPaneBar(item) {
     metaEl.textContent = parts.filter(Boolean).join(" · ") || item.kindBadge || "";
   }
 
-  const canCancel = item.category === "batch_job" && item.status === "running" && !item.isExternal;
+  const canCancel =
+    item.category === "batch_job" && item.status === "running" && !item.isExternal && !item.isRemoteHost;
   const canKillExt = Boolean(item.isExternal && typeof item.pid === "number" && item.pid > 0);
   const canRemove = item.category === "inspected";
+  const isRemoteHostItem = Boolean(item.isRemoteHost && item.remoteHandle);
+  const remoteHostsList = Array.isArray(ui.state?.remote_hosts?.hosts)
+    ? ui.state.remote_hosts.hosts
+    : [];
+  const defaultRemoteHost = remoteHostsList.length ? remoteHostsList[0] : null;
+  const localProjectForRemote =
+    !isRemoteHostItem && defaultRemoteHost
+      ? item.xprPath || item._projectGroup?.projectContext?.project_root || ""
+      : "";
   const openDirTarget =
+    (isRemoteHostItem && item.fetchedDir) ||
     item._projectGroup?.projectContext?.project_root ||
     (item.xprPath ? parentDirOf(item.xprPath) : "") ||
     item.outputDir ||
     "";
-  const openDirLabel = item.xprPath || item._projectGroup?.projectContext?.project_root ? "打开工程目录" : "打开输出目录";
-  const copyTarget = item.xprPath || item.outputDir || item.logPath || item.targetPath || "";
+  const openDirLabel =
+    isRemoteHostItem && item.fetchedDir
+      ? "打开产物目录"
+      : item.xprPath || item._projectGroup?.projectContext?.project_root
+        ? "打开工程目录"
+        : "打开输出目录";
+  const copyTarget =
+    (isRemoteHostItem ? item.fetchedDir || item.remoteHandle : "") ||
+    item.xprPath ||
+    item.outputDir ||
+    item.logPath ||
+    item.targetPath ||
+    "";
   const isMcp = ui.transportMode === "mcp";
   const canSendMsg = isMcp && Boolean(ui.hostCaps?.message);
   const canUpdateCtx = isMcp && Boolean(ui.hostCaps?.updateModelContext);
@@ -2178,9 +2214,14 @@ function renderPaneBar(item) {
   if (actsEl) {
     const extKillPending = canKillExt && ui.pendingKillPid === item.pid;
     const extKilling = canKillExt && ui.killingPid === item.pid;
+    const busyRemote = Boolean(ui.remoteBusyHandle && ui.remoteBusyHandle === item.remoteHandle);
     actsEl.innerHTML = `
       ${canCancel ? `<button type="button" class="btn destructive" id="hero-cancel-btn">中止任务</button>` : ""}
       ${canKillExt ? `<button type="button" class="btn destructive${extKillPending || extKilling ? " confirming" : ""}" id="hero-kill-ext-btn"${extKilling ? " disabled" : ""}>${extKilling ? "终止中…" : extKillPending ? "确认终止?" : "终止进程"}</button>` : ""}
+      ${isRemoteHostItem ? `<button type="button" class="btn" id="hero-remote-refresh-btn"${busyRemote ? " disabled" : ""}>${busyRemote ? "同步中…" : "刷新远端"}</button>` : ""}
+      ${isRemoteHostItem ? `<button type="button" class="btn" id="hero-remote-logs-btn"${busyRemote ? " disabled" : ""}>远端日志</button>` : ""}
+      ${isRemoteHostItem && item.canFetch ? `<button type="button" class="btn${item.fetchedDir ? "" : " primary"}" id="hero-remote-fetch-btn"${busyRemote ? " disabled" : ""}>${item.fetchedDir ? "重新取回" : "一键取回产物"}</button>` : ""}
+      ${localProjectForRemote ? `<button type="button" class="btn" id="hero-remote-submit-btn" title="${escapeHtml(`提交到 Linux 主机 ${defaultRemoteHost.name} 编译（自动增量）`)}"${ui.remoteSubmitting ? " disabled" : ""}>${ui.remoteSubmitting ? "提交中…" : escapeHtml(`发往 Linux (${defaultRemoteHost.name})`)}</button>` : ""}
       ${canRemove ? `<button type="button" class="btn" id="hero-remove-btn">移除</button>` : ""}
       ${openDirTarget ? `<button type="button" class="btn" id="hero-open-dir-btn" title="${escapeHtml(`在资源管理器打开：${openDirTarget}`)}">${escapeHtml(openDirLabel)}</button>` : ""}
       ${copyTarget ? `<button type="button" class="btn" id="hero-copy-btn" title="${escapeHtml(`复制路径：${copyTarget}`)}">复制路径</button>` : ""}
@@ -2194,6 +2235,18 @@ function renderPaneBar(item) {
   }
   if (canKillExt) {
     byId("hero-kill-ext-btn")?.addEventListener("click", () => handleProcKillClick(item.pid));
+  }
+  if (isRemoteHostItem) {
+    byId("hero-remote-refresh-btn")?.addEventListener("click", () => handleRemoteRefresh(item.remoteHandle));
+    byId("hero-remote-logs-btn")?.addEventListener("click", () => handleRemoteLogs(item.remoteHandle));
+    if (item.canFetch) {
+      byId("hero-remote-fetch-btn")?.addEventListener("click", () => handleRemoteFetch(item.remoteHandle));
+    }
+  }
+  if (localProjectForRemote && defaultRemoteHost) {
+    byId("hero-remote-submit-btn")?.addEventListener("click", () =>
+      handleRemoteSubmit(defaultRemoteHost.name, localProjectForRemote)
+    );
   }
   if (canRemove) {
     byId("hero-remove-btn")?.addEventListener("click", () => handleRemoveInspected(item.targetPath));
@@ -4611,10 +4664,67 @@ function renderSessionsTab() {
         .join("")
     : `<tr><td colspan="3" class="muted">未检测到本地 Vivado 安装。</td></tr>`;
 
+  const remHosts = ui.state?.remote_hosts || null;
+  const remList = Array.isArray(remHosts?.hosts) ? remHosts.hosts : [];
+  const remoteHostsRowsHtml = remList.length
+    ? remList
+        .map((h) => {
+          const probe = h.last_probe || null;
+          const probeBadge = !probe
+            ? `<span class="kind-chip">未探测</span>`
+            : probe.ok
+              ? `<span class="kind-chip" data-tone="ok">在线 · ${probe.disk_free_gib ?? "?"} GiB · ${probe.latency_ms ?? 0}ms</span>`
+              : `<span class="kind-chip" data-tone="warn">不可达</span>`;
+          const versions = (h.vivado_versions || []).join(", ") || "—";
+          const transfer = h.has_shared ? `SMB (${h.shared_windows_root || "共享盘"})` : "SSH / SCP";
+          const probing = ui.probingRemoteHost === h.name;
+          return `
+            <div class="proc-row" data-orphan="false">
+              <div class="proc-main">
+                <div class="proc-title-line">
+                  <span class="proc-name mono">${escapeHtml(h.name)}</span>
+                  <span class="kind-chip mono">ssh:${escapeHtml(h.ssh_alias || "-")}</span>
+                  <span class="kind-chip">Vivado ${escapeHtml(versions)}</span>
+                  <span class="kind-chip">-jobs ${escapeHtml(h.max_jobs)} · 队列 ${escapeHtml(h.max_parallel_builds)}</span>
+                  ${probeBadge}
+                </div>
+                <div class="proc-meta-line">
+                  <span class="mono">${escapeHtml(h.work_root || "")}</span>
+                  <span>${escapeHtml(transfer)}</span>
+                  ${probe && !probe.ok && probe.error ? `<span data-tone="warn">${escapeHtml(probe.error)}</span>` : ""}
+                </div>
+              </div>
+              <div class="proc-actions">
+                <button type="button" class="btn sm" data-remote-probe="${escapeHtml(h.name)}"${probing ? " disabled" : ""}>${probing ? "探测中…" : "探测主机"}</button>
+                <button type="button" class="btn sm" data-remote-sync="${escapeHtml(h.name)}"${probing ? " disabled" : ""}>同步记录</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="group-pad">
+        <p class="muted">尚未配置远程 Linux 编译主机。将示例文件复制为 <span class="mono">${escapeHtml(remHosts?.config_path || "config/remote-hosts.local.json")}</span> 并填入 SSH 别名与 Linux Vivado 路径后，即可在此实时监控远程编译并一键取回 .bit/.xsa。</p>
+        ${remHosts?.error ? `<p class="muted" data-tone="warn">配置校验提示：${escapeHtml(remHosts.error)}</p>` : ""}
+        <div class="group-head-actions">
+          ${remHosts?.config_path ? `<button type="button" class="btn sm" id="btn-copy-remote-cfg">复制配置路径</button>` : ""}
+          ${remHosts?.example_path ? `<button type="button" class="btn sm" id="btn-copy-remote-example">复制模板路径</button>` : ""}
+        </div>
+      </div>`;
+  const remoteHostsSectionHtml = `
+      <div>
+        <div class="group-head">
+          <span>远程 Linux 编译主机</span>
+          <span class="group-head-sub">${remList.length ? `${remList.length} 台已配置 · 活跃 ${Number(remHosts?.active_builds || 0)} 个` : "未配置"}</span>
+        </div>
+        <div class="group">${remoteHostsRowsHtml}</div>
+      </div>
+    `;
+
   el.innerHTML = `
     <div class="stack">
       ${sysOverviewHtml}
       ${concurrencySectionHtml}
+      ${remoteHostsSectionHtml}
 
       <div>
         <div class="group-head">
@@ -4691,6 +4801,20 @@ function renderSessionsTab() {
     });
   }
   byId("btn-ensure-console-web")?.addEventListener("click", handleEnsureLocalWeb);
+  byId("btn-copy-remote-cfg")?.addEventListener("click", () => {
+    const p = ui.state?.remote_hosts?.config_path;
+    if (p) copyText(p);
+  });
+  byId("btn-copy-remote-example")?.addEventListener("click", () => {
+    const p = ui.state?.remote_hosts?.example_path;
+    if (p) copyText(p);
+  });
+  for (const btn of el.querySelectorAll("[data-remote-probe]")) {
+    btn.addEventListener("click", () => handleRemoteProbe(btn.dataset.remoteProbe));
+  }
+  for (const btn of el.querySelectorAll("[data-remote-sync]")) {
+    btn.addEventListener("click", () => handleRemoteSync(btn.dataset.remoteSync));
+  }
 }
 
 function updateTabVisibility(item) {
@@ -5003,9 +5127,17 @@ async function transportRunAction(args) {
     }
     return data;
   }
+  const baseKeys = new Set(["action", "path", "job_id", "report_path", "max_lines", "pid", "force"]);
+  const mcpArgs = {};
+  const extra = {};
+  for (const [k, v] of Object.entries(args || {})) {
+    if (baseKeys.has(k)) mcpArgs[k] = v;
+    else if (v !== undefined) extra[k] = v;
+  }
+  if (Object.keys(extra).length) mcpArgs.extra = extra;
   const res = await app.callServerTool({
     name: "vivado_console_action",
-    arguments: args,
+    arguments: mcpArgs,
   });
   const sc = res?.structuredContent;
   if (res?.isError || sc?.error) {
@@ -5222,6 +5354,113 @@ async function handleCancelJob(jobId) {
     showToast(`已取消任务 ${jobId}`, "info");
   } catch (err) {
     showToast(`取消任务失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleRemoteProbe(host) {
+  if (!host || ui.probingRemoteHost) return;
+  ui.probingRemoteHost = host;
+  if (ui.activeTab === "sessions") renderSessionsTab();
+  try {
+    const sc = await transportRunAction({ action: "remote_probe", host });
+    if (sc?.state) applyIncomingState(sc.state);
+    const ok = Boolean(sc?.probe?.ok);
+    showToast(sc?.message || (ok ? `主机 ${host} 在线` : `主机 ${host} 探测失败`), ok ? "success" : "error");
+  } catch (err) {
+    showToast(`探测远程主机失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.probingRemoteHost = "";
+    if (ui.activeTab === "sessions") renderSessionsTab();
+  }
+}
+
+async function handleRemoteSync(host) {
+  if (!host || ui.probingRemoteHost) return;
+  ui.probingRemoteHost = host;
+  if (ui.activeTab === "sessions") renderSessionsTab();
+  try {
+    const sc = await transportRunAction({ action: "remote_refresh", host });
+    if (sc?.state) applyIncomingState(sc.state);
+    showToast(sc?.message || `已同步 ${host} 远端构建记录`, "success");
+  } catch (err) {
+    showToast(`同步远端记录失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.probingRemoteHost = "";
+    if (ui.activeTab === "sessions") renderSessionsTab();
+  }
+}
+
+async function handleRemoteSubmit(host, projectPath) {
+  if (!host || !projectPath || ui.remoteSubmitting) return;
+  ui.remoteSubmitting = true;
+  renderAll();
+  try {
+    const sc = await transportRunAction({
+      action: "remote_submit",
+      host,
+      path: projectPath,
+      target: "bitstream",
+      reference: "auto",
+    });
+    if (sc?.state) applyIncomingState(sc.state);
+    showToast(sc?.message || `已提交到 Linux 主机 ${host}`, "success");
+  } catch (err) {
+    showToast(`提交远程编译失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.remoteSubmitting = false;
+    renderAll();
+  }
+}
+
+async function handleRemoteRefresh(handle) {
+  if (!handle || ui.remoteBusyHandle) return;
+  ui.remoteBusyHandle = handle;
+  renderAll();
+  try {
+    const sc = await transportRunAction({ action: "remote_refresh", handle });
+    if (sc?.state) applyIncomingState(sc.state);
+    showToast(sc?.message || "已刷新远端构建状态", "info");
+  } catch (err) {
+    showToast(`刷新远端状态失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.remoteBusyHandle = "";
+    renderAll();
+  }
+}
+
+async function handleRemoteFetch(handle) {
+  if (!handle || ui.remoteBusyHandle) return;
+  ui.remoteBusyHandle = handle;
+  renderAll();
+  try {
+    const sc = await transportRunAction({ action: "remote_fetch", handle });
+    if (sc?.state) applyIncomingState(sc.state);
+    showToast(sc?.message || "已取回远端产物", "success");
+  } catch (err) {
+    showToast(`取回远端产物失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.remoteBusyHandle = "";
+    renderAll();
+  }
+}
+
+async function handleRemoteLogs(handle) {
+  if (!handle || ui.remoteBusyHandle) return;
+  ui.remoteBusyHandle = handle;
+  renderAll();
+  try {
+    const sc = await transportRunAction({ action: "remote_logs", handle, max_lines: 120 });
+    if (sc?.report) {
+      ui.reportView = sc.report;
+      ui.activeTab = "reports";
+      renderAll();
+      showToast("已加载远端最新日志", "info");
+    }
+  } catch (err) {
+    showToast(`读取远端日志失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.remoteBusyHandle = "";
+    renderAll();
   }
 }
 

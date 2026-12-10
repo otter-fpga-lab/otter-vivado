@@ -1,6 +1,6 @@
 # 远程 Vivado 构建
 
-`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。当前没有远程构建 MCP 工具；智能体有命令执行能力时使用同一 CLI，不把 `run_tcl` 当作远程入口。
+`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/status/fetch/logs`）、`run_batch_tcl(xpr_build={..., host: ...})`、CLI `run-batch --flow xpr_build --host <alias>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（远端构建记录自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把 `run_tcl` 当作远程入口。
 
 ## 本机入口与配置
 

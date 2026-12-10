@@ -25,6 +25,15 @@ from vivado_mcp.concurrency import (
 )
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
+from vivado_mcp.remote_bridge import (
+    fetch_remote_artifacts,
+    list_remote_hosts,
+    list_tracked_remote_builds,
+    probe_remote_host,
+    read_remote_build_logs,
+    refresh_remote_build,
+    submit_remote_xpr_build,
+)
 from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
@@ -32,7 +41,10 @@ from vivado_mcp.system_telemetry import (
     get_host_commit_memory,
 )
 from vivado_mcp.tools.console_app_tools import BUILD_CARD_URI
-from vivado_mcp.xpr_build_flow import build_xpr_build_tcl
+from vivado_mcp.xpr_build_flow import (
+    build_fast_bit_first_resume_tcl,
+    build_xpr_build_tcl,
+)
 
 DEFAULT_MAX_MCP_WAIT_SECONDS = 45
 ENV_MAX_MCP_WAIT_SEC = "OTTER_VIVADO_MAX_MCP_WAIT_SEC"
@@ -303,26 +315,69 @@ async def run_batch_tcl(
     skip_preflight: bool = False,
     ctx: Context = None,
 ) -> str:
-    """托管运行 ``vivado -mode batch``（profile、BOM 剥离、``goal``、``create_project -force``
-    护栏），返回紧凑摘要；长构建 ``wait=False`` 后挂 ``watch_cmd``。已有 .xpr 构建免写 Tcl：
-    ``xpr_build={xpr, from:auto|synth|impl(只改XDC), to_step, export_xsa}``。写工程前先预检。"""
+    """托管运行 ``vivado -mode batch``，返回紧凑摘要；长构建 ``wait=False`` 后挂 ``watch_cmd``。
+    免手写 Tcl：``xpr_build={xpr, from, to_step, export_xsa, incremental, route_mode, host}``。"""
     try:
+        heap_retry_tcl: str | None = None
         if xpr_build:
             if tcl_file or tcl_content:
                 raise ValueError("xpr_build 时不要再传 tcl_file/tcl_content")
             spec = dict(xpr_build)
             if not spec.get("xpr"):
                 raise ValueError("xpr_build 需要 xpr（.xpr 工程路径）")
+            remote_host = str(spec.get("host") or "").strip()
+            if remote_host:
+                rem_target = str(spec.get("target") or spec.get("to_step") or "bitstream")
+                rem_ref = spec.get("reference")
+                if rem_ref is None and str(spec.get("incremental") or "").lower() == "auto":
+                    rem_ref = "auto"
+                res = await asyncio.to_thread(
+                    submit_remote_xpr_build,
+                    remote_host,
+                    spec["xpr"],
+                    workspace=spec.get("workspace"),
+                    target=rem_target,
+                    reference=rem_ref,
+                    jobs=spec.get("jobs"),
+                    goal=goal or "",
+                    skip_preflight=skip_preflight,
+                )
+                if res.get("handle"):
+                    curl = _console_url(ctx, f"remote:{res['handle']}")
+                    if curl:
+                        res["console_url"] = curl
+                return _json_compact(res)
             start = str(spec.get("from") or spec.get("start") or "auto")
             to_step = str(spec.get("to_step") or "write_bitstream")
+            incremental = str(spec.get("incremental") or "keep")
+            route_mode = str(spec.get("route_mode") or "safe")
+            route_threads = int(spec.get("route_threads") or 4)
             tcl_content = build_xpr_build_tcl(
                 spec["xpr"],
                 start=start,
                 to_step=to_step,
                 export_xsa=bool(spec.get("export_xsa", False)),
+                xsa_path=spec.get("xsa_path"),
                 jobs=spec.get("jobs"),
+                incremental=incremental,
+                route_mode=route_mode,
+                route_threads=route_threads,
             )
-            goal = goal or f"xpr_build from={start} to={to_step}"
+            if route_mode.strip().lower() == "fast_bit_first" and to_step != "synth":
+                eff_resume_step = (
+                    "write_bitstream"
+                    if to_step in {"bit", "bitstream", "write_bitstream"}
+                    else to_step
+                )
+                heap_retry_tcl = build_fast_bit_first_resume_tcl(
+                    spec["xpr"],
+                    to_step=eff_resume_step,
+                    export_xsa=bool(spec.get("export_xsa", False)),
+                    xsa_path=spec.get("xsa_path"),
+                )
+            mode_tag = f" {route_mode}" if route_mode != "safe" else ""
+            inc_tag = f" incr={incremental}" if incremental != "keep" else ""
+            goal = goal or f"xpr_build from={start} to={to_step}{mode_tag}{inc_tag}"
         preflight_res: dict[str, Any] | None = None
         if not skip_preflight:
             target = preflight_target(
@@ -368,6 +423,7 @@ async def run_batch_tcl(
             notrace=notrace,
             allow_destructive_create_project=allow_destructive_create_project,
             goal=goal,
+            heap_crash_retry_tcl=heap_retry_tcl,
         )
         timed_out = False
         watch_info: dict[str, Any] | None = None
@@ -512,8 +568,8 @@ async def get_batch_job(
     mem_guard: bool = True,
     ctx: Context = None,
 ) -> str:
-    """查询、等待（wait_seconds 0~1800；跨宿主防 MCP -32001 超时建议单次 <=45s 分段续等或改用
-    ``vivado-mcp watch``，含 10s 心跳与卡死/早错/内存早醒）或取消批处理/OOC 任务。"""
+    """查询、等待（<=45s 或用 ``vivado-mcp watch``，含早错/卡死/内存早醒）
+    或取消批处理任务。"""
     try:
         registry = _registry(ctx)
         tail_limit = max(0, min(int(log_tail_lines), 200))
@@ -751,4 +807,119 @@ async def get_build_summary(
                 overview["active_projects"].pop()
         return _json_compact(overview)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+        return _error_json(exc)
+
+
+@mcp.tool()
+async def remote_build(
+    action: str = "hosts",
+    host: str = "",
+    project: str = "",
+    handle: str = "",
+    options: dict[str, Any] | None = None,
+    ctx: Context = None,
+) -> str:
+    """Linux 远程 Vivado（同步 18765 控制台）。action: hosts/probe/submit/status/fetch/logs；
+    options: target/reference/workspace/jobs/output_dir/tail_lines/goal/skip_preflight。"""
+    try:
+        opts = dict(options or {})
+        act = (action or "hosts").strip().lower()
+        target = str(opts.get("target") or "bitstream")
+        reference = opts.get("reference")
+        workspace = opts.get("workspace")
+        jobs = opts.get("jobs")
+        output_dir = opts.get("output_dir")
+        tail_lines = int(opts.get("tail_lines") or 40)
+        goal = str(opts.get("goal") or "")
+        skip_preflight = bool(opts.get("skip_preflight", False))
+        if act == "hosts":
+            data = await asyncio.to_thread(list_remote_hosts)
+            tracked = await asyncio.to_thread(list_tracked_remote_builds, host=host, limit=10)
+            data["recent_builds"] = [
+                {
+                    "handle": b.get("handle", ""),
+                    "host": b.get("host", ""),
+                    "project": b.get("project", ""),
+                    "state": b.get("state", ""),
+                    "target": b.get("target", ""),
+                    "fetched_dir": b.get("fetched_dir", ""),
+                }
+                for b in tracked
+            ]
+            return _json_compact(data)
+        if act == "probe":
+            if not host or not host.strip():
+                raise ValueError("action=probe 需要 host")
+            return _json_compact(await asyncio.to_thread(probe_remote_host, host.strip()))
+        if act == "submit":
+            if not host or not host.strip() or not project or not project.strip():
+                raise ValueError("action=submit 需要 host 和 project（工程目录或 .xpr）")
+            res = await asyncio.to_thread(
+                submit_remote_xpr_build,
+                host.strip(),
+                project.strip(),
+                workspace=workspace,
+                target=target,
+                reference=reference,
+                jobs=jobs,
+                goal=goal,
+                skip_preflight=skip_preflight,
+            )
+            if res.get("handle"):
+                curl = _console_url(ctx, f"remote:{res['handle']}")
+                if curl:
+                    res["console_url"] = curl
+            return _json_compact(res)
+        if act == "status":
+            if handle and handle.strip():
+                res = await asyncio.to_thread(
+                    refresh_remote_build,
+                    handle.strip(),
+                    include_logs=True,
+                    tail_lines=max(10, min(tail_lines, 200)),
+                )
+                curl = _console_url(ctx, f"remote:{res['handle']}")
+                if curl:
+                    res["console_url"] = curl
+                return _json_compact(res)
+            tracked = await asyncio.to_thread(list_tracked_remote_builds, host=host, limit=20)
+            return _json_compact(
+                {
+                    "count": len(tracked),
+                    "builds": [
+                        {
+                            "handle": b.get("handle", ""),
+                            "host": b.get("host", ""),
+                            "project": b.get("project", ""),
+                            "state": b.get("state", ""),
+                            "current_phase": b.get("current_phase", ""),
+                            "fetched_dir": b.get("fetched_dir", ""),
+                        }
+                        for b in tracked
+                    ],
+                }
+            )
+        if act == "fetch":
+            if not handle or not handle.strip():
+                raise ValueError("action=fetch 需要 handle")
+            res = await asyncio.to_thread(
+                fetch_remote_artifacts,
+                handle.strip(),
+                output_dir=output_dir,
+            )
+            return _json_compact(res)
+        if act == "logs":
+            if not handle or not handle.strip():
+                raise ValueError("action=logs 需要 handle")
+            res = await asyncio.to_thread(
+                read_remote_build_logs,
+                handle.strip(),
+                tail_lines=max(10, min(tail_lines, 300)),
+            )
+            return _json_compact(res)
+        raise ValueError(
+            f"不支持的 remote_build action: {action!r}"
+            "（可选 hosts/probe/submit/status/fetch/logs）"
+        )
+    except Exception as exc:
         return _error_json(exc)

@@ -1647,11 +1647,23 @@ def parse_directory_reports(
     priority_dirs: list[str] | None = None,
     max_issues: int = 50,
     log_tail_lines: int = 30,
+    max_log_bytes: int | None = None,
+    skip_other_logs: bool = False,
 ) -> dict[str, Any]:
     """解析输出目录和日志中的时序、资源、诊断、阶段和报告清单。"""
     artifacts = _collect_artifact_files(
         output_dir, extra_log=log_path, priority_dirs=priority_dirs
     )
+    if skip_other_logs:
+        target_log_key = os.path.normcase(str(log_path.resolve())) if log_path else ""
+        filtered: list[tuple[Path, str]] = []
+        for p, rel in artifacts:
+            if p.suffix.lower() in {".log", ".vds", ".vdi"}:
+                if target_log_key and os.path.normcase(str(p.resolve())) == target_log_key:
+                    filtered.append((p, rel))
+            else:
+                filtered.append((p, rel))
+        artifacts = filtered
     check_nonstandard = is_failed if scan_nonstandard is None else bool(scan_nonstandard)
     art_sig_items: list[tuple[str, int, int]] = []
     for path, _ in artifacts:
@@ -1668,6 +1680,8 @@ def parse_directory_reports(
         check_nonstandard,
         int(max_issues),
         int(log_tail_lines),
+        int(max_log_bytes) if max_log_bytes is not None else _MAX_LOG_BYTES,
+        bool(skip_other_logs),
     )
     with _DIR_REPORTS_CACHE_LOCK:
         cached_dir_rep = _DIR_REPORTS_CACHE.get(dir_cache_key)
@@ -1738,7 +1752,8 @@ def parse_directory_reports(
             }
         )
 
-        max_bytes = _MAX_LOG_BYTES if suffix in {".log", ".vds", ".vdi"} else _MAX_RPT_BYTES
+        eff_log_cap = int(max_log_bytes) if max_log_bytes is not None else _MAX_LOG_BYTES
+        max_bytes = eff_log_cap if suffix in {".log", ".vds", ".vdi"} else _MAX_RPT_BYTES
         try:
             text, _ = _read_text_bounded(path, max_bytes)
         except OSError:
@@ -3332,7 +3347,9 @@ class BatchJobRegistry:
                         "命中 Windows 堆/虚拟内存提交上限崩溃 (0xC0000374)："
                         "物理内存可能仍有余量，但多线程路由或可用虚拟提交触发堆损坏；"
                         "建议将 launch_runs -jobs 降至 2、设置 set_param general.maxThreads 4，"
-                        "并在 route_design 前挂单线程钩子 (set_param general.maxThreads 1)。"
+                        "使用 --route-mode fast_fallback（崩后单线程断点续跑）、"
+                        "挂载单线程布线钩子 (set_param general.maxThreads 1)，"
+                        "或卸载到 Linux 远程主机。"
                     )
                 elif job.exit_code in (3221225477, -1073741819, 0xC0000005):
                     forensics["exit_code_hex"] = "0xC0000005"
@@ -3410,11 +3427,14 @@ class BatchJobRegistry:
         *,
         stdout_path: Path | None = None,
         stderr_path: Path | None = None,
+        heap_crash_retry_tcl: str | None = None,
+        retry_context: dict[str, Any] | None = None,
     ) -> None:
         stdout_ring: collections.deque[str] = collections.deque(maxlen=_STDERR_RING_SIZE)
         stderr_ring: collections.deque[str] = collections.deque(maxlen=_STDERR_RING_SIZE)
         drain_out = asyncio.create_task(self._drain_stream(proc.stdout, stdout_ring))
         drain_err = asyncio.create_task(self._drain_stream(proc.stderr, stderr_ring))
+        fallback_note = ""
         try:
             rc = await proc.wait()
             await asyncio.gather(drain_out, drain_err, return_exceptions=True)
@@ -3422,6 +3442,84 @@ class BatchJobRegistry:
                 stdout_ring.extend(await asyncio.to_thread(self._read_stdio_tail_file, stdout_path))
             if not stderr_ring and stderr_path is not None:
                 stderr_ring.extend(await asyncio.to_thread(self._read_stdio_tail_file, stderr_path))
+
+            # 若父进程命中 Windows 0xC0000374 堆崩溃且调用方提供了断点单线程续跑 Tcl，则原地续跑
+            if (
+                rc in (3221226356, -1073740940, 0xC0000374)
+                and job.status != "cancelled"
+                and heap_crash_retry_tcl
+                and retry_context
+            ):
+                log_file_chk = Path(job.log_path) if job.log_path else None
+                bit_already_ready = False
+                if log_file_chk and log_file_chk.is_file():
+                    with contextlib.suppress(OSError):
+                        bit_already_ready = "OTTER_FLOW: bit_ready=1" in log_file_chk.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                if bit_already_ready:
+                    fallback_note = (
+                        "fast_bit_first 已在写 DCP 崩溃前落盘 .bit/.ltx 与报告，跳过重跑"
+                    )
+                else:
+                    job_dir_r = Path(retry_context["job_dir"])
+                    retry_tcl_path = job_dir_r / "heap_fallback_resume.tcl"
+                    retry_log_path = job_dir_r / "vivado_fallback.log"
+                    retry_tcl_path.write_text(
+                        heap_crash_retry_tcl, encoding="utf-8", newline="\n"
+                    )
+                    retry_cmd = build_command(
+                        retry_context["vivado_path"],
+                        retry_tcl_path,
+                        retry_log_path,
+                        [],
+                        notrace=bool(retry_context.get("notrace", True)),
+                    )
+                    with self._lock:
+                        job.current_phase = "0xC0000374 触发单线程断点续跑 (跳过综合/布局)"
+                        self._persist_job(job)
+                    retry_stdout = job_dir_r / "stdout_fallback.log"
+                    retry_stderr = job_dir_r / "stderr_fallback.log"
+                    try:
+                        try:
+                            proc2 = await self._spawn_process(
+                                retry_cmd,
+                                Path(retry_context["cwd_path"]),
+                                retry_context["child_env"],
+                                stdout_path=retry_stdout,
+                                stderr_path=retry_stderr,
+                            )
+                        except TypeError:
+                            proc2 = await self._spawn_process(
+                                retry_cmd,
+                                Path(retry_context["cwd_path"]),
+                                retry_context["child_env"],
+                            )
+                        locked_root = retry_context.get("locked_project_root") or ""
+                        if locked_root:
+                            with contextlib.suppress(OSError):
+                                update_project_lock_pid(
+                                    locked_root,
+                                    job_id=job.job_id,
+                                    pid=getattr(proc2, "pid", None),
+                                    jobs_dir=self.jobs_dir,
+                                )
+                        with self._lock:
+                            job.pid = getattr(proc2, "pid", None)
+                            job.log_path = str(retry_log_path)
+                            self._processes[job.job_id] = proc2
+                            self._persist_job(job)
+                        d2_out = asyncio.create_task(self._drain_stream(proc2.stdout, stdout_ring))
+                        d2_err = asyncio.create_task(self._drain_stream(proc2.stderr, stderr_ring))
+                        rc = await proc2.wait()
+                        await asyncio.gather(d2_out, d2_err, return_exceptions=True)
+                        fallback_note = (
+                            "已自动从 physopt/placed DCP 单线程续跑"
+                            + ("并成功完成" if rc == 0 else f"（退出码 {rc}）")
+                        )
+                    except OSError as retry_exc:
+                        fallback_note = f"尝试单线程断点续跑失败: {retry_exc}"
+
             finished_at = time.time()
             with self._lock:
                 job.finished_at = finished_at
@@ -3537,10 +3635,14 @@ class BatchJobRegistry:
                 forensics = await self._collect_failure_forensics(
                     job, list(stderr_ring), list(stdout_ring)
                 )
+                if fallback_note:
+                    forensics["heap_crash_fallback"] = fallback_note
                 with self._lock:
                     job.forensics = forensics
                     if not job.error_message:
-                        if forensics.get("reason"):
+                        if fallback_note and "落盘" in fallback_note:
+                            job.error_message = fallback_note
+                        elif forensics.get("reason"):
                             job.error_message = str(forensics["reason"])
                         elif job.diagnostics.get("all_issues"):
                             job.error_message = str(
@@ -3548,6 +3650,9 @@ class BatchJobRegistry:
                             )
                         else:
                             job.error_message = f"Vivado 退出码 {rc}"
+            elif fallback_note:
+                with self._lock:
+                    job.forensics = {"heap_crash_fallback": fallback_note}
         except asyncio.CancelledError:
             drain_out.cancel()
             drain_err.cancel()
@@ -3635,6 +3740,7 @@ class BatchJobRegistry:
         goal: str | None = None,
         extra_clock_xdc: tuple[Path, str] | None = None,
         preallocated_job_id: str | None = None,
+        heap_crash_retry_tcl: str | None = None,
     ) -> BatchJob:
         self._ensure_loaded()
         if self._closed:
@@ -3830,6 +3936,18 @@ class BatchJobRegistry:
                     pid=getattr(proc, "pid", None),
                     jobs_dir=self.jobs_dir,
                 )
+        retry_ctx = (
+            {
+                "job_dir": str(job_dir),
+                "vivado_path": resolved_vivado,
+                "cwd_path": str(cwd_path),
+                "child_env": child_env,
+                "notrace": notrace,
+                "locked_project_root": locked_project_root,
+            }
+            if heap_crash_retry_tcl
+            else None
+        )
         with self._lock:
             job.pid = getattr(proc, "pid", None)
             self._processes[job_id] = proc
@@ -3841,6 +3959,8 @@ class BatchJobRegistry:
                     event,
                     stdout_path=stdout_file,
                     stderr_path=stderr_file,
+                    heap_crash_retry_tcl=heap_crash_retry_tcl,
+                    retry_context=retry_ctx,
                 )
             )
         return job

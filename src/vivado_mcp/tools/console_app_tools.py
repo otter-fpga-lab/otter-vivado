@@ -59,6 +59,16 @@ from vivado_mcp.mcp_proxy import (
     request_backend_reload,
     write_worker_proxy_state,
 )
+from vivado_mcp.remote_bridge import (
+    build_console_remote_payload,
+    fetch_remote_artifacts,
+    probe_remote_host,
+    read_remote_build_logs,
+    refresh_remote_build,
+    schedule_active_remote_polls,
+    submit_remote_xpr_build,
+    sync_host_remote_builds,
+)
 
 CONSOLE_APP_URI = "ui://otter-vivado/console.html"
 BUILD_CARD_URI = "ui://otter-vivado/build-card.html"
@@ -97,10 +107,12 @@ _TELEMETRY_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
 _SESSIONS_CACHE: tuple[float, int, list[dict[str, Any]]] | None = None
 _PROJECT_CTX_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
 _ENRICH_ITEM_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_EXT_REPORT_CACHE: dict[str, tuple[float, tuple[int, int], dict[str, Any] | None]] = {}
 _INSTALLS_TTL_SEC = 60.0
 _TELEMETRY_TTL_SEC = 1.5
 _SESSIONS_TTL_SEC = 3.0
 _PROJECT_CTX_TTL_SEC = 5.0
+_EXT_REPORT_TTL_SEC = 15.0
 _ORIG_LIST_VIVADO_INSTALLATIONS = list_vivado_installations
 _ORIG_COLLECT_SYSTEM_TELEMETRY = collect_system_telemetry
 _ORIG_COLLECT_PROJECT_CONTEXT = collect_project_context
@@ -145,6 +157,7 @@ def invalidate_console_caches() -> None:
         _SESSIONS_CACHE = None
         _PROJECT_CTX_CACHE.clear()
         _ENRICH_ITEM_CACHE.clear()
+        _EXT_REPORT_CACHE.clear()
 
 
 def _cached_list_vivado_installations() -> dict[str, Any]:
@@ -503,15 +516,43 @@ def _synthesize_external_vivado_jobs(
 
         parsed_reports: dict[str, Any] | None = None
         if out_dir is not None:
-            with contextlib.suppress(Exception):
-                parsed_reports = parse_directory_reports(
-                    out_dir,
-                    log_path=log_p if (log_p and log_p.is_file()) else None,
-                    is_failed=False,
-                    scan_nonstandard=False,
-                    max_issues=12,
-                    log_tail_lines=25,
-                )
+            eff_log = log_p if (log_p is not None and log_p.is_file()) else None
+            ext_key = f"{out_dir}|{eff_log or ''}"
+            ext_sig = (
+                _quick_path_mtime_sig(str(out_dir)),
+                _quick_path_mtime_sig(str(eff_log)) if eff_log else 0,
+            )
+            now_m = time.monotonic()
+            cached_hit = False
+            with _STATE_CACHE_LOCK:
+                c_entry = _EXT_REPORT_CACHE.get(ext_key)
+                if (
+                    c_entry is not None
+                    and c_entry[1] == ext_sig
+                    and (now_m - c_entry[0]) < _EXT_REPORT_TTL_SEC
+                ):
+                    parsed_reports = copy.deepcopy(c_entry[2])
+                    cached_hit = True
+            if not cached_hit:
+                with contextlib.suppress(Exception):
+                    parsed_reports = parse_directory_reports(
+                        out_dir,
+                        log_path=eff_log,
+                        is_failed=False,
+                        scan_nonstandard=False,
+                        max_issues=12,
+                        log_tail_lines=25,
+                        max_log_bytes=256 * 1024,
+                        skip_other_logs=True,
+                    )
+                with _STATE_CACHE_LOCK:
+                    if len(_EXT_REPORT_CACHE) > 32:
+                        _EXT_REPORT_CACHE.clear()
+                    _EXT_REPORT_CACHE[ext_key] = (
+                        time.monotonic(),
+                        ext_sig,
+                        copy.deepcopy(parsed_reports),
+                    )
 
         if parsed_reports is not None:
             top = top or str(parsed_reports.get("inferred_top") or "")
@@ -1520,9 +1561,21 @@ async def collect_console_state(
     ext_jobs, ext_roots = await asyncio.to_thread(
         _synthesize_external_vivado_jobs, system, batch_jobs
     )
-    _set_external_allowed_roots(ext_roots)
+    remote_store = app_ctx.batch_jobs.jobs_dir.parent / "remote_builds.json"
+    (
+        remote_hosts_info,
+        remote_linux_jobs,
+        remote_fetched_roots,
+        tracked_remote_raw,
+    ) = await asyncio.to_thread(
+        build_console_remote_payload, store_path=remote_store, trigger_bg_poll=False
+    )
+    schedule_active_remote_polls(tracked_remote_raw, store_path=remote_store)
+    _set_external_allowed_roots([*ext_roots, *remote_fetched_roots])
     if ext_jobs:
         batch_jobs = [*ext_jobs, *batch_jobs]
+    if remote_linux_jobs:
+        batch_jobs = [*remote_linux_jobs, *batch_jobs]
     project_contexts = await asyncio.to_thread(
         _enrich_etas_sync, batch_jobs, remote_runs, run_monitors, inspected_targets
     )
@@ -1605,6 +1658,7 @@ async def collect_console_state(
         "run_monitors": run_monitors,
         "batch_jobs": batch_jobs,
         "remote_runs": remote_runs,
+        "remote_hosts": remote_hosts_info,
         "debug_sessions": debug_sessions,
         "inspected_targets": inspected_targets,
         "project_contexts": project_contexts,
@@ -2054,6 +2108,12 @@ async def execute_console_action(
     max_lines: int = 300,
     pid: int | None = None,
     force: bool = False,
+    host: str | None = None,
+    handle: str | None = None,
+    target: str | None = None,
+    reference: str | None = None,
+    jobs: int | None = None,
+    goal: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """执行控制台交互操作并返回 ``(text_summary, structured_payload)``。"""
     act = (action or "").strip()
@@ -2066,6 +2126,10 @@ async def execute_console_action(
         "kill_process",
         "kill_all_orphans",
         "cleanup_stale_registry",
+        "remote_probe",
+        "remote_submit",
+        "remote_refresh",
+        "remote_fetch",
     }:
         invalidate_console_caches()
     if act == "inspect_path":
@@ -2292,6 +2356,100 @@ async def execute_console_action(
             **res,
         }
 
+    remote_store = app_ctx.batch_jobs.jobs_dir.parent / "remote_builds.json"
+    if act == "remote_probe":
+        if not host or not host.strip():
+            raise ValueError("remote_probe 操作需要传入 host")
+        res = await asyncio.to_thread(probe_remote_host, host.strip())
+        state, _, _ = await collect_console_state(app_ctx)
+        msg = (
+            f"主机 {res['host']} 在线（剩余 {res.get('disk_free_gib')} GiB）"
+            if res.get("ok")
+            else f"主机 {res['host']} 探测失败：{res.get('error') or '不可达'}"
+        )
+        return msg, {"action": act, "probe": res, "message": msg, "state": state}
+
+    if act == "remote_submit":
+        if not host or not host.strip() or not path or not path.strip():
+            raise ValueError("remote_submit 操作需要传入 host 和 path（工程目录或 .xpr）")
+        res = await asyncio.to_thread(
+            submit_remote_xpr_build,
+            host.strip(),
+            path.strip(),
+            target=target or "bitstream",
+            reference=reference,
+            jobs=jobs,
+            goal=goal or "",
+            store_path=remote_store,
+        )
+        if not res.get("ok"):
+            pf_errs = (res.get("preflight") or {}).get("errors") or []
+            detail = pf_errs[0].get("msg") if pf_errs and isinstance(pf_errs[0], dict) else ""
+            err_msg = (
+                res.get("error")
+                or (f"本地预检拦截：{detail}" if detail else res.get("status"))
+                or "远程预检或提交未通过"
+            )
+            raise ValueError(str(err_msg))
+        state, _, _ = await collect_console_state(app_ctx)
+        state["selected_job_id"] = f"remote:{res['handle']}"
+        msg = f"已提交至 Linux 主机 {res['host']}：{res['handle']}"
+        return msg, {"action": act, "submission": res, "message": msg, "state": state}
+
+    if act == "remote_refresh":
+        if handle and handle.strip():
+            res = await asyncio.to_thread(
+                refresh_remote_build,
+                handle.strip(),
+                include_logs=True,
+                tail_lines=40,
+                store_path=remote_store,
+            )
+            state, _, _ = await collect_console_state(app_ctx)
+            msg = f"远端状态 {res.get('state', 'UNKNOWN')} · {res.get('current_phase', '')}"
+            return msg, {"action": act, "remote": res, "message": msg, "state": state}
+        if host and host.strip():
+            res = await asyncio.to_thread(
+                sync_host_remote_builds, host.strip(), store_path=remote_store
+            )
+            state, _, _ = await collect_console_state(app_ctx)
+            msg = f"已从 {host.strip()} 同步 {res.get('synced', 0)} 条远端构建记录"
+            return msg, {"action": act, "sync": res, "message": msg, "state": state}
+        raise ValueError("remote_refresh 操作需要传入 handle 或 host")
+
+    if act == "remote_fetch":
+        if not handle or not handle.strip():
+            raise ValueError("remote_fetch 操作需要传入 handle")
+        res = await asyncio.to_thread(
+            fetch_remote_artifacts,
+            handle.strip(),
+            output_dir=path,
+            store_path=remote_store,
+        )
+        state, _, _ = await collect_console_state(app_ctx)
+        msg = f"已取回 {res.get('artifact_count', 0)} 个产物至 {res.get('fetched_dir', '')}"
+        return msg, {"action": act, "fetch": res, "message": msg, "state": state}
+
+    if act == "remote_logs":
+        if not handle or not handle.strip():
+            raise ValueError("remote_logs 操作需要传入 handle")
+        res = await asyncio.to_thread(
+            read_remote_build_logs,
+            handle.strip(),
+            tail_lines=max(20, min(int(max_lines or 80), 300)),
+        )
+        return f"logs {res['handle']}", {
+            "action": act,
+            "report": {
+                "name": f"{res['host']} · vivado-driver.log",
+                "path": res["handle"],
+                "text": res["text"],
+                "total_lines": res["tail_lines"],
+                "shown_lines": res["tail_lines"],
+                "truncated": False,
+            },
+        }
+
     raise ValueError(f"不支持的控制台操作: {act!r}")
 
 
@@ -2407,11 +2565,12 @@ async def vivado_console_action(
     max_lines: int = 300,
     pid: int | None = None,
     force: bool = False,
+    extra: dict[str, Any] | None = None,
     ctx: Context = None,
 ) -> CallToolResult:
-    """App-only：执行控制台交互操作（离线检视、移除、受限报告预览、取消任务、
-    清理记录、终止孤儿 EDA 进程、后端热重载、本机服务/浏览器打开）。"""
+    """App-only：执行控制台操作。"""
     app_ctx = get_app_context(ctx)
+    ex = dict(extra or {})
     try:
         summary, structured = await execute_console_action(
             app_ctx,
@@ -2422,6 +2581,12 @@ async def vivado_console_action(
             max_lines=max_lines,
             pid=pid,
             force=force,
+            host=ex.get("host"),
+            handle=ex.get("handle"),
+            target=ex.get("target"),
+            reference=ex.get("reference"),
+            jobs=ex.get("jobs"),
+            goal=ex.get("goal"),
         )
         return CallToolResult(
             content=[TextContent(type="text", text=summary)],

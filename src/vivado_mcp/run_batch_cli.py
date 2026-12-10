@@ -23,6 +23,7 @@ from pathlib import Path
 from vivado_mcp.batch_jobs import BatchJobRegistry
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
+from vivado_mcp.remote_bridge import submit_remote_xpr_build
 from vivado_mcp.watch_cli import (
     _NON_TTY_HEARTBEAT_SEC,
     _parse_auto_or_int,
@@ -30,7 +31,11 @@ from vivado_mcp.watch_cli import (
     format_terminal_progress_bar,
 )
 from vivado_mcp.watch_engine import watch_target_async
-from vivado_mcp.xpr_build_flow import build_xpr_build_tcl
+from vivado_mcp.xpr_build_flow import (
+    XPR_ROUTE_MODES,
+    build_fast_bit_first_resume_tcl,
+    build_xpr_build_tcl,
+)
 
 
 class _RunBatchArgumentParser(argparse.ArgumentParser):
@@ -63,6 +68,39 @@ def add_run_batch_arguments(parser: argparse.ArgumentParser) -> argparse.Argumen
     )
     parser.add_argument("--export-xsa", action="store_true", help="实现后导出 XSA。")
     parser.add_argument("--jobs", type=int, default=None, help="launch_runs -jobs（默认 ≤ 8）。")
+    parser.add_argument(
+        "--incremental",
+        default="keep",
+        help=(
+            "增量参考 DCP：keep=保持原设置；auto=缓存快照并复用最新 routed DCP；"
+            "off=关闭增量；或指定 .dcp 路径。"
+        ),
+    )
+    parser.add_argument(
+        "--route-mode",
+        default="safe",
+        choices=XPR_ROUTE_MODES,
+        help=(
+            "布线模式：safe=尊重工程原钩子；"
+            "fast_fallback=多线程试跑且遇 0xC0000374 自动单线程断点续跑；"
+            "fast_bit_first=先写 .bit 后写 .dcp。"
+        ),
+    )
+    parser.add_argument(
+        "--route-threads",
+        type=int,
+        default=4,
+        help="fast_fallback / fast_bit_first 试跑布线线程数（1..8，默认 4）。",
+    )
+    parser.add_argument(
+        "--host",
+        help="远程 Linux 主机别名（来自 remote-hosts.local.json）；指定后预检通过即提交远端构建。",
+    )
+    parser.add_argument(
+        "--remote-ref",
+        default=None,
+        help="配合 --host 使用：增量参考远端句柄（或 auto 自动复用同工程最近成功构建）。",
+    )
     parser.add_argument(
         "--print-tcl",
         action="store_true",
@@ -130,26 +168,64 @@ async def run_batch_cli_async(
 
     tcl_file = getattr(args, "tcl", None)
     tcl_content: str | None = None
+    heap_retry_tcl: str | None = None
     goal = getattr(args, "goal", "") or ""
     flow = getattr(args, "flow", None)
+    remote_host = (getattr(args, "host", None) or "").strip()
     try:
         if bool(flow) == bool(tcl_file):
             raise ValueError("必须且只能指定 --tcl 或 --flow 之一")
+        if remote_host:
+            if not flow or not getattr(args, "xpr", None):
+                raise ValueError("--host 需配合 --flow xpr_build --xpr 使用")
+            rem_ref = getattr(args, "remote_ref", None)
+            if rem_ref is None and str(getattr(args, "incremental", "keep")).lower() == "auto":
+                rem_ref = "auto"
+            res = submit_remote_xpr_build(
+                remote_host,
+                args.xpr,
+                workspace=getattr(args, "workspace", None),
+                target=getattr(args, "to_step", "write_bitstream"),
+                reference=rem_ref,
+                jobs=getattr(args, "jobs", None),
+                goal=goal,
+                skip_preflight=bool(getattr(args, "no_preflight", False)),
+            )
+            if res.get("handle"):
+                port = preferred_console_port()
+                res["console_url"] = f"http://127.0.0.1:{port}/?job=remote:{res['handle']}"
+            print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+            return 0 if res.get("ok") else 1
         if flow:
             if not getattr(args, "xpr", None):
                 raise ValueError("--flow xpr_build 需要 --xpr")
+            inc_mode = str(getattr(args, "incremental", "keep") or "keep")
+            rt_mode = str(getattr(args, "route_mode", "safe") or "safe")
+            rt_threads = int(getattr(args, "route_threads", 4) or 4)
             tcl_content = build_xpr_build_tcl(
                 args.xpr,
                 start=getattr(args, "flow_from", "auto"),
                 to_step=getattr(args, "to_step", "write_bitstream"),
                 export_xsa=bool(getattr(args, "export_xsa", False)),
                 jobs=getattr(args, "jobs", None),
+                incremental=inc_mode,
+                route_mode=rt_mode,
+                route_threads=rt_threads,
             )
+            if (
+                rt_mode == "fast_bit_first"
+                and getattr(args, "to_step", "write_bitstream") != "synth"
+            ):
+                heap_retry_tcl = build_fast_bit_first_resume_tcl(
+                    args.xpr,
+                    to_step=getattr(args, "to_step", "write_bitstream"),
+                    export_xsa=bool(getattr(args, "export_xsa", False)),
+                )
             if getattr(args, "print_tcl", False):
                 print(tcl_content)
                 return 0
             goal = goal or f"xpr_build from={args.flow_from} to={args.to_step}"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
@@ -189,6 +265,7 @@ async def run_batch_cli_async(
             profile=getattr(args, "profile", None),
             tcl_args=tclargs,
             goal=goal,
+            heap_crash_retry_tcl=heap_retry_tcl,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

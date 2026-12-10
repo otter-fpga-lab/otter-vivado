@@ -1344,6 +1344,12 @@ def command_build(args: argparse.Namespace, config: dict[str, Any]) -> int:
         reference=args.reference,
         workspace=args.workspace,
     )
+    try:
+        from vivado_mcp.remote_bridge import record_cli_remote_submission
+
+        record_cli_remote_submission(submission)
+    except Exception:
+        pass
     profile = get_profile(config, args.host)
     handle = submission.handle
     print(f"BUILD_HANDLE={handle}")
@@ -2191,6 +2197,12 @@ def command_run(args: argparse.Namespace, config: dict[str, Any]) -> int:
             workspace=args.workspace,
         )
     handle = submission.handle
+    try:
+        from vivado_mcp.remote_bridge import record_cli_remote_submission
+
+        record_cli_remote_submission(submission)
+    except Exception:
+        pass
     profile = get_profile(config, args.host)
     print(f"RUN_HANDLE={handle}")
     print(submission.verify_output.strip())
