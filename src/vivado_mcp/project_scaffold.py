@@ -807,6 +807,30 @@ def _upsert_download_manifest(
     readme_path.write_text("\n".join(updated).rstrip() + "\n", encoding="utf-8")
 
 
+def _upsert_sha256_manifest(sha_path: Path, promoted: list[dict[str, Any]]) -> None:
+    """按标准 GNU sha256sum 格式增量更新 manifest.sha256，保留无关条目。"""
+    entries: dict[str, str] = {}
+    order: list[str] = []
+    if sha_path.is_file():
+        for raw_line in sha_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and len(parts[0]) == 64:
+                rel = parts[1].strip().lstrip("*")
+                if rel not in entries:
+                    order.append(rel)
+                entries[rel] = parts[0].lower()
+    for item in promoted:
+        rel = str(item["rel_path"]).replace("\\", "/")
+        if rel not in entries:
+            order.append(rel)
+        entries[rel] = str(item["sha256"]).lower()
+    lines = [f"{entries[rel]}  {rel}" for rel in order]
+    sha_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8", newline="\n")
+
+
 def promote_artifacts(
     project: str | os.PathLike,
     *,
@@ -815,6 +839,7 @@ def promote_artifacts(
     note: str = "",
     overwrite: bool | None = None,
     update_manifest: bool = True,
+    write_sha256_manifest: bool | None = None,
     run_name: str = "impl_1",
     normalize_xpr: bool = False,
 ) -> dict[str, Any]:
@@ -890,6 +915,15 @@ def promote_artifacts(
     if update_manifest:
         _upsert_download_manifest(manifest_path, stem, promoted)
 
+    sha_manifest_path = download_dir / "manifest.sha256"
+    should_write_sha = (
+        bool(write_sha256_manifest)
+        if write_sha256_manifest is not None
+        else sha_manifest_path.is_file()
+    )
+    if should_write_sha:
+        _upsert_sha256_manifest(sha_manifest_path, promoted)
+
     xpr_norm = None
     if normalize_xpr and layout.xpr is not None:
         xpr_norm = normalize_xpr_project_path(layout.xpr, check_only=False)
@@ -900,6 +934,7 @@ def promote_artifacts(
         "target_dir": str(target_dir),
         "label": clean_label or "current",
         "manifest": str(manifest_path) if update_manifest else None,
+        "sha256_manifest": str(sha_manifest_path) if should_write_sha else None,
         "promoted": promoted,
         "xpr_normalized": xpr_norm,
     }

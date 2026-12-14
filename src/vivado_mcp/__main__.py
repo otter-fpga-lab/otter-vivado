@@ -318,6 +318,12 @@ def main() -> None:
         action="store_true",
         help="同时将 .xpr 顶行绝对 Path 还原为相对路径。",
     )
+    p_promote.add_argument(
+        "--sha256-manifest",
+        action="store_true",
+        default=None,
+        help="强制创建/更新 Download/manifest.sha256（若文件已存在则默认自动更新）。",
+    )
 
     p_norm = sub.add_parser(
         "normalize-xpr",
@@ -531,6 +537,7 @@ def main() -> None:
                 label=args.label,
                 note=args.note,
                 overwrite=args.overwrite,
+                write_sha256_manifest=args.sha256_manifest,
                 run_name=args.run,
                 normalize_xpr=args.normalize_xpr,
             )

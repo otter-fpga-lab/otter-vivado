@@ -110,6 +110,9 @@ class BuildOptions:
     target: str = "bitstream"
     reference_handle: str = ""
     reference_checkpoint: str = ""
+    generics: tuple[str, ...] = ()
+    verilog_defines: tuple[str, ...] = ()
+    artifact_suffix: str = ""
 
 
 @dataclass(frozen=True)
@@ -419,6 +422,10 @@ def evaluate_remote_memory_guard(
                 rec_jobs = min(max_jobs, 2)
             elif headroom_gib < 24.0:
                 rec_jobs = min(max_jobs, 4)
+            elif mem_total_gib is not None and mem_total_gib <= 36.0:
+                # 32 GiB 级主机首次冷启并发 20+ OOC IP 仍可能 OOM，保守收敛默认并发
+                ooc_cap = 4 if (swap_total_gib is not None and swap_total_gib < 16.0) else 6
+                rec_jobs = min(max_jobs, ooc_cap)
         else:
             min_floor = float(profile.get("min_free_mem_gib", 3.0))
             if headroom_gib < min_floor:
@@ -431,6 +438,8 @@ def evaluate_remote_memory_guard(
                 rec_jobs = min(max_jobs, 2)
             elif headroom_gib < 16.0:
                 rec_jobs = min(max_jobs, 4)
+            elif mem_total_gib is not None and mem_total_gib <= 36.0 and max_jobs > 8:
+                rec_jobs = min(max_jobs, 8)
     elif (
         mem_total_gib is not None
         and swap_total_gib is not None
@@ -1320,26 +1329,31 @@ def launch_remote_build(
     native = isinstance(info, TclJobInfo)
     xpr_remote = f"{root}/work/{info.entry if native else info.xpr.name}"
     reference = f"{root}/source/reference.dcp" if options.reference_checkpoint else ""
-    ip_cache = (
-        str(
+    if profile.get("shared"):
+        cache_base = (
             PurePosixPath(profile["shared"]["linux_root"])
             / shared_relative_root(handle.workspace)
             / "cache/ip"
             / info.vivado_version
-            / info.part
         )
-        if profile.get("shared") and not native
-        else ""
-    )
+    else:
+        cache_base = PurePosixPath(profile["work_root"]) / "cache/ip" / info.vivado_version
+    cache_part = (info.part or "").strip()
+    ip_cache = str(cache_base / cache_part) if cache_part else str(cache_base)
     extra_env = "\n".join(
         f"export {ek}={shlex.quote(ev)}" for ek, ev in sorted((tool_env or {}).items())
     )
+    generics_env = "\n".join(options.generics)
+    defines_env = "\n".join(options.verilog_defines)
     launch_script = f"""set -eu
 root={shlex.quote(root)}
 export FPGA_REMOTE_RESULT_ROOT={shlex.quote(result_root)}
 export FPGA_REMOTE_TARGET={shlex.quote(options.target)}
 export FPGA_REMOTE_REFERENCE={shlex.quote(reference)}
 export FPGA_REMOTE_IP_CACHE={shlex.quote(ip_cache)}
+export FPGA_REMOTE_GENERICS={shlex.quote(generics_env)}
+export FPGA_REMOTE_DEFINES={shlex.quote(defines_env)}
+export FPGA_REMOTE_ARTIFACT_SUFFIX={shlex.quote(options.artifact_suffix)}
 export FPGA_REMOTE_FLOW={"tcl" if native else "project"}
 {extra_env}
 mkdir -p {shlex.quote(str(PurePosixPath(profile["work_root"]) / ".locks"))}
@@ -1841,6 +1855,9 @@ def submit_remote_build(
     reference: str | None = None,
     workspace: str | None = None,
     tool_profile: str | None = None,
+    generics: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    verilog_defines: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    artifact_suffix: str = "",
 ) -> BuildSubmission:
     profile = get_profile(config, host)
     workspace = require_workspace(workspace or os.environ.get("CODEX_THREAD_ID"))
@@ -1852,7 +1869,25 @@ def submit_remote_build(
                 "Keep source projects outside the managed fpga-remote directory; "
                 "workspace cleanup owns that generated area"
             )
-    options = resolve_build_options(profile, info, host, target, reference, workspace)
+    base_options = resolve_build_options(profile, info, host, target, reference, workspace)
+    from vivado_mcp.xpr_build_flow import normalize_build_kv_overrides, validate_artifact_suffix
+
+    try:
+        norm_gen = normalize_build_kv_overrides(generics, label="generics", allow_bare_flag=False)
+        norm_def = normalize_build_kv_overrides(
+            verilog_defines, label="verilog_defines", allow_bare_flag=True
+        )
+        eff_suffix = validate_artifact_suffix(artifact_suffix)
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
+    options = BuildOptions(
+        target=base_options.target,
+        reference_handle=base_options.reference_handle,
+        reference_checkpoint=base_options.reference_checkpoint,
+        generics=norm_gen,
+        verilog_defines=norm_def,
+        artifact_suffix=eff_suffix,
+    )
     selected_version = vivado_version or info.vivado_version
     if selected_version != info.vivado_version:
         raise CliError(f"Project uses Vivado {info.vivado_version}, requested {selected_version}")

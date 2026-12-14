@@ -342,6 +342,9 @@ async def run_batch_tcl(
                     jobs=spec.get("jobs"),
                     vivado_version=spec.get("vivado_version"),
                     tool_profile=spec.get("tool_profile") or profile,
+                    generics=spec.get("generics"),
+                    verilog_defines=spec.get("verilog_defines"),
+                    artifact_suffix=str(spec.get("artifact_suffix") or ""),
                     goal=goal or "",
                     skip_preflight=skip_preflight,
                 )
@@ -365,6 +368,9 @@ async def run_batch_tcl(
                 incremental=incremental,
                 route_mode=route_mode,
                 route_threads=route_threads,
+                generics=spec.get("generics"),
+                verilog_defines=spec.get("verilog_defines"),
+                artifact_suffix=str(spec.get("artifact_suffix") or ""),
             )
             if route_mode.strip().lower() == "fast_bit_first" and to_step != "synth":
                 eff_resume_step = (
@@ -879,6 +885,9 @@ async def remote_build(
                 jobs=jobs,
                 vivado_version=vivado_version,
                 tool_profile=tool_profile,
+                generics=opts.get("generics"),
+                verilog_defines=opts.get("verilog_defines"),
+                artifact_suffix=str(opts.get("artifact_suffix") or ""),
                 goal=goal,
                 skip_preflight=skip_preflight,
             )

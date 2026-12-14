@@ -57,6 +57,7 @@ Vivado 从独立快照根目录启动，并提供：
 | `FPGA_REMOTE_ARTIFACT_DIR` | 本次需要保留的输出目录 |
 | `FPGA_REMOTE_LOG_DIR` | 本次工具日志目录 |
 | `FPGA_REMOTE_JOBS` | 调用方指定的 jobs 值，原生脚本自行消费 |
+| `FPGA_REMOTE_IP_CACHE` | 远端共享/持久化 IP OOC 缓存目录，多变体脚本可直接 `config_ip_cache` 复用 |
 | `FPGA_REMOTE_FLOW` | `tcl` |
 
 工具不会替脚本选择 `general.maxThreads`，不会注入 part/top、重置 run、重建 BD/IP 或插入 DCP。Tcl 的工作目录、文件读取和输出语义照常生效；脚本若主动 `cd`，后续相对路径由脚本负责。

@@ -23,7 +23,7 @@ vivado-mcp remote --config /path/to/private-hosts.json run-tcl --host example --
 
 | 入口 | 实际作用 |
 |---|---|
-| `run` / `build` | `.xpr + .srcs` 独立快照；显式 `synth/route/bitstream`，可指定匹配的已交付 routed DCP 作为 reference |
+| `run` / `build` | `.xpr + .srcs` 独立快照；显式 `synth/route/bitstream`，支持匹配的 routed DCP 增量参考与可选 `generics`/`verilog_defines`/`artifact_suffix` 变体覆盖；自动回收 `.bit/.ltx/.mmi/.xsa` 与 `control_sets.rpt`/`high_fanout_nets.rpt` |
 | `run-tcl` | 按清单复制输入闭包并执行原生 Tcl，不转换为 project mode；见 [原生任务](REMOTE_TCL.md) |
 | `status/logs/list` | 查询同一 handle 的排队、进程状态和日志；没有原生百分比就不推算总进度 |
 | `fetch` / `report` | 共享结果或 SCP 包交付；只读报告按实际命令、Design State 和实例范围解析 |

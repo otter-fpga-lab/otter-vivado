@@ -13,9 +13,15 @@ set start_time    [clock seconds]
 set build_target bitstream
 set reference_checkpoint ""
 set ip_cache ""
+set extra_generics ""
+set extra_defines ""
+set artifact_suffix ""
 if {[info exists ::env(FPGA_REMOTE_TARGET)]} {set build_target $::env(FPGA_REMOTE_TARGET)}
 if {[info exists ::env(FPGA_REMOTE_REFERENCE)]} {set reference_checkpoint $::env(FPGA_REMOTE_REFERENCE)}
 if {[info exists ::env(FPGA_REMOTE_IP_CACHE)]} {set ip_cache $::env(FPGA_REMOTE_IP_CACHE)}
+if {[info exists ::env(FPGA_REMOTE_GENERICS)]} {set extra_generics $::env(FPGA_REMOTE_GENERICS)}
+if {[info exists ::env(FPGA_REMOTE_DEFINES)]} {set extra_defines $::env(FPGA_REMOTE_DEFINES)}
+if {[info exists ::env(FPGA_REMOTE_ARTIFACT_SUFFIX)]} {set artifact_suffix $::env(FPGA_REMOTE_ARTIFACT_SUFFIX)}
 if {$build_target ni {synth route bitstream}} {
     puts stderr "Unknown build target: $build_target"
     exit 2
@@ -78,8 +84,39 @@ if {[catch {
     foreach bd_file $bd_files {
         puts "REMOTE_BUILD_GENERATE_BD=$bd_file"
         generate_target all $bd_file
-        set wrapper_files [make_wrapper -files [list $bd_file] -top -import]
-        puts "REMOTE_BUILD_BD_WRAPPER=[join $wrapper_files ,]"
+        set bd_stem [file rootname [file tail $bd_file]]
+        set existing_wrappers [get_files -quiet "*${bd_stem}_wrapper*"]
+        if {[llength $existing_wrappers] == 0} {
+            set wrapper_files [make_wrapper -files [list $bd_file] -top -import]
+            puts "REMOTE_BUILD_BD_WRAPPER=[join $wrapper_files ,]"
+        } else {
+            puts "REMOTE_BUILD_BD_WRAPPER_EXISTING=[join $existing_wrappers ,]"
+        }
+    }
+    set_property top $expected_top [get_filesets sources_1]
+    if {$extra_generics ne ""} {
+        set gen_list {}
+        foreach item [split $extra_generics "\n"] {
+            set trimmed [string trim $item]
+            if {$trimmed ne ""} {lappend gen_list $trimmed}
+        }
+        if {[llength $gen_list] > 0} {
+            set cur_gen [get_property generic [get_filesets sources_1]]
+            set_property generic [concat $cur_gen $gen_list] [get_filesets sources_1]
+            puts "REMOTE_BUILD_GENERICS=[join $gen_list ,]"
+        }
+    }
+    if {$extra_defines ne ""} {
+        set def_list {}
+        foreach item [split $extra_defines "\n"] {
+            set trimmed [string trim $item]
+            if {$trimmed ne ""} {lappend def_list $trimmed}
+        }
+        if {[llength $def_list] > 0} {
+            set cur_def [get_property verilog_define [get_filesets sources_1]]
+            set_property verilog_define [concat $cur_def $def_list] [get_filesets sources_1]
+            puts "REMOTE_BUILD_DEFINES=[join $def_list ,]"
+        }
     }
     update_compile_order -fileset sources_1
 
@@ -122,6 +159,8 @@ if {[catch {
     report_methodology -file [file join $artifact_dir methodology.rpt]
     report_clock_interaction -file [file join $artifact_dir clock_interaction.rpt]
     catch {report_cdc -file [file join $artifact_dir cdc.rpt]} cdc_message
+    catch {report_control_sets -verbose -file [file join $artifact_dir control_sets.rpt]} cs_message
+    catch {report_high_fanout_nets -max_nets 25 -file [file join $artifact_dir high_fanout_nets.rpt]} hf_message
     if {$build_target ne "synth"} {
         report_route_status -file [file join $artifact_dir route_status.rpt]
         write_checkpoint -force [file join $artifact_dir post_route.dcp]
@@ -136,17 +175,29 @@ if {[catch {
         if {[llength $bit_files] == 0} {
             error "No bitstream found in $impl_dir"
         }
+        set mmi_target [file join $impl_dir "${actual_top}.mmi"]
+        if {![file exists $mmi_target]} {
+            catch {write_mem_info -force $mmi_target} mmi_message
+        }
+        set name_suffix [expr {$artifact_suffix ne "" ? "_${artifact_suffix}" : ""}]
         foreach source_file $bit_files {
-            file copy -force $source_file [file join $artifact_dir [file tail $source_file]]
+            set base [file rootname [file tail $source_file]]
+            file copy -force $source_file [file join $artifact_dir "${base}${name_suffix}.bit"]
         }
         foreach source_file [glob -nocomplain -directory $impl_dir *.ltx] {
-            file copy -force $source_file [file join $artifact_dir [file tail $source_file]]
+            set base [file rootname [file tail $source_file]]
+            file copy -force $source_file [file join $artifact_dir "${base}${name_suffix}.ltx"]
+        }
+        foreach source_file [glob -nocomplain -directory $impl_dir *.mmi] {
+            set base [file rootname [file tail $source_file]]
+            file copy -force $source_file [file join $artifact_dir "${base}${name_suffix}.mmi"]
         }
 
         if {[llength $bd_files] > 0} {
+            set xsa_name [expr {$name_suffix ne "" ? "hardware_platform${name_suffix}.xsa" : "hardware_platform.xsa"}]
             if {[catch {
                 write_hw_platform -fixed -include_bit -force \
-                    [file join $artifact_dir hardware_platform.xsa]
+                    [file join $artifact_dir $xsa_name]
             } xsa_message]} {
                 puts "REMOTE_BUILD_XSA_WARNING=$xsa_message"
             }
@@ -167,6 +218,7 @@ if {[catch {
     puts $info_file "bitstream=[expr {$build_target eq "bitstream" ? "PASS" : "NOT_RUN"}]"
     puts $info_file "reference_checkpoint=$reference_checkpoint"
     puts $info_file "ip_cache=$ip_cache"
+    puts $info_file "artifact_suffix=$artifact_suffix"
     puts $info_file "synth_status=$synth_status"
     puts $info_file "impl_status=$impl_status"
     puts $info_file "elapsed_seconds=[expr {[clock seconds] - $start_time}]"

@@ -456,6 +456,9 @@ def submit_remote_xpr_build(
     jobs: int | None = None,
     vivado_version: str | None = None,
     tool_profile: str | None = None,
+    generics: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    verilog_defines: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    artifact_suffix: str = "",
     goal: str = "",
     skip_preflight: bool = False,
     config_path: Path | str | None = None,
@@ -519,6 +522,9 @@ def submit_remote_xpr_build(
         reference=eff_ref,
         workspace=eff_workspace,
         tool_profile=tool_profile,
+        generics=generics,
+        verilog_defines=verilog_defines,
+        artifact_suffix=artifact_suffix,
     )
     rec = record_cli_remote_submission(
         submission,

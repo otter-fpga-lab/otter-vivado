@@ -11,6 +11,14 @@ from pathlib import Path
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp.analysis.control_sets_parser import (
+    format_control_sets_report,
+    format_high_fanout_report,
+    is_control_sets_text,
+    is_high_fanout_text,
+    parse_control_sets,
+    parse_high_fanout_nets,
+)
 from vivado_mcp.analysis.io_parser import parse_report_io
 from vivado_mcp.analysis.ip_status_parser import format_ip_status_report, parse_ip_status
 from vivado_mcp.analysis.project_parser import format_project_info, parse_project_info
@@ -287,6 +295,10 @@ async def get_utilization_report(
             raw = p.read_bytes()[: 16 * 1024 * 1024].decode("utf-8-sig", errors="replace")
         except OSError as e:
             return f"[ERROR] 读取资源报告失败: {e}"
+        if is_control_sets_text(raw):
+            return format_control_sets_report(parse_control_sets(raw))
+        if is_high_fanout_text(raw):
+            return format_high_fanout_report(parse_high_fanout_nets(raw))
         if hierarchical or is_hierarchical_utilization_text(raw):
             hrep = parse_hierarchical_utilization(raw)
             return format_hierarchical_utilization(

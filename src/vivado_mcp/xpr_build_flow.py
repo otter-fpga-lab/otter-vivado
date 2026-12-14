@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from pathlib import Path
+from typing import Any
 
 from vivado_mcp.project_layout import user_cache_root
 from vivado_mcp.vivado.tcl_utils import validate_identifier
@@ -39,6 +41,68 @@ from vivado_mcp.vivado.tcl_utils import validate_identifier
 XPR_BUILD_STARTS = ("auto", "synth", "impl")
 XPR_BUILD_TO_STEPS = ("synth", "route_design", "write_bitstream")
 XPR_ROUTE_MODES = ("safe", "fast_fallback", "fast_bit_first")
+_SAFE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TCL_FORBIDDEN_VAL_RE = re.compile(r'[\r\n;$\[\]{}"\\]')
+
+
+def normalize_build_kv_overrides(
+    raw: dict[str, Any] | list[str] | tuple[str, ...] | None,
+    *,
+    label: str = "override",
+    allow_bare_flag: bool = False,
+) -> tuple[str, ...]:
+    """将 dict 或列表形式的 generic / verilog_define 规范化为安全的 ``KEY=VAL`` 元组。"""
+    if not raw:
+        return ()
+    items: list[str] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key = str(k).strip()
+            if not _SAFE_KEY_RE.fullmatch(key):
+                raise ValueError(f"{label} 键名非法: {k!r}")
+            if v is None or v is True:
+                if allow_bare_flag:
+                    items.append(key)
+                    continue
+                val = "1"
+            elif v is False:
+                val = "0"
+            else:
+                val = str(v).strip()
+            if not val or _TCL_FORBIDDEN_VAL_RE.search(val):
+                raise ValueError(f"{label} 值含非法字符: {k}={v!r}")
+            items.append(f"{key}={val}")
+    elif isinstance(raw, (list, tuple)):
+        for entry in raw:
+            text = str(entry).strip()
+            if not text:
+                continue
+            if "=" in text:
+                key, val = text.split("=", 1)
+                key, val = key.strip(), val.strip()
+                if not _SAFE_KEY_RE.fullmatch(key):
+                    raise ValueError(f"{label} 键名非法: {entry!r}")
+                if not val or _TCL_FORBIDDEN_VAL_RE.search(val):
+                    raise ValueError(f"{label} 值含非法字符: {entry!r}")
+                items.append(f"{key}={val}")
+            elif allow_bare_flag and _SAFE_KEY_RE.fullmatch(text):
+                items.append(text)
+            else:
+                raise ValueError(f"{label} 条目格式应为 KEY=VAL: {entry!r}")
+    else:
+        raise ValueError(f"{label} 必须是 dict 或字符串列表")
+    return tuple(items)
+
+
+def validate_artifact_suffix(suffix: str | None) -> str:
+    """校验可选产物变体后缀（如 lite_m3），拒绝路径分隔符或 Tcl 元字符。"""
+    clean = str(suffix or "").strip()
+    if not clean:
+        return ""
+    if not _SAFE_SUFFIX_RE.fullmatch(clean) or ".." in clean:
+        raise ValueError(f"artifact_suffix 仅允许字母/数字/点/下划线/连字符: {suffix!r}")
+    return clean
 
 
 def _tcl_path(p: Path | str) -> str:
@@ -226,7 +290,10 @@ def build_fast_bit_first_resume_tcl(
             'set bit [file join $impl_dir "${top}.bit"]',
             "write_bitstream -force $bit",
             'catch {write_debug_probes -quiet -force [file join $impl_dir "${top}.ltx"]}',
+            'set mmi [file join $impl_dir "${top}.mmi"]',
+            "catch {write_mem_info -force $mmi}",
             'if {[file exists $bit]} {puts "OTTER_FLOW: bit=$bit"}',
+            'if {[file exists $mmi]} {puts "OTTER_FLOW: mmi=$mmi"}',
         ]
     if export_xsa:
         xsa_expr = (
@@ -258,6 +325,10 @@ def build_xpr_build_tcl(
     route_mode: str = "safe",
     route_threads: int = 4,
     incr_cache_dir: Path | None = None,
+    generics: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    verilog_defines: dict[str, Any] | list[str] | tuple[str, ...] | None = None,
+    artifact_suffix: str = "",
+    export_mmi: bool = True,
 ) -> str:
     """生成 xpr_build 流程 Tcl（只校验参数与 .xpr 存在，不启动 Vivado）。"""
     xpath = Path(str(xpr).strip().strip('"')).expanduser()
@@ -288,6 +359,12 @@ def build_xpr_build_tcl(
     impl = validate_identifier(impl_run, "impl_run")
     eff_jobs = int(jobs) if jobs else max(1, min(8, os.cpu_count() or 4))
     eff_jobs = max(1, min(eff_jobs, 64))
+    norm_generics = normalize_build_kv_overrides(generics, label="generics", allow_bare_flag=False)
+    norm_defines = normalize_build_kv_overrides(
+        verilog_defines, label="verilog_defines", allow_bare_flag=True
+    )
+    eff_suffix = validate_artifact_suffix(artifact_suffix)
+    has_variant_overrides = bool(norm_generics or norm_defines)
 
     cache_root = incr_cache_dir or (user_cache_root() / "incr_refs")
     proj_key = _project_cache_key(resolved_xpr)
@@ -305,6 +382,33 @@ def build_xpr_build_tcl(
         " && ![string match -nocase {*error*} $s]}}",
         'proc otter_fail {msg} {puts "ERROR: \\[OTTER 1-1\\] $msg"; exit 1}',
     ]
+    if has_variant_overrides:
+        lines += [
+            'set otter_orig_generic ""',
+            'set otter_orig_define ""',
+            "catch {set otter_orig_generic [get_property generic [get_filesets sources_1]]}",
+            "catch {set otter_orig_define [get_property verilog_define [get_filesets sources_1]]}",
+        ]
+        if norm_generics:
+            gen_expr = " ".join("{" + item + "}" for item in norm_generics)
+            lines.append(
+                f"set_property generic [concat $otter_orig_generic [list {gen_expr}]] "
+                "[get_filesets sources_1]"
+            )
+            lines.append(f'puts "OTTER_FLOW: generics={",".join(norm_generics)}"')
+        if norm_defines:
+            def_expr = " ".join("{" + item + "}" for item in norm_defines)
+            lines.append(
+                f"set_property verilog_define [concat $otter_orig_define [list {def_expr}]] "
+                "[get_filesets sources_1]"
+            )
+            lines.append(f'puts "OTTER_FLOW: verilog_defines={",".join(norm_defines)}"')
+    restore_variant_tcl = (
+        "catch {set_property generic $otter_orig_generic [get_filesets sources_1]}; "
+        "catch {set_property verilog_define $otter_orig_define [get_filesets sources_1]}"
+        if has_variant_overrides
+        else ""
+    )
 
     need_restore_incr = False
     auto_refresh_snapshot = False
@@ -316,7 +420,7 @@ def build_xpr_build_tcl(
         _emit_incr_setup_tcl(lines, incremental="keep", ref_cache_dcp=ref_cache_dcp)
 
     lines.append("set need_synth 0")
-    if eff_start == "synth":
+    if eff_start == "synth" or has_variant_overrides:
         lines.append("set need_synth 1")
     elif eff_start == "auto":
         lines.append(
@@ -345,6 +449,8 @@ def build_xpr_build_tcl(
         ]
 
     if eff_to == "synth":
+        if restore_variant_tcl:
+            lines.append(restore_variant_tcl)
         lines.append('puts "OTTER_FLOW: done to_step=synth"')
         lines += ["close_project", "exit 0", ""]
         return "\n".join(lines)
@@ -372,6 +478,8 @@ def build_xpr_build_tcl(
         ]
         if restore_incr_tcl:
             lines.append(restore_incr_tcl)
+        if restore_variant_tcl:
+            lines.append(restore_variant_tcl)
         lines.append('if {![otter_ok $I]} {otter_fail "impl failed: [get_property STATUS $I]"}')
     elif eff_route_mode == "fast_fallback":
         hook_dir = (incr_cache_dir.parent if incr_cache_dir else user_cache_root()) / "flow_hooks"
@@ -426,6 +534,8 @@ def build_xpr_build_tcl(
         ]
         if restore_incr_tcl:
             lines.append(restore_incr_tcl)
+        if restore_variant_tcl:
+            lines.append(restore_variant_tcl)
         lines.append('if {![otter_ok $I]} {otter_fail "impl failed: [get_property STATUS $I]"}')
     else:  # fast_bit_first
         lines += [
@@ -446,6 +556,8 @@ def build_xpr_build_tcl(
         ]
         if restore_incr_tcl:
             lines.append(restore_incr_tcl)
+        if restore_variant_tcl:
+            lines.append(restore_variant_tcl)
         lines += [
             'if {![otter_ok $I]} {otter_fail "pre-route impl failed: [get_property STATUS $I]"}',
             'set start_dcp ""',
@@ -468,8 +580,20 @@ def build_xpr_build_tcl(
                 'set bit [file join $impl_dir "${top}.bit"]',
                 "write_bitstream -force $bit",
                 'catch {write_debug_probes -quiet -force [file join $impl_dir "${top}.ltx"]}',
-                'if {[file exists $bit]} {puts "OTTER_FLOW: bit=$bit"}',
             ]
+            if export_mmi:
+                lines += [
+                    'set mmi [file join $impl_dir "${top}.mmi"]',
+                    "catch {write_mem_info -force $mmi}",
+                    'if {[file exists $mmi]} {puts "OTTER_FLOW: mmi=$mmi"}',
+                ]
+            lines.append('if {[file exists $bit]} {puts "OTTER_FLOW: bit=$bit"}')
+            if eff_suffix:
+                lines += [
+                    f'foreach ext {{bit ltx mmi}} {{set src [file join $impl_dir "${{top}}.$ext"]; '
+                    f'if {{[file exists $src]}} {{'
+                    f'file copy -force $src [file join $impl_dir "${{top}}_{eff_suffix}.$ext"]}}}}',
+                ]
         if export_xsa:
             xsa_expr = (
                 _tcl_path(Path(str(xsa_path)).expanduser().resolve())
@@ -508,6 +632,20 @@ def build_xpr_build_tcl(
         'set bit [file join $impl_dir ${top}.bit]',
         'if {[file exists $bit]} {puts "OTTER_FLOW: bit=$bit"}',
     ]
+    if eff_to == "write_bitstream" and export_mmi:
+        lines += [
+            'set mmi [file join $impl_dir "${top}.mmi"]',
+            "if {![file exists $mmi]} {",
+            "  catch {open_run $I; write_mem_info -force $mmi; close_design}",
+            "}",
+            'if {[file exists $mmi]} {puts "OTTER_FLOW: mmi=$mmi"}',
+        ]
+    if eff_to == "write_bitstream" and eff_suffix:
+        lines += [
+            f'foreach ext {{bit ltx mmi}} {{set src [file join $impl_dir "${{top}}.$ext"]; '
+            f'if {{[file exists $src]}} {{'
+            f'file copy -force $src [file join $impl_dir "${{top}}_{eff_suffix}.$ext"]}}}}',
+        ]
     if auto_refresh_snapshot:
         lines += [
             "# 收敛（WNS >= 0）时刷新用户缓存中的增量参考 DCP",
