@@ -361,3 +361,67 @@ def test_preflight_xpr_mcp_tool(tmp_path):
     xpr = _make_project(tmp_path)
     out = json.loads(asyncio.run(preflight_xpr(str(xpr))))
     assert out["ok"] is True and out["top"] == "top" and "errors" in out
+
+
+def test_preflight_detects_bd_version_mismatch_and_locked_xci(tmp_path):
+    proj_dir = tmp_path / "PRJ_LOCK"
+    bd_dir = proj_dir / "PRJ_LOCK.srcs" / "sources_1" / "bd" / "soc"
+    ip_dir = bd_dir / "ip" / "soc_axi_intc_0"
+    src_dir = proj_dir / "PRJ_LOCK.srcs" / "sources_1" / "new"
+    ip_dir.mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    (src_dir / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (bd_dir / "soc.bd").write_text(
+        json.dumps({"design": {"design_info": {"name": "soc", "tool_version": "2022.1"}}}),
+        encoding="utf-8",
+    )
+    (ip_dir / "soc_axi_intc_0.xci").write_text(
+        json.dumps(
+            {
+                "ip_inst": {
+                    "xci_name": "soc_axi_intc_0",
+                    "parameters": {
+                        "runtime_parameters": {
+                            "MANAGED": [{"value": "FALSE"}],
+                            "SWVERSION": [{"value": "2022.1"}],
+                        },
+                        "project_parameters": {
+                            "DEVICE": [{"value": "xc7k325t"}],
+                            "PACKAGE": [{"value": "fbg676"}],
+                            "SPEEDGRADE": [{"value": "-2"}],
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    xpr = proj_dir / "PRJ_LOCK.xpr"
+    xpr.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!-- Product Version: Vivado v2024.2 (64-bit) -->\n'
+        f'<Project Version="7" Minor="68" Path="{xpr}">\n'
+        '  <Configuration><Option Name="Part" Val="xc7k325tifbg676-2L"/></Configuration>\n'
+        '  <FileSets>\n'
+        '    <FileSet Name="sources_1" Type="DesignSrcs">\n'
+        '      <File Path="$PSRCDIR/sources_1/new/top.sv"/>\n'
+        '      <File Path="$PSRCDIR/sources_1/bd/soc/soc.bd"/>\n'
+        '      <Config><Option Name="TopModule" Val="top"/></Config>\n'
+        '    </FileSet>\n'
+        '  </FileSets>\n'
+        '  <Runs><Run Id="synth_1" Type="Ft3:Synth" SrcSet="sources_1"/></Runs>\n'
+        '</Project>\n',
+        encoding="utf-8",
+    )
+
+    res = run_preflight(xpr, lint=False)
+    assert res["ok"] is True
+    codes = {w["code"] for w in res["warnings"]}
+    assert "bd_version_mismatch" in codes
+    assert "ip_locked_risk" in codes
+    msg = next(w["msg"] for w in res["warnings"] if w["code"] == "ip_locked_risk")
+    assert "soc_axi_intc_0" in msg
+    assert "MANAGED=FALSE" in msg
+    assert "SWVERSION=2022.1!=2024.2" in msg
+    assert "part=" in msg
+

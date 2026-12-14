@@ -1156,6 +1156,18 @@ async def program_device(
     if not session:
         return _NO_SESSION.format(sid=session_id)
 
+    from vivado_mcp.system_telemetry import check_hw_server_conflict
+
+    raw_tool_path = getattr(session, "vivado_path", "")
+    raw_tool_ver = getattr(session, "vivado_version", "")
+    conflict_info = check_hw_server_conflict(
+        expected_tool_path=raw_tool_path if isinstance(raw_tool_path, str) else "",
+        target_url=hw_server_url,
+        expected_version=raw_tool_ver if isinstance(raw_tool_ver, str) else "",
+    )
+    if conflict_info.get("conflict"):
+        return f"[CONFLICT] {conflict_info['message']}\n提示：{conflict_info['hint']}"
+
     bit_tcl = to_tcl_path(bitstream_path)
 
     tcl = (
@@ -1169,7 +1181,27 @@ async def program_device(
         f'puts "编程完成: $dev"'
     )
 
-    return await _safe_execute(session, tcl, 60.0, "编程设备失败")
+    out = await _safe_execute(session, tcl, 60.0, "编程设备失败")
+    out_low = out.lower()
+    if any(
+        marker in out_low
+        for marker in (
+            "incomplete ir length",
+            "dr shift",
+            "no hw_targets",
+            "no hw_devices",
+            "no devices found",
+            "labtools 27-2269",
+            "labtools 27-3165",
+        )
+    ):
+        out += (
+            "\n[JTAG 排查提示] 检测到 JTAG 链底层异常"
+            "（常见于板卡供电/复位异常、线缆或 USB Hub 接触不良）。"
+            "请先向用户如实报告原始错误并建议确认供电或重新上下电；"
+            "如需尝试降低 JTAG 频率排查，请先征求用户同意并在恢复后设回原频率。"
+        )
+    return out
 
 
 def _sha256_file(path: Path) -> str:

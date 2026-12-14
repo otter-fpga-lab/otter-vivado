@@ -16,7 +16,14 @@
       },
       "tools": {
         "vivado": {
-          "2024.2": "/opt/amd/Vivado/2024.2"
+          "2024.2": "/opt/amd/Vivado/2024.2",
+          "2022.1-fmk230t": {
+            "root": "/opt/fmsh/Vivado/2022.1",
+            "version": "2022.1",
+            "env": {
+              "FMSH_HWDT_PATH": "/opt/fmsh/VultureHWDT"
+            }
+          }
         },
         "petalinux": {}
       },

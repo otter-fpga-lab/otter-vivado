@@ -2,7 +2,7 @@
 
 `run-tcl` 直接执行输入闭包中的 Tcl，不生成 `.xpr`、不改写 XDC、不插入综合或实现步骤，也不要求 `.bit/.dcp`。适用于已有 Tcl／EDAM／OOC 流程。
 
-共享目录、任务工作区、主机队列、日志、结果发布与清理和 `run` 共用。当前原生入口要求主机配置了共享目录。Codex 默认 workspace 为当前任务 ID；普通 PowerShell 需显式加 `--workspace <名称>`。
+共享目录、任务工作区、主机队列、日志、结果发布与清理和 `run` 共用；已接入 MCP `remote_build(action="run_tcl")`（支持传 `manifest` 清单或直接传 `tcl_file` + `inputs`/`arguments`/`tool_profile`/`part`）与 `18765` 控制台跟踪，无共享目录时自动回退 SCP 打包校验。Codex 默认 workspace 为当前任务 ID；普通 PowerShell 需显式加 `--workspace <名称>`。
 
 ## 调用
 
@@ -38,7 +38,7 @@ JSON 清单所在目录就是输入根目录。文件与目录使用相对路径
 }
 ```
 
-- 必填：`schema_version/name/vivado_version/entry`。入口文件自动纳入输入闭包。
+- 必填：`schema_version/name/vivado_version/entry`。入口文件自动纳入输入闭包。可选：`tool_profile`（命名远端 Vivado Profile，如复微变体）与 `part`（供远端内存护栏判断器件档位）。
 - `inputs`：额外文件或目录；目录递归复制，只包含明确列出的输入，不扫描或上传整个仓库。
 - `arguments`：直接传给 Tcl 的 `argv`，支持空参数、空格、中文及 `$[]` 等字面文本，不做模板展开。
 - `required_outputs`：相对结果目录的文件路径。进程返回零但缺少声明的输出时，交付失败并保留中间文件。可为空，例如只需要日志的命令检查。

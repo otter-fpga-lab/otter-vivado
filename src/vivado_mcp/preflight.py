@@ -182,6 +182,100 @@ def _run_seconds(run_dir: Path) -> int | None:
     return h * 3600 + m * 60 + s
 
 
+def _first_param_val(params: dict[str, Any], key: str) -> str:
+    raw = params.get(key)
+    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+        return str(raw[0].get("value") or "").strip()
+    if isinstance(raw, str):
+        return raw.strip()
+    return ""
+
+
+def _check_locked_ips(
+    bd_files: list[Path],
+    xci_by_stem: dict[str, Path],
+    cfg: XprConfig,
+) -> list[tuple[str, str]]:
+    """纯离线扫描 .bd/.xci 元数据，提前发现会导致 Vivado 锁定 IP 且静默跳过 .gen/ 刷新的风险。"""
+    findings: list[tuple[str, str]] = []
+    proj_ver = (cfg.product_version or "").strip()
+    proj_part = (cfg.part or "").strip().lower()
+
+    for bd in bd_files:
+        try:
+            with open(bd, "rb") as fh:
+                raw = fh.read(_MAX_READ)
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        design_info = (
+            (data.get("design") or {}).get("design_info")
+            if isinstance(data, dict)
+            else None
+        )
+        if isinstance(design_info, dict):
+            bd_ver = str(design_info.get("tool_version") or "").strip()
+            if proj_ver and bd_ver and bd_ver != proj_ver:
+                findings.append(
+                    (
+                        "bd_version_mismatch",
+                        f"{bd.name} 工具版本({bd_ver})与工程({proj_ver})不一致，"
+                        "部分 BD IP 可能处于 locked 状态；"
+                        "建议执行 report_ip_status / upgrade_ip 后重新 generate_target",
+                    )
+                )
+
+    locked_items: list[str] = []
+    for stem, xci_p in sorted(xci_by_stem.items()):
+        try:
+            with open(xci_p, "rb") as fh:
+                raw = fh.read(512 * 1024)
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        inst = data.get("ip_inst") if isinstance(data, dict) else None
+        if not isinstance(inst, dict):
+            continue
+        params = inst.get("parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        rt = params.get("runtime_parameters") or {}
+        pp = params.get("project_parameters") or {}
+        if not isinstance(rt, dict):
+            rt = {}
+        if not isinstance(pp, dict):
+            pp = {}
+        reasons: list[str] = []
+        managed = _first_param_val(rt, "MANAGED").upper()
+        if managed == "FALSE":
+            reasons.append("MANAGED=FALSE")
+        sw_ver = _first_param_val(rt, "SWVERSION")
+        if proj_ver and sw_ver and sw_ver != proj_ver:
+            reasons.append(f"SWVERSION={sw_ver}!={proj_ver}")
+        dev = _first_param_val(pp, "DEVICE")
+        pkg = _first_param_val(pp, "PACKAGE")
+        spd = _first_param_val(pp, "SPEEDGRADE")
+        if proj_part and dev and pkg and spd:
+            xci_part = f"{dev}{pkg}{spd}".lower()
+            if xci_part != proj_part:
+                reasons.append(f"part={xci_part}!={proj_part}")
+        if reasons:
+            ip_label = str(inst.get("xci_name") or stem)
+            locked_items.append(f"{ip_label}({','.join(reasons)})")
+
+    if locked_items:
+        sample = ", ".join(locked_items[:3])
+        more = f" 等共 {len(locked_items)} 个" if len(locked_items) > 3 else ""
+        findings.append(
+            (
+                "ip_locked_risk",
+                f"检测到疑似 locked IP（{sample}{more}），可能导致 .gen/ 静默未刷新；"
+                "建议先执行 report_ip_status / upgrade_ip 再 generate_target",
+            )
+        )
+    return findings
+
+
 def _xpr_runs(xpr: str) -> list[dict[str, str]]:
     """轻量重读 Run 元素属性（IncrementalCheckpoint 等 parse_xpr 不保留的字段）。"""
     out: list[dict[str, str]] = []
@@ -400,6 +494,9 @@ def run_preflight(
             "ooc_stale",
             f"{len(stale_runs)} 个 OOC run 过期，from=impl 会触发 12-3563；请用 from=auto",
         )
+
+    for code, msg in _check_locked_ips(bd_files, xci_by_stem, cfg):
+        warn(code, msg)
 
     # ---- 增量 DCP ----
     for attrs in _xpr_runs(xpr_s):

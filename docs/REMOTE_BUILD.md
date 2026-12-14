@@ -1,6 +1,8 @@
 # 远程 Vivado 构建
 
-`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/status/fetch/logs`）、`run_batch_tcl(xpr_build={..., host: ...})`、CLI `run-batch --flow xpr_build --host <alias>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（远端构建记录自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把 `run_tcl` 当作远程入口。
+`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/run_tcl/status/fetch/logs`）、`run_batch_tcl(xpr_build={..., host: ..., tool_profile: ...})`、CLI `run-batch --flow xpr_build|--tcl --host <alias>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（工程与原生 Tcl 远端构建记录均自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把本地会话的 `run_tcl` 当作远程入口。
+
+`tools.vivado` 除兼容纯版本号路径（如 `"2024.2": "/tools/..."`）外，还支持同版本多变体命名 Profile 与可选子进程 `env` 注入（如 `"2022.1-fmk230t": {"root": "...", "version": "2022.1", "env": {...}}`），通过 `--tool-profile` 或 `options.tool_profile` 选择。`probe` 与提交前自动采集远端 `MemAvailable` / `SwapFree`，对 UltraScale+ 等高内存器件在 32 GiB 级主机上自动收敛 `-jobs` 并在可用内存+Swap 过低时拦截防 OOM。
 
 ## 本机入口与配置
 
@@ -29,7 +31,7 @@ vivado-mcp remote --config /path/to/private-hosts.json run-tcl --host example --
 
 构建任务沿用 `--workspace`；未指定时可读现有 `CODEX_THREAD_ID`，其它环境显式给名称。主机队列一次运行一个构建，`--jobs` 是该构建的并行度。CLI 退出不取消已经脱离的 runner；同一任务的日志和交付仍用实际 handle 接续。
 
-工程模式只接收可搬迁的顶层 `.xpr` 与匹配 `.srcs`，拒绝未纳入的外部源码引用。共享映射存在时在 Linux 本地快照中构建，再发布到独立结果区；无共享映射的工程流程使用 SCP 与包 SHA256。原生 Tcl 当前需要共享映射。配置和原工程保持权威，工具管理的 `fpga-remote` 生成区域不能作为原工程提交。
+工程模式只接收可搬迁的顶层 `.xpr` 与匹配 `.srcs`，拒绝未纳入的外部源码引用。共享映射存在时在 Linux 本地快照中构建，再发布到独立结果区；无共享映射时工程流程与原生 Tcl 均自动使用 SCP 归档与 SHA256 校验。配置和原工程保持权威，工具管理的 `fpga-remote` 生成区域不能作为原工程提交。
 
 默认 `--remote-cleanup keep`。`run` 保存摘要并核对执行与交付后，才处理该次明确选择的 `trash/purge`；失败或缺少声明产物保留中间文件。清理不隐含在查询中，也不能凭合并授权执行任何主机动作。
 

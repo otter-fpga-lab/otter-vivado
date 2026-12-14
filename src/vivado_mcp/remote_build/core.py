@@ -30,6 +30,20 @@ BUILD_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}(?:-[0-9a-f]{8})?$")
 WORKSPACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 STATE_RE = re.compile(r"^[A-Z_]+$")
+VIVADO_VERSION_RE = re.compile(r"^[0-9]{4}\.[0-9]+$")
+TOOL_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_VERSION_PREFIX_RE = re.compile(r"^([0-9]{4}\.[0-9]+)(?:$|[._-])")
+_HEAVY_PART_RE = re.compile(
+    r"^(?:xczu(?:7|9|11|15|17|19)|xcvu|xcu|xcvp|xcvm|xcve|xcvc|"
+    r"xcku115|xcku15p|xc7vx(?:690|980)|xc7v2000)",
+    re.IGNORECASE,
+)
+_MEDIUM_PART_RE = re.compile(
+    r"^(?:xczu[2-6]|xcku|xc7k(?:325|410|480)|xc7z(?:045|100)|xc7vx|"
+    r"fmql|fmk230|fmk300|fm7k)",
+    re.IGNORECASE,
+)
 GENERATED_FILE_PREFIXES = (
     "$PGENDIR/",
     "$PRUNDIR/",
@@ -69,6 +83,8 @@ class TclJobInfo:
     required_outputs: tuple[str, ...]
     reports: dict[str, str]
     source_identity: dict[str, Any]
+    tool_profile: str = ""
+    part: str = ""
 
 
 @dataclass(frozen=True)
@@ -228,6 +244,14 @@ def validate_host_profile(name: str, profile: dict[str, Any]) -> None:
         value = profile.get(key)
         if not isinstance(value, int) or value < 1:
             raise CliError(f"Invalid {key} for host {name}")
+    if "min_free_mem_gib" in profile:
+        mem_floor = profile["min_free_mem_gib"]
+        if (
+            isinstance(mem_floor, bool)
+            or not isinstance(mem_floor, (int, float))
+            or mem_floor <= 0
+        ):
+            raise CliError(f"Invalid min_free_mem_gib for host {name}")
     if profile["max_parallel_builds"] != 1:
         raise CliError("The nohup queue supports one active build per host")
     retention = profile.get("retention", {})
@@ -246,11 +270,203 @@ def validate_host_profile(name: str, profile: dict[str, Any]) -> None:
         versions = tools.get(tool_name, {})
         if not isinstance(versions, dict):
             raise CliError(f"Invalid {tool_name} map for host {name}")
-        for version, install_root in versions.items():
-            if not re.fullmatch(r"[0-9]{4}\.[0-9]+", version):
-                raise CliError(f"Invalid {tool_name} version: {version}")
-            if not isinstance(install_root, str) or not install_root.startswith("/"):
-                raise CliError(f"Invalid {tool_name} path: {install_root}")
+        for version, entry in versions.items():
+            parse_remote_tool_entry(version, entry, tool_name=tool_name)
+
+
+def parse_remote_tool_entry(
+    key: str, entry: Any, *, tool_name: str = "vivado"
+) -> tuple[str, str, dict[str, str]]:
+    """解析远端工具映射条目，兼容纯路径字符串与带 env/version 的命名 Profile 对象。"""
+    if not isinstance(key, str) or not TOOL_PROFILE_RE.fullmatch(key) or key in {".", ".."}:
+        raise CliError(f"Invalid {tool_name} version: {key}")
+    m_ver = _VERSION_PREFIX_RE.match(key)
+    inferred_ver = m_ver.group(1) if m_ver else ""
+    if isinstance(entry, str):
+        if not entry.startswith("/"):
+            raise CliError(f"Invalid {tool_name} path: {entry}")
+        return entry, inferred_ver, {}
+    if isinstance(entry, dict):
+        unknown = set(entry) - {"root", "version", "env"}
+        if unknown:
+            raise CliError(f"Invalid {tool_name} profile fields for {key}: {sorted(unknown)}")
+        root = entry.get("root")
+        if not isinstance(root, str) or not root.startswith("/"):
+            raise CliError(f"Invalid {tool_name} path: {root}")
+        raw_ver = entry.get("version")
+        if raw_ver is not None:
+            if not isinstance(raw_ver, str) or not VIVADO_VERSION_RE.fullmatch(raw_ver):
+                raise CliError(f"Invalid {tool_name} version for {key}: {raw_ver}")
+            base_ver = raw_ver
+        else:
+            base_ver = inferred_ver
+        raw_env = entry.get("env", {})
+        if not isinstance(raw_env, dict):
+            raise CliError(f"Invalid {tool_name} env map for {key}")
+        env_clean: dict[str, str] = {}
+        for ek, ev in raw_env.items():
+            if not isinstance(ek, str) or not ENV_NAME_RE.fullmatch(ek):
+                raise CliError(f"Invalid {tool_name} env variable name for {key}: {ek!r}")
+            if not isinstance(ev, str) or "\x00" in ev:
+                raise CliError(f"Invalid {tool_name} env value for {key}.{ek}")
+            env_clean[ek] = ev
+        return root, base_ver, env_clean
+    raise CliError(f"Invalid {tool_name} path: {entry}")
+
+
+def resolve_remote_tool(
+    profile: dict[str, Any],
+    selected_key: str,
+    *,
+    tool_name: str = "vivado",
+    expected_version: str | None = None,
+) -> tuple[str, str, dict[str, str]]:
+    """按版本号或命名 Profile 解析远端工具路径、基准版本号与子进程环境变量。"""
+    tools_map = (profile.get("tools") or {}).get(tool_name) or {}
+    if selected_key not in tools_map:
+        avail = ", ".join(sorted(tools_map)) or "(none)"
+        raise CliError(
+            f"Host has no {tool_name} profile {selected_key!r} (available: {avail})"
+        )
+    install_root, base_ver, env_map = parse_remote_tool_entry(
+        selected_key, tools_map[selected_key], tool_name=tool_name
+    )
+    if expected_version and base_ver and base_ver != expected_version:
+        raise CliError(
+            f"Tool profile {selected_key!r} targets {tool_name} {base_ver}, "
+            f"incompatible with expected {expected_version}"
+        )
+    return install_root, (base_ver or (expected_version or "")), env_map
+
+
+def classify_part_memory_tier(part: str) -> str:
+    """按器件系列粗分内存压力档位（heavy / medium / standard）。"""
+    token = (part or "").strip()
+    if not token:
+        return "standard"
+    if _HEAVY_PART_RE.match(token):
+        return "heavy"
+    if _MEDIUM_PART_RE.match(token):
+        return "medium"
+    return "standard"
+
+
+def _parse_kib_to_gib(raw: str | None) -> float | None:
+    text = str(raw or "").strip()
+    if not text or not text.isdigit():
+        return None
+    val = int(text)
+    if val < 0:
+        return None
+    return round(val / 1024.0 / 1024.0, 2)
+
+
+def evaluate_remote_memory_guard(
+    probe: dict[str, str],
+    profile: dict[str, Any],
+    *,
+    part: str = "",
+    requested_jobs: int | None = None,
+) -> dict[str, Any]:
+    """根据远端可用内存/Swap 与器件档位评估安全并发数与 OOM 风险。"""
+    max_jobs = int(profile["max_jobs"])
+    tier = classify_part_memory_tier(part)
+    mem_total_gib = _parse_kib_to_gib(probe.get("MEM_KIB"))
+    mem_avail_gib = _parse_kib_to_gib(probe.get("MEM_AVAILABLE_KIB"))
+    swap_total_gib = _parse_kib_to_gib(probe.get("SWAP_TOTAL_KIB"))
+    swap_free_gib = _parse_kib_to_gib(probe.get("SWAP_FREE_KIB"))
+
+    warnings: list[str] = []
+    rec_jobs = max_jobs
+    blocked = False
+    block_reason = ""
+
+    if mem_avail_gib is not None:
+        headroom_gib = round(mem_avail_gib + (swap_free_gib or 0.0), 2)
+        if tier == "heavy":
+            min_floor = float(profile.get("min_free_mem_gib", 6.0))
+            if headroom_gib < min_floor:
+                blocked = True
+                block_reason = (
+                    f"远端主机可用内存+Swap 仅 {headroom_gib:.1f} GiB"
+                    f"（RAM {mem_avail_gib:.1f} + Swap {swap_free_gib or 0.0:.1f} GiB），"
+                    f"低于高内存器件 {part or 'heavy'} 最低阈值 {min_floor:.1f} GiB，已拦截防 OOM"
+                )
+            elif headroom_gib < 24.0:
+                rec_jobs = min(max_jobs, 2)
+            elif headroom_gib < 48.0 or (mem_total_gib is not None and mem_total_gib <= 36.0):
+                rec_jobs = min(max_jobs, 4)
+            if (
+                mem_total_gib is not None
+                and mem_total_gib <= 36.0
+                and swap_total_gib is not None
+                and swap_total_gib < 16.0
+            ):
+                warnings.append(
+                    f"高内存器件 {part} 在 {mem_total_gib:.1f} GiB 物理内存且 Swap 仅 "
+                    f"{swap_total_gib:.1f} GiB 的远端主机上存在 OOM 风险"
+                    "（建议至少配置 32 GiB Swap）"
+                )
+        elif tier == "medium":
+            min_floor = float(profile.get("min_free_mem_gib", 4.0))
+            if headroom_gib < min_floor:
+                blocked = True
+                block_reason = (
+                    f"远端主机可用内存+Swap 仅 {headroom_gib:.1f} GiB，"
+                    f"低于最低安全阈值 {min_floor:.1f} GiB，已拦截防 OOM"
+                )
+            elif headroom_gib < 14.0:
+                rec_jobs = min(max_jobs, 2)
+            elif headroom_gib < 24.0:
+                rec_jobs = min(max_jobs, 4)
+        else:
+            min_floor = float(profile.get("min_free_mem_gib", 3.0))
+            if headroom_gib < min_floor:
+                blocked = True
+                block_reason = (
+                    f"远端主机可用内存+Swap 仅 {headroom_gib:.1f} GiB，"
+                    f"低于最低安全阈值 {min_floor:.1f} GiB，已拦截防 OOM"
+                )
+            elif headroom_gib < 10.0:
+                rec_jobs = min(max_jobs, 2)
+            elif headroom_gib < 16.0:
+                rec_jobs = min(max_jobs, 4)
+    elif (
+        mem_total_gib is not None
+        and swap_total_gib is not None
+        and tier == "heavy"
+        and mem_total_gib <= 36.0
+    ):
+        rec_jobs = min(max_jobs, 4)
+
+    rec_jobs = max(1, rec_jobs)
+    if requested_jobs is None:
+        effective_jobs = rec_jobs
+        if effective_jobs < max_jobs:
+            warnings.append(
+                f"已按远端内存余量与器件档位({tier})自动将 -jobs "
+                f"从 {max_jobs} 收敛为 {effective_jobs}"
+            )
+    else:
+        effective_jobs = requested_jobs
+        if requested_jobs > rec_jobs:
+            warnings.append(
+                f"显式请求 -jobs {requested_jobs} 高于远端安全建议值 {rec_jobs}"
+                f"（器件档位 {tier}，可用 RAM {mem_avail_gib} GiB / Swap {swap_free_gib} GiB）"
+            )
+
+    return {
+        "tier": tier,
+        "mem_total_gib": mem_total_gib,
+        "mem_available_gib": mem_avail_gib,
+        "swap_total_gib": swap_total_gib,
+        "swap_free_gib": swap_free_gib,
+        "recommended_max_jobs": rec_jobs,
+        "effective_jobs": effective_jobs,
+        "blocked": blocked,
+        "block_reason": block_reason,
+        "warnings": warnings,
+    }
 
 
 def get_profile(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -522,6 +738,8 @@ def inspect_tcl_job(manifest: Path) -> TclJobInfo:
         "schema_version",
         "name",
         "vivado_version",
+        "tool_profile",
+        "part",
         "entry",
         "arguments",
         "inputs",
@@ -536,6 +754,16 @@ def inspect_tcl_job(manifest: Path) -> TclJobInfo:
         raise CliError("Tcl job requires a valid name")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]{4}\.[0-9]+", version):
         raise CliError("Tcl job requires vivado_version, e.g. 2024.2")
+    raw_tool_profile = data.get("tool_profile", "")
+    if raw_tool_profile and (
+        not isinstance(raw_tool_profile, str)
+        or not TOOL_PROFILE_RE.fullmatch(raw_tool_profile)
+        or raw_tool_profile in {".", ".."}
+    ):
+        raise CliError(f"Invalid tool_profile in Tcl job manifest: {raw_tool_profile!r}")
+    raw_part = data.get("part", "")
+    if raw_part is not None and not isinstance(raw_part, str):
+        raise CliError("part in Tcl job manifest must be a string")
     entry = portable_relative_path(data.get("entry"))
     arguments = data.get("arguments", [])
     if not isinstance(arguments, list) or any(
@@ -596,6 +824,8 @@ def inspect_tcl_job(manifest: Path) -> TclJobInfo:
         tuple(required),
         reports,
         source_identity,
+        tool_profile=str(raw_tool_profile or ""),
+        part=str(raw_part or "").strip(),
     )
 
 
@@ -616,18 +846,31 @@ def parse_key_values(output: str) -> dict[str, str]:
 
 def probe_host(profile: dict[str, Any], vivado_version: str | None = None) -> dict[str, str]:
     work_root = profile["work_root"]
+    vivado_tools = (profile.get("tools") or {}).get("vivado") or {}
     if vivado_version is None:
-        versions = sorted(profile["tools"]["vivado"])
+        versions = sorted(vivado_tools)
         vivado_version = versions[-1] if versions else ""
-    vivado_root = profile["tools"]["vivado"].get(vivado_version, "")
+    vivado_root = ""
+    tool_env: dict[str, str] = {}
+    if vivado_version and vivado_version in vivado_tools:
+        vivado_root, _, tool_env = parse_remote_tool_entry(
+            vivado_version, vivado_tools[vivado_version], tool_name="vivado"
+        )
+    env_exports = "\n".join(
+        f"export {ek}={shlex.quote(ev)}" for ek, ev in sorted(tool_env.items())
+    )
     script = f"""set -eu
 work_root={shlex.quote(work_root)}
 vivado_root={shlex.quote(vivado_root)}
+{env_exports}
 printf 'HOST=%s\\n' "$(hostname)"
 printf 'USER=%s\\n' "$(id -un)"
 printf 'ARCH=%s\\n' "$(uname -m)"
 printf 'NPROC=%s\\n' "$(nproc)"
-printf 'MEM_KIB=%s\\n' "$(awk '/MemTotal:/ {{print $2}}' /proc/meminfo)"
+printf 'MEM_KIB=%s\\n' "$(awk '/^MemTotal:/ {{print $2}}' /proc/meminfo)"
+printf 'MEM_AVAILABLE_KIB=%s\\n' "$(awk '/^MemAvailable:/ {{print $2}}' /proc/meminfo)"
+printf 'SWAP_TOTAL_KIB=%s\\n' "$(awk '/^SwapTotal:/ {{print $2}}' /proc/meminfo)"
+printf 'SWAP_FREE_KIB=%s\\n' "$(awk '/^SwapFree:/ {{print $2}}' /proc/meminfo)"
 printf 'WORK_ROOT_EXISTS=%s\\n' "$([ -d "$work_root" ] && echo yes || echo no)"
 printf 'WORK_ROOT_WRITABLE=%s\\n' "$([ -d "$work_root" ] && [ -w "$work_root" ] && echo yes || echo no)"
 printf 'DISK_AVAILABLE_KIB=%s\\n' "$(df -Pk "${{work_root%/*}}" | awk 'NR==2 {{print $4}}')"
@@ -646,6 +889,7 @@ if [ -d "$work_root" ]; then
     done
 fi
 printf 'RUNNING_BUILDS=%s\\n' "$running"
+printf 'VIVADO_PROFILE=%s\\n' {shlex.quote(vivado_version or "")}
 if [ -n "$vivado_root" ] && [ -x "$vivado_root/bin/vivado" ]; then
     printf 'VIVADO_ROOT=%s\\n' "$vivado_root"
     printf 'VIVADO_VERSION_LINE=%s\\n' "$($vivado_root/bin/vivado -version | sed -n '1p')"
@@ -932,6 +1176,8 @@ def prepare_shared_build(
     jobs: int,
     vivado_root: str,
     options: BuildOptions = BuildOptions(),
+    *,
+    tool_env: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     shared = profile["shared"]
     windows_root = Path(shared["windows_root"]).resolve(strict=True)
@@ -994,7 +1240,14 @@ printf 'RESULT_ROOT=%s\\n' "$result"
 """
     output = ssh_bash(profile, script, timeout=300)
     return output, launch_remote_build(
-        profile, info, handle, jobs, vivado_root, result_root=result_root, options=options
+        profile,
+        info,
+        handle,
+        jobs,
+        vivado_root,
+        result_root=result_root,
+        options=options,
+        tool_env=tool_env,
     )
 
 
@@ -1005,9 +1258,13 @@ def prepare_remote_build(
     jobs: int,
     vivado_root: str,
     options: BuildOptions = BuildOptions(),
+    *,
+    tool_env: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     if profile.get("shared"):
-        return prepare_shared_build(profile, info, handle, jobs, vivado_root, options)
+        return prepare_shared_build(
+            profile, info, handle, jobs, vivado_root, options, tool_env=tool_env
+        )
     root = remote_build_root(profile, handle)
     with tempfile.TemporaryDirectory(prefix="fpga-remote-") as temp_name:
         temp = Path(temp_name)
@@ -1044,7 +1301,7 @@ printf 'EXTRACTED_FILES=%s\\n' "$(find "$root/work" -type f | wc -l)"
         verify_output = ssh_bash(profile, verify_script)
 
     return verify_output, launch_remote_build(
-        profile, info, handle, jobs, vivado_root, options=options
+        profile, info, handle, jobs, vivado_root, options=options, tool_env=tool_env
     )
 
 
@@ -1057,6 +1314,7 @@ def launch_remote_build(
     *,
     result_root: str = "",
     options: BuildOptions = BuildOptions(),
+    tool_env: dict[str, str] | None = None,
 ) -> str:
     root = remote_build_root(profile, handle)
     native = isinstance(info, TclJobInfo)
@@ -1073,6 +1331,9 @@ def launch_remote_build(
         if profile.get("shared") and not native
         else ""
     )
+    extra_env = "\n".join(
+        f"export {ek}={shlex.quote(ev)}" for ek, ev in sorted((tool_env or {}).items())
+    )
     launch_script = f"""set -eu
 root={shlex.quote(root)}
 export FPGA_REMOTE_RESULT_ROOT={shlex.quote(result_root)}
@@ -1080,6 +1341,7 @@ export FPGA_REMOTE_TARGET={shlex.quote(options.target)}
 export FPGA_REMOTE_REFERENCE={shlex.quote(reference)}
 export FPGA_REMOTE_IP_CACHE={shlex.quote(ip_cache)}
 export FPGA_REMOTE_FLOW={"tcl" if native else "project"}
+{extra_env}
 mkdir -p {shlex.quote(str(PurePosixPath(profile["work_root"]) / ".locks"))}
 printf 'QUEUED\\n' > "$root/logs/state"
 nohup flock -s {shlex.quote(str(PurePosixPath(profile["work_root"]) / ".locks" / ((handle.workspace or "legacy") + ".lock")))} \\
@@ -1103,59 +1365,222 @@ printf 'REMOTE_ROOT=%s\\n' "$root"
     return ssh_bash(profile, launch_script)
 
 
-def submit_tcl_job(args: argparse.Namespace, config: dict[str, Any]) -> BuildSubmission:
-    profile = get_profile(config, args.host)
-    workspace = require_workspace(args.workspace)
-    if not profile.get("shared"):
-        raise CliError("run-tcl requires a configured shared folder")
-    info = inspect_tcl_job(Path(args.manifest))
-    windows_root = Path(profile["shared"]["windows_root"]).resolve(strict=True)
-    if info.root.is_relative_to(windows_root / "fpga-remote"):
-        raise CliError("Keep Tcl input bundles outside the managed fpga-remote directory")
-    jobs, vivado_root, probe = check_build_host(profile, args.host, info.vivado_version, args.jobs)
-    build_id = datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    handle = BuildHandle(args.host, info.name, build_id, workspace)
-    relative_stage = shared_relative_root(workspace) / "inbox" / info.name / build_id
-    stage = windows_root.joinpath(*relative_stage.parts)
-    stage.mkdir(parents=True, exist_ok=False)
-    (stage / "run_vivado_build.sh").write_text(
-        (ASSET_ROOT / "run_vivado_build.sh").read_text(encoding="utf-8"),
-        encoding="utf-8",
-        newline="\n",
-    )
-    shutil.copyfile(info.manifest, stage / "native-job.json")
-    (stage / "native-args.bin").write_bytes(
-        b"".join(arg.encode("utf-8") + b"\x00" for arg in info.arguments)
-    )
-    try:
-        relative_bundle = info.root.relative_to(windows_root)
-    except ValueError:
-        relative_bundle = None
-    if relative_bundle is None:
-        (stage / "work").mkdir()
-        for source in info.files:
-            destination = stage / "work" / source.relative_to(info.root)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
-        source_commands = 'mv -- "$stage/work" "$root/work"'
+def build_inline_tcl_job_info(
+    *,
+    tcl_file: Path,
+    vivado_version: str,
+    name: str = "",
+    inputs: Iterable[str | Path] = (),
+    arguments: Iterable[str] = (),
+    tool_profile: str = "",
+    part: str = "",
+    root_dir: Path | None = None,
+) -> tuple[TclJobInfo, dict[str, Any]]:
+    """无手写 job.json 清单时，从本地 Tcl 脚本与输入路径构造等价的 TclJobInfo。"""
+    entry_path = Path(tcl_file).expanduser().resolve(strict=True)
+    if not entry_path.is_file():
+        raise CliError(f"Tcl entry must be a file: {entry_path}")
+    raw_inputs = [Path(item).expanduser() for item in inputs]
+    if root_dir is not None:
+        base_root = Path(root_dir).expanduser().resolve(strict=True)
     else:
-        remote_bundle = PurePosixPath(profile["shared"]["linux_root"]).joinpath(
-            *relative_bundle.parts
-        )
-        lines = ['mkdir "$root/work"']
-        for source in info.files:
-            relative = PurePosixPath(source.relative_to(info.root).as_posix())
-            lines.append(f'mkdir -p "$root/work/"{shlex.quote(str(relative.parent))}')
-            lines.append(
-                f"cp -p -- {shlex.quote(str(remote_bundle / relative))} "
-                f'"$root/work/"{shlex.quote(str(relative))}'
-            )
-        source_commands = "\n".join(lines)
-    remote_root = PurePosixPath(profile["shared"]["linux_root"])
-    result_root = str(
-        remote_root / shared_relative_root(workspace) / "results" / info.name / build_id
+        resolved_all = [entry_path]
+        for item in raw_inputs:
+            cand = item if item.is_absolute() else (entry_path.parent / item)
+            resolved_all.append(cand.resolve(strict=True))
+        common = Path(os.path.commonpath([str(p) for p in resolved_all]))
+        base_root = common if common.is_dir() else common.parent
+    if not entry_path.is_relative_to(base_root):
+        raise CliError(f"Tcl entry {entry_path} must stay inside bundle root {base_root}")
+    job_name = (name or entry_path.stem).strip()
+    job_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", job_name).strip(".-") or "tcl-job"
+    if not PROJECT_NAME_RE.fullmatch(job_name) or job_name in {".", ".."}:
+        raise CliError(f"Tcl job requires a valid name: {job_name!r}")
+    if not VIVADO_VERSION_RE.fullmatch(vivado_version):
+        raise CliError(f"Tcl job requires vivado_version, e.g. 2024.2 (got {vivado_version!r})")
+    args_list = [str(a) for a in arguments]
+    if any("\x00" in a for a in args_list):
+        raise CliError("arguments must not contain NUL characters")
+    entry_rel = entry_path.relative_to(base_root).as_posix()
+    input_rels: list[str] = []
+    files: set[Path] = {entry_path}
+    for item in raw_inputs:
+        cand = item if item.is_absolute() else (base_root / item)
+        cand = cand.resolve(strict=True)
+        if not cand.is_relative_to(base_root):
+            raise CliError(f"Job input escapes bundle root: {cand}")
+        input_rels.append(cand.relative_to(base_root).as_posix())
+        paths = cand.rglob("*") if cand.is_dir() else [cand]
+        for path in paths:
+            if (
+                path.is_symlink()
+                or _is_junction(path)
+                or not path.resolve(strict=True).is_relative_to(base_root)
+            ):
+                raise CliError(f"Job input escapes snapshot or is linked: {path}")
+            if path.is_file():
+                files.add(path)
+    manifest_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "name": job_name,
+        "vivado_version": vivado_version,
+        "entry": entry_rel,
+        "arguments": args_list,
+        "inputs": input_rels,
+        "required_outputs": [],
+        "reports": {},
+        "source_identity": {"inline_tcl": True},
+    }
+    if tool_profile:
+        manifest_payload["tool_profile"] = tool_profile
+    if part:
+        manifest_payload["part"] = part
+    info = TclJobInfo(
+        root=base_root,
+        manifest=entry_path,
+        name=job_name,
+        vivado_version=vivado_version,
+        entry=entry_rel,
+        arguments=tuple(args_list),
+        files=tuple(sorted(files)),
+        required_outputs=(),
+        reports={},
+        source_identity={"inline_tcl": True},
+        tool_profile=tool_profile,
+        part=part.strip(),
     )
-    script = f"""set -eu
+    return info, manifest_payload
+
+
+def submit_remote_tcl_job(
+    config: dict[str, Any],
+    *,
+    host: str,
+    workspace: str | None = None,
+    manifest: Path | None = None,
+    tcl_file: Path | None = None,
+    name: str = "",
+    vivado_version: str | None = None,
+    tool_profile: str | None = None,
+    inputs: Iterable[str | Path] = (),
+    arguments: Iterable[str] = (),
+    part: str = "",
+    root_dir: Path | None = None,
+    jobs: int | None = None,
+) -> BuildSubmission:
+    """提交远端原生 Tcl 作业（支持 manifest 清单或直传 tcl_file；支持共享目录或纯 SSH 打包）。"""
+    profile = get_profile(config, host)
+    eff_workspace = require_workspace(workspace or os.environ.get("CODEX_THREAD_ID"))
+    inline_manifest: dict[str, Any] | None = None
+    if manifest is not None:
+        info = inspect_tcl_job(Path(manifest))
+    elif tcl_file is not None:
+        eff_tp = (tool_profile or "").strip()
+        eff_ver = (vivado_version or "").strip()
+        if not eff_ver and eff_tp:
+            _, base_ver, _ = resolve_remote_tool(profile, eff_tp, tool_name="vivado")
+            eff_ver = base_ver
+        if not eff_ver:
+            viv_keys = sorted(((profile.get("tools") or {}).get("vivado") or {}).keys())
+            for candidate_key in reversed(viv_keys):
+                _, cand_ver, _ = parse_remote_tool_entry(
+                    candidate_key, profile["tools"]["vivado"][candidate_key], tool_name="vivado"
+                )
+                if cand_ver:
+                    eff_ver = cand_ver
+                    break
+        if not eff_ver:
+            raise CliError(
+                "Unable to infer vivado_version for remote Tcl job; specify vivado_version"
+            )
+        info, inline_manifest = build_inline_tcl_job_info(
+            tcl_file=Path(tcl_file),
+            vivado_version=eff_ver,
+            name=name,
+            inputs=inputs,
+            arguments=arguments,
+            tool_profile=eff_tp,
+            part=part,
+            root_dir=root_dir,
+        )
+    else:
+        raise CliError("submit_remote_tcl_job requires either manifest or tcl_file")
+
+    eff_tool_profile = (tool_profile or info.tool_profile or "").strip() or None
+    eff_part = (part or info.part or "").strip()
+    if profile.get("shared"):
+        windows_root = Path(profile["shared"]["windows_root"]).resolve(strict=True)
+        if info.root.is_relative_to(windows_root / "fpga-remote"):
+            raise CliError("Keep Tcl input bundles outside the managed fpga-remote directory")
+
+    selected_jobs, vivado_root, probe = check_build_host(
+        profile,
+        host,
+        info.vivado_version,
+        jobs,
+        tool_profile=eff_tool_profile,
+        part=eff_part,
+    )
+    _, _, tool_env = resolve_remote_tool(
+        profile,
+        eff_tool_profile or info.vivado_version,
+        tool_name="vivado",
+        expected_version=info.vivado_version,
+    )
+    build_id = datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    handle = BuildHandle(host, info.name, build_id, eff_workspace)
+    options = BuildOptions("script")
+
+    if profile.get("shared"):
+        windows_root = Path(profile["shared"]["windows_root"]).resolve(strict=True)
+        relative_stage = shared_relative_root(eff_workspace) / "inbox" / info.name / build_id
+        stage = windows_root.joinpath(*relative_stage.parts)
+        stage.mkdir(parents=True, exist_ok=False)
+        (stage / "run_vivado_build.sh").write_text(
+            (ASSET_ROOT / "run_vivado_build.sh").read_text(encoding="utf-8"),
+            encoding="utf-8",
+            newline="\n",
+        )
+        if inline_manifest is not None:
+            (stage / "native-job.json").write_text(
+                json.dumps(inline_manifest, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+                newline="\n",
+            )
+        else:
+            shutil.copyfile(info.manifest, stage / "native-job.json")
+        (stage / "native-args.bin").write_bytes(
+            b"".join(arg.encode("utf-8") + b"\x00" for arg in info.arguments)
+        )
+        try:
+            relative_bundle = info.root.relative_to(windows_root)
+        except ValueError:
+            relative_bundle = None
+        if relative_bundle is None:
+            (stage / "work").mkdir()
+            for source in info.files:
+                destination = stage / "work" / source.relative_to(info.root)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+            source_commands = 'mv -- "$stage/work" "$root/work"'
+        else:
+            remote_bundle = PurePosixPath(profile["shared"]["linux_root"]).joinpath(
+                *relative_bundle.parts
+            )
+            lines = ['mkdir "$root/work"']
+            for source in info.files:
+                relative = PurePosixPath(source.relative_to(info.root).as_posix())
+                lines.append(f'mkdir -p "$root/work/"{shlex.quote(str(relative.parent))}')
+                lines.append(
+                    f"cp -p -- {shlex.quote(str(remote_bundle / relative))} "
+                    f'"$root/work/"{shlex.quote(str(relative))}'
+                )
+            source_commands = "\n".join(lines)
+        remote_root = PurePosixPath(profile["shared"]["linux_root"])
+        result_root = str(
+            remote_root / shared_relative_root(eff_workspace) / "results" / info.name / build_id
+        )
+        script = f"""set -eu
 root={shlex.quote(remote_build_root(profile, handle))}
 stage={shlex.quote(str(remote_root / relative_stage))}
 result={shlex.quote(result_root)}
@@ -1171,12 +1596,97 @@ rmdir -- "$stage"
 printf 'SOURCE_TRANSFER=native_tcl_shared\\n'
 printf 'RESULT_ROOT=%s\\n' "$result"
 """
-    transfer = ssh_bash(profile, script, timeout=300)
-    options = BuildOptions("script")
-    launched = launch_remote_build(
-        profile, info, handle, jobs, vivado_root, result_root=result_root, options=options
+        transfer = ssh_bash(profile, script, timeout=300)
+        launched = launch_remote_build(
+            profile,
+            info,
+            handle,
+            selected_jobs,
+            vivado_root,
+            result_root=result_root,
+            options=options,
+            tool_env=tool_env,
+        )
+    else:
+        root = remote_build_root(profile, handle)
+        with tempfile.TemporaryDirectory(prefix="fpga-remote-tcl-") as temp_name:
+            temp = Path(temp_name)
+            archive_path = temp / "source.tar.gz"
+            with tarfile.open(archive_path, "w:gz") as tf:
+                for source in info.files:
+                    arcname = source.relative_to(info.root).as_posix()
+                    tf.add(source, arcname=arcname, recursive=False)
+            archive_hash = sha256_file(archive_path)
+            runner = temp / "run_vivado_build.sh"
+            runner.write_text(
+                (ASSET_ROOT / "run_vivado_build.sh").read_text(encoding="utf-8"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            native_job = temp / "native-job.json"
+            if inline_manifest is not None:
+                native_job.write_text(
+                    json.dumps(inline_manifest, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+            else:
+                shutil.copyfile(info.manifest, native_job)
+            native_args = temp / "native-args.bin"
+            native_args.write_bytes(
+                b"".join(arg.encode("utf-8") + b"\x00" for arg in info.arguments)
+            )
+            runner_hash = sha256_file(runner)
+            job_hash = sha256_file(native_job)
+            args_hash = sha256_file(native_args)
+            create_script = f"""set -eu
+root={shlex.quote(root)}
+if [ -e "$root" ]; then
+    echo "Remote build root already exists: $root" >&2
+    exit 20
+fi
+mkdir -p "$root/source" "$root/work" "$root/artifacts" "$root/logs"
+printf 'fpga-remote-v1\\n' > "$root/.fpga-remote-work"
+printf 'STARTING\\n' > "$root/logs/state"
+"""
+            ssh_bash(profile, create_script)
+            scp_upload(
+                profile, [archive_path, runner, native_job, native_args], f"{root}/source"
+            )
+            verify_script = f"""set -eu
+root={shlex.quote(root)}
+test "$(sha256sum "$root/source/source.tar.gz" | awk '{{print $1}}')" = {shlex.quote(archive_hash)}
+test "$(sha256sum "$root/source/run_vivado_build.sh" | awk '{{print $1}}')" = {shlex.quote(runner_hash)}
+test "$(sha256sum "$root/source/native-job.json" | awk '{{print $1}}')" = {shlex.quote(job_hash)}
+test "$(sha256sum "$root/source/native-args.bin" | awk '{{print $1}}')" = {shlex.quote(args_hash)}
+tar -tzf "$root/source/source.tar.gz" >/dev/null
+tar -xzf "$root/source/source.tar.gz" -C "$root/work"
+printf 'SOURCE_TRANSFER=native_tcl_ssh\\n'
+printf 'SOURCE_ARCHIVE_SHA256=%s\\n' {shlex.quote(archive_hash)}
+printf 'EXTRACTED_FILES=%s\\n' "$(find "$root/work" -type f | wc -l)"
+"""  # noqa: E501 - preserve native shell/report literal layout
+            transfer = ssh_bash(profile, verify_script)
+        launched = launch_remote_build(
+            profile,
+            info,
+            handle,
+            selected_jobs,
+            vivado_root,
+            options=options,
+            tool_env=tool_env,
+        )
+    return BuildSubmission(info, handle, selected_jobs, probe, transfer, launched, options)
+
+
+def submit_tcl_job(args: argparse.Namespace, config: dict[str, Any]) -> BuildSubmission:
+    return submit_remote_tcl_job(
+        config,
+        host=args.host,
+        workspace=args.workspace,
+        manifest=Path(args.manifest),
+        jobs=args.jobs,
+        tool_profile=getattr(args, "tool_profile", None),
     )
-    return BuildSubmission(info, handle, jobs, probe, transfer, launched, options)
 
 
 def get_build_status(
@@ -1234,8 +1744,16 @@ def wait_for_build(
 
 def command_probe(args: argparse.Namespace, config: dict[str, Any]) -> int:
     profile = get_profile(config, args.host)
-    data = probe_host(profile, args.vivado_version)
-    data = {"profile": args.host, **data}
+    tool_key = getattr(args, "tool_profile", None) or args.vivado_version
+    data = probe_host(profile, tool_key)
+    guard = evaluate_remote_memory_guard(data, profile)
+    data = {
+        "profile": args.host,
+        **data,
+        "RECOMMENDED_MAX_JOBS": str(guard["recommended_max_jobs"]),
+    }
+    if guard["warnings"]:
+        data["MEMORY_WARNINGS"] = " | ".join(guard["warnings"])
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
     else:
@@ -1258,25 +1776,36 @@ def check_build_host(
     host: str,
     selected_version: str,
     jobs: int | None,
+    *,
+    tool_profile: str | None = None,
+    part: str = "",
 ) -> tuple[int, str, dict[str, str]]:
+    tool_key = (tool_profile or "").strip() or selected_version
     try:
-        vivado_root = profile["tools"]["vivado"][selected_version]
-    except KeyError as exc:
-        raise CliError(f"Host {host} has no Vivado {selected_version} profile") from exc
+        expected_ver_hint = (
+            selected_version if VIVADO_VERSION_RE.fullmatch(selected_version) else None
+        )
+        vivado_root, expected_ver, _ = resolve_remote_tool(
+            profile,
+            tool_key,
+            tool_name="vivado",
+            expected_version=expected_ver_hint,
+        )
+    except CliError as exc:
+        raise CliError(f"Host {host}: {exc}") from exc
 
-    selected_jobs = jobs or profile["max_jobs"]
-    if selected_jobs < 1 or selected_jobs > profile["max_jobs"]:
+    if jobs is not None and (jobs < 1 or jobs > profile["max_jobs"]):
         raise CliError(f"jobs must be 1..{profile['max_jobs']} for host {host}")
 
-    probe = probe_host(profile, selected_version)
+    probe = dict(probe_host(profile, tool_key))
     if probe.get("WORK_ROOT_EXISTS") != "yes" or probe.get("WORK_ROOT_WRITABLE") != "yes":
         raise CliError(f"Remote work_root is not ready: {profile['work_root']}")
     version_line = probe.get("VIVADO_VERSION_LINE", "missing")
     if version_line == "missing":
-        raise CliError(f"Vivado {selected_version} executable is missing on {host}")
-    if f"v{selected_version}" not in version_line:
+        raise CliError(f"Vivado {tool_key} executable is missing on {host}")
+    if expected_ver and f"v{expected_ver}" not in version_line:
         raise CliError(
-            f"Vivado version mismatch on {host}: expected {selected_version}, got {version_line}"
+            f"Vivado version mismatch on {host}: expected {expected_ver}, got {version_line}"
         )
     available_gib = int(probe["DISK_AVAILABLE_KIB"]) / 1024 / 1024
     if available_gib < profile["min_free_gib"]:
@@ -1287,6 +1816,17 @@ def check_build_host(
     if available_gib < profile["warn_free_gib"]:
         print(f"WARNING: host has only {available_gib:.1f} GiB free", file=sys.stderr)
 
+    guard = evaluate_remote_memory_guard(probe, profile, part=part, requested_jobs=jobs)
+    if guard["blocked"]:
+        raise CliError(guard["block_reason"])
+    for warning in guard["warnings"]:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    probe["PART_MEMORY_TIER"] = str(guard["tier"])
+    probe["RECOMMENDED_MAX_JOBS"] = str(guard["recommended_max_jobs"])
+    if guard["warnings"]:
+        probe["MEMORY_WARNINGS"] = " | ".join(guard["warnings"])
+
+    selected_jobs = int(guard["effective_jobs"])
     return selected_jobs, vivado_root, probe
 
 
@@ -1300,6 +1840,7 @@ def submit_remote_build(
     target: str = "bitstream",
     reference: str | None = None,
     workspace: str | None = None,
+    tool_profile: str | None = None,
 ) -> BuildSubmission:
     profile = get_profile(config, host)
     workspace = require_workspace(workspace or os.environ.get("CODEX_THREAD_ID"))
@@ -1315,12 +1856,26 @@ def submit_remote_build(
     selected_version = vivado_version or info.vivado_version
     if selected_version != info.vivado_version:
         raise CliError(f"Project uses Vivado {info.vivado_version}, requested {selected_version}")
-    selected_jobs, vivado_root, probe = check_build_host(profile, host, selected_version, jobs)
+    eff_tp = (tool_profile or "").strip() or None
+    selected_jobs, vivado_root, probe = check_build_host(
+        profile,
+        host,
+        selected_version,
+        jobs,
+        tool_profile=eff_tp,
+        part=info.part,
+    )
+    _, _, tool_env = resolve_remote_tool(
+        profile,
+        eff_tp or selected_version,
+        tool_name="vivado",
+        expected_version=selected_version,
+    )
 
     build_id = datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     handle = BuildHandle(host, info.name, build_id, workspace)
     verify_output, launch_output = prepare_remote_build(
-        profile, info, handle, selected_jobs, vivado_root, options
+        profile, info, handle, selected_jobs, vivado_root, options, tool_env=tool_env
     )
     return BuildSubmission(
         info=info,
@@ -1343,6 +1898,7 @@ def command_build(args: argparse.Namespace, config: dict[str, Any]) -> int:
         target=args.target,
         reference=args.reference,
         workspace=args.workspace,
+        tool_profile=getattr(args, "tool_profile", None),
     )
     try:
         from vivado_mcp.remote_bridge import record_cli_remote_submission
@@ -2195,6 +2751,7 @@ def command_run(args: argparse.Namespace, config: dict[str, Any]) -> int:
             target=args.target,
             reference=args.reference,
             workspace=args.workspace,
+            tool_profile=getattr(args, "tool_profile", None),
         )
     handle = submission.handle
     try:
@@ -2388,6 +2945,7 @@ def build_parser() -> argparse.ArgumentParser:
     probe = subparsers.add_parser("probe", help="Probe a remote host profile")
     probe.add_argument("--host", required=True)
     probe.add_argument("--vivado-version")
+    probe.add_argument("--tool-profile", help="Named remote Vivado tool profile key")
     probe.add_argument("--json", action="store_true")
     probe.set_defaults(handler=command_probe)
 
@@ -2410,6 +2968,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", help="Optional local archive directory; defaults to shared results"
     )
     run.add_argument("--vivado-version")
+    run.add_argument("--tool-profile", help="Named remote Vivado tool profile key")
     run.add_argument("--jobs", type=int)
     run.add_argument("--target", choices=("synth", "route", "bitstream"), default="bitstream")
     run.add_argument(
@@ -2432,6 +2991,7 @@ def build_parser() -> argparse.ArgumentParser:
     native.add_argument("--host", required=True)
     native.add_argument("--workspace", default=os.environ.get("CODEX_THREAD_ID"))
     native.add_argument("--manifest", required=True, type=Path)
+    native.add_argument("--tool-profile", help="Named remote Vivado tool profile key")
     native.add_argument("--output")
     native.add_argument("--jobs", type=int)
     native.add_argument("--poll-seconds", type=int, default=10)
@@ -2458,6 +3018,7 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--workspace", default=os.environ.get("CODEX_THREAD_ID"))
     build.add_argument("--project", required=True)
     build.add_argument("--vivado-version")
+    build.add_argument("--tool-profile", help="Named remote Vivado tool profile key")
     build.add_argument("--jobs", type=int)
     build.add_argument("--target", choices=("synth", "route", "bitstream"), default="bitstream")
     build.add_argument(

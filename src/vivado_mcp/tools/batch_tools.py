@@ -32,6 +32,7 @@ from vivado_mcp.remote_bridge import (
     probe_remote_host,
     read_remote_build_logs,
     refresh_remote_build,
+    submit_remote_tcl_build,
     submit_remote_xpr_build,
 )
 from vivado_mcp.server import get_app_context, mcp
@@ -339,6 +340,8 @@ async def run_batch_tcl(
                     target=rem_target,
                     reference=rem_ref,
                     jobs=spec.get("jobs"),
+                    vivado_version=spec.get("vivado_version"),
+                    tool_profile=spec.get("tool_profile") or profile,
                     goal=goal or "",
                     skip_preflight=skip_preflight,
                 )
@@ -819,8 +822,9 @@ async def remote_build(
     options: dict[str, Any] | None = None,
     ctx: Context = None,
 ) -> str:
-    """Linux 远程 Vivado（同步 18765 控制台）。action: hosts/probe/submit/status/fetch/logs；
-    options: target/reference/workspace/jobs/output_dir/tail_lines/goal/skip_preflight。"""
+    """Linux 远程 Vivado（同步 18765 控制台）。
+    action: hosts/probe/submit/run_tcl/status/fetch/logs；
+    options: target/tool_profile/manifest/tcl_file/inputs/arguments/part/jobs/workspace/goal。"""
     try:
         opts = dict(options or {})
         act = (action or "hosts").strip().lower()
@@ -832,6 +836,8 @@ async def remote_build(
         tail_lines = int(opts.get("tail_lines") or 40)
         goal = str(opts.get("goal") or "")
         skip_preflight = bool(opts.get("skip_preflight", False))
+        tool_profile = opts.get("tool_profile")
+        vivado_version = opts.get("vivado_version")
         if act == "hosts":
             data = await asyncio.to_thread(list_remote_hosts)
             tracked = await asyncio.to_thread(list_tracked_remote_builds, host=host, limit=10)
@@ -842,6 +848,7 @@ async def remote_build(
                     "project": b.get("project", ""),
                     "state": b.get("state", ""),
                     "target": b.get("target", ""),
+                    "tool_profile": b.get("tool_profile", ""),
                     "fetched_dir": b.get("fetched_dir", ""),
                 }
                 for b in tracked
@@ -850,7 +857,15 @@ async def remote_build(
         if act == "probe":
             if not host or not host.strip():
                 raise ValueError("action=probe 需要 host")
-            return _json_compact(await asyncio.to_thread(probe_remote_host, host.strip()))
+            return _json_compact(
+                await asyncio.to_thread(
+                    probe_remote_host,
+                    host.strip(),
+                    vivado_version=vivado_version,
+                    tool_profile=tool_profile,
+                    part=str(opts.get("part") or ""),
+                )
+            )
         if act == "submit":
             if not host or not host.strip() or not project or not project.strip():
                 raise ValueError("action=submit 需要 host 和 project（工程目录或 .xpr）")
@@ -862,8 +877,40 @@ async def remote_build(
                 target=target,
                 reference=reference,
                 jobs=jobs,
+                vivado_version=vivado_version,
+                tool_profile=tool_profile,
                 goal=goal,
                 skip_preflight=skip_preflight,
+            )
+            if res.get("handle"):
+                curl = _console_url(ctx, f"remote:{res['handle']}")
+                if curl:
+                    res["console_url"] = curl
+            return _json_compact(res)
+        if act in {"run_tcl", "run-tcl"}:
+            if not host or not host.strip():
+                raise ValueError("action=run_tcl 需要 host")
+            manifest = opts.get("manifest") or (
+                project.strip() if project and project.strip().lower().endswith(".json") else None
+            )
+            tcl_file = opts.get("tcl_file") or (
+                project.strip() if project and project.strip().lower().endswith(".tcl") else None
+            )
+            res = await asyncio.to_thread(
+                submit_remote_tcl_build,
+                host.strip(),
+                manifest=manifest,
+                tcl_file=tcl_file,
+                name=str(opts.get("name") or ""),
+                vivado_version=vivado_version,
+                tool_profile=tool_profile,
+                inputs=opts.get("inputs"),
+                arguments=opts.get("arguments"),
+                part=str(opts.get("part") or ""),
+                root_dir=opts.get("root_dir"),
+                workspace=workspace,
+                jobs=jobs,
+                goal=goal,
             )
             if res.get("handle"):
                 curl = _console_url(ctx, f"remote:{res['handle']}")
@@ -919,7 +966,7 @@ async def remote_build(
             return _json_compact(res)
         raise ValueError(
             f"不支持的 remote_build action: {action!r}"
-            "（可选 hosts/probe/submit/status/fetch/logs）"
+            "（可选 hosts/probe/submit/run_tcl/status/fetch/logs）"
         )
     except Exception as exc:
         return _error_json(exc)

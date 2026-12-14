@@ -480,3 +480,209 @@ async def test_console_http_validation_and_actions_and_mcp_remote_build(tmp_path
     assert mock_sub.call_args.kwargs["reference"] == "auto"
 
     await app_ctx.batch_jobs.close()
+
+
+def test_remote_named_tool_profiles_and_env_validation(tmp_path):
+    cfg = {
+        "schema_version": 1,
+        "hosts": {
+            "fpga-lab": {
+                "ssh_alias": "fpga-lab",
+                "scheduler": "nohup",
+                "work_root": "/home/wwy/fpga-build",
+                "max_jobs": 8,
+                "max_parallel_builds": 1,
+                "warn_free_gib": 150,
+                "min_free_gib": 80,
+                "tools": {
+                    "vivado": {
+                        "2024.2": "/tools/Xilinx/Vivado/2024.2",
+                        "2022.1-fmk230t": {
+                            "root": "/home/wwy/eda/vivado-fmsh/otter/2022.1-230t",
+                            "version": "2022.1",
+                            "env": {"FMSH_HWDT_PATH": "/home/wwy/eda/hwdt"},
+                        },
+                    },
+                    "petalinux": {},
+                },
+            }
+        },
+    }
+    p = tmp_path / "hosts.json"
+    p.write_text(json.dumps(cfg), encoding="utf-8")
+    loaded = rcore.load_config(p)
+    prof = rcore.get_profile(loaded, "fpga-lab")
+    root, ver, env = rcore.resolve_remote_tool(
+        prof, "2022.1-fmk230t", expected_version="2022.1"
+    )
+    assert root.endswith("2022.1-230t")
+    assert ver == "2022.1"
+    assert env == {"FMSH_HWDT_PATH": "/home/wwy/eda/hwdt"}
+
+    with pytest.raises(rcore.CliError, match="incompatible"):
+        rcore.resolve_remote_tool(prof, "2022.1-fmk230t", expected_version="2024.2")
+
+    # Invalid env variable name rejected
+    bad_prof = json.loads(json.dumps(prof))
+    bad_prof["tools"]["vivado"]["2022.1-bad"] = {
+        "root": "/opt/bad",
+        "env": {"BAD;KEY": "1"},
+    }
+    with pytest.raises(rcore.CliError, match="env variable name"):
+        rcore.validate_host_profile("fpga-lab", bad_prof)
+
+
+def test_remote_memory_guard_auto_cap_and_oom_block():
+    prof = {"max_jobs": 8}
+    # 30.5 GiB RAM + 8 GiB Swap running 7EV -> auto-cap to 4 + swap warning
+    probe_tight = {
+        "MEM_KIB": str(int(30.5 * 1024 * 1024)),
+        "MEM_AVAILABLE_KIB": str(26 * 1024 * 1024),
+        "SWAP_TOTAL_KIB": str(8 * 1024 * 1024),
+        "SWAP_FREE_KIB": str(8 * 1024 * 1024),
+    }
+    guard = rcore.evaluate_remote_memory_guard(
+        probe_tight, prof, part="xczu7ev-ffvc1156-2-i", requested_jobs=None
+    )
+    assert guard["tier"] == "heavy"
+    assert guard["blocked"] is False
+    assert guard["recommended_max_jobs"] == 4
+    assert guard["effective_jobs"] == 4
+    assert any("Swap" in w for w in guard["warnings"])
+
+    # Critically low RAM+Swap -> blocked
+    probe_oom = {
+        "MEM_KIB": str(32 * 1024 * 1024),
+        "MEM_AVAILABLE_KIB": str(2 * 1024 * 1024),
+        "SWAP_TOTAL_KIB": str(2 * 1024 * 1024),
+        "SWAP_FREE_KIB": str(1 * 1024 * 1024),
+    }
+    guard_oom = rcore.evaluate_remote_memory_guard(
+        probe_oom, prof, part="xczu7ev-ffvc1156-2-i", requested_jobs=None
+    )
+    assert guard_oom["blocked"] is True
+    assert "OOM" in guard_oom["block_reason"]
+
+
+@pytest.mark.asyncio
+async def test_remote_build_mcp_run_tcl_inline_and_console_tracking(tmp_path, monkeypatch):
+    cfg_path = _write_remote_config(tmp_path / "hosts.json")
+    store_path = tmp_path / "remote_builds.json"
+    monkeypatch.setenv("OTTER_VIVADO_REMOTE_CONFIG", str(cfg_path))
+    script_dir = tmp_path / "sweep"
+    script_dir.mkdir()
+    tcl_file = script_dir / "build_160t.tcl"
+    tcl_file.write_text("puts hello\n", encoding="utf-8")
+
+    fake_info, _ = rcore.build_inline_tcl_job_info(
+        tcl_file=tcl_file,
+        vivado_version="2024.2",
+        name="sweep-160t",
+        arguments=["--mode", "m3"],
+        part="xc7k160tffg676-2",
+    )
+    fake_handle = rcore.BuildHandle(
+        "linux7950x", "sweep-160t", "20261214T140000-12345678", "ws-tcl"
+    )
+    fake_sub = rcore.BuildSubmission(
+        info=fake_info,
+        handle=fake_handle,
+        jobs=4,
+        probe={"VIVADO_PROFILE": "2024.2"},
+        verify_output="SOURCE_TRANSFER=native_tcl_ssh",
+        launch_output="RUNNER_PID=999",
+        options=rcore.BuildOptions("script"),
+    )
+
+    with patch.object(rcore, "submit_remote_tcl_job", return_value=fake_sub) as mock_tcl:
+        res = rb.submit_remote_tcl_build(
+            "linux7950x",
+            tcl_file=tcl_file,
+            name="sweep-160t",
+            arguments=["--mode", "m3"],
+            part="xc7k160tffg676-2",
+            workspace="ws-tcl",
+            goal="160T M3 sweep",
+            config_path=cfg_path,
+            store_path=store_path,
+        )
+    assert res["ok"] is True
+    assert res["target"] == "script"
+    assert res["handle"] == str(fake_handle)
+    assert mock_tcl.called
+
+    _, c_jobs, _, _ = rb.build_console_remote_payload(
+        config_path=cfg_path, store_path=store_path, trigger_bg_poll=False
+    )
+    assert len(c_jobs) == 1
+    assert c_jobs[0]["job_role"] == "tcl_script"
+    assert "Linux Tcl" in c_jobs[0]["script_label"]
+
+    with patch(
+        "vivado_mcp.tools.batch_tools.submit_remote_tcl_build",
+        return_value={"ok": True, "handle": str(fake_handle), "target": "script"},
+    ) as mock_mcp_tcl:
+        mcp_out = json.loads(
+            await mcp_remote_build(
+                action="run_tcl",
+                host="linux7950x",
+                options={
+                    "tcl_file": str(tcl_file),
+                    "name": "sweep-160t",
+                    "part": "xc7k160tffg676-2",
+                },
+            )
+        )
+    assert mcp_out["ok"] is True
+    assert mcp_out["target"] == "script"
+    assert mock_mcp_tcl.called
+
+
+def test_hw_server_vendor_and_version_conflict_detection():
+    from vivado_mcp.system_telemetry import check_hw_server_conflict, classify_toolchain_identity
+
+    assert classify_toolchain_identity(r"C:\Xilinx\Vivado\2024.2\bin\vivado.bat") == {
+        "vendor": "amd_xilinx",
+        "version": "2024.2",
+    }
+    assert classify_toolchain_identity(r"D:\FMSH\Vivado\2022.1\bin\hw_server.exe") == {
+        "vendor": "fmsh",
+        "version": "2022.1",
+    }
+
+    running_fmsh = [
+        {
+            "pid": 4321,
+            "name": "hw_server.exe",
+            "exe_path": r"D:\FMSH\Vivado\2022.1\bin\unwrapped\win64.o\hw_server.exe",
+            "vendor": "fmsh",
+            "version": "2022.1",
+            "ports": [3121],
+            "command_hint": "hw_server.exe",
+        }
+    ]
+    c_vendor = check_hw_server_conflict(
+        r"C:\Xilinx\Vivado\2024.2\bin\vivado.bat",
+        "localhost:3121",
+        hw_servers=running_fmsh,
+    )
+    assert c_vendor["conflict"] is True
+    assert "4321" in c_vendor["message"]
+    assert "不会自动终止" in c_vendor["hint"]
+
+    # Different port -> no conflict
+    c_other_port = check_hw_server_conflict(
+        r"C:\Xilinx\Vivado\2024.2\bin\vivado.bat",
+        "localhost:3122",
+        hw_servers=running_fmsh,
+    )
+    assert c_other_port["conflict"] is False
+
+    # Same vendor & version -> no conflict
+    c_same = check_hw_server_conflict(
+        r"D:\FMSH\Vivado\2022.1\bin\vivado.bat",
+        "127.0.0.1:3121",
+        hw_servers=running_fmsh,
+    )
+    assert c_same["conflict"] is False
+

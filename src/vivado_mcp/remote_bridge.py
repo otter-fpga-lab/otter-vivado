@@ -173,6 +173,22 @@ def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
         tools = prof.get("tools") or {}
         viv_map = tools.get("vivado") or {}
         shared = prof.get("shared") or None
+        viv_profiles: list[dict[str, Any]] = []
+        for tk in sorted(viv_map.keys()):
+            try:
+                troot, tver, tenv = rcore.parse_remote_tool_entry(
+                    tk, viv_map[tk], tool_name="vivado"
+                )
+                viv_profiles.append(
+                    {
+                        "key": tk,
+                        "version": tver,
+                        "root": troot,
+                        "has_env": bool(tenv),
+                    }
+                )
+            except rcore.CliError:
+                viv_profiles.append({"key": tk, "version": "", "root": "", "has_env": False})
         entry: dict[str, Any] = {
             "name": name,
             "ssh_alias": prof.get("ssh_alias", ""),
@@ -180,6 +196,7 @@ def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
             "max_jobs": prof.get("max_jobs", 4),
             "max_parallel_builds": prof.get("max_parallel_builds", 1),
             "vivado_versions": sorted(viv_map.keys()),
+            "vivado_profiles": viv_profiles,
             "has_shared": bool(shared),
             "shared_windows_root": (
                 shared.get("windows_root", "") if isinstance(shared, dict) else ""
@@ -207,14 +224,20 @@ def probe_remote_host(
     host: str,
     *,
     vivado_version: str | None = None,
+    tool_profile: str | None = None,
+    part: str = "",
     config_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """通过 SSH 探测远端 Linux 主机连通性、Vivado 版本与 NVMe 可用磁盘空间。"""
+    """通过 SSH 探测远端 Linux 主机连通性、Vivado Profile、内存/Swap 与 NVMe 可用磁盘空间。"""
     cfg_file = Path(config_path).expanduser() if config_path else default_remote_config_path()
     cfg = rcore.load_config(cfg_file)
     profile = rcore.get_profile(cfg, host)
     viv_versions = sorted((profile.get("tools") or {}).get("vivado", {}).keys())
-    selected_ver = vivado_version or (viv_versions[-1] if viv_versions else None)
+    selected_ver = (
+        (tool_profile or "").strip()
+        or (vivado_version or "").strip()
+        or (viv_versions[-1] if viv_versions else None)
+    )
 
     t0 = time.monotonic()
     try:
@@ -224,6 +247,7 @@ def probe_remote_host(
         free_gib = round(disk_kib / 1024.0 / 1024.0, 1) if disk_kib > 0 else None
         work_ok = raw.get("WORK_ROOT_EXISTS") == "yes" and raw.get("WORK_ROOT_WRITABLE") == "yes"
         viv_line = raw.get("VIVADO_VERSION_LINE", "")
+        guard = rcore.evaluate_remote_memory_guard(raw, profile, part=part)
         result = {
             "host": host,
             "ssh_alias": profile.get("ssh_alias", ""),
@@ -231,8 +255,15 @@ def probe_remote_host(
             "work_root": profile.get("work_root", ""),
             "work_root_ready": work_ok,
             "vivado_version": selected_ver or "",
+            "tool_profile": raw.get("VIVADO_PROFILE") or selected_ver or "",
             "vivado_version_line": viv_line,
             "disk_free_gib": free_gib,
+            "mem_total_gib": guard["mem_total_gib"],
+            "mem_available_gib": guard["mem_available_gib"],
+            "swap_total_gib": guard["swap_total_gib"],
+            "swap_free_gib": guard["swap_free_gib"],
+            "recommended_max_jobs": guard["recommended_max_jobs"],
+            "memory_warnings": guard["warnings"],
             "hostname": raw.get("HOST", ""),
             "latency_ms": latency_ms,
             "probed_at": time.time(),
@@ -246,8 +277,15 @@ def probe_remote_host(
             "work_root": profile.get("work_root", ""),
             "work_root_ready": False,
             "vivado_version": selected_ver or "",
+            "tool_profile": selected_ver or "",
             "vivado_version_line": "",
             "disk_free_gib": None,
+            "mem_total_gib": None,
+            "mem_available_gib": None,
+            "swap_total_gib": None,
+            "swap_free_gib": None,
+            "recommended_max_jobs": None,
+            "memory_warnings": [],
             "hostname": "",
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
             "probed_at": time.time(),
@@ -364,6 +402,14 @@ def record_cli_remote_submission(
     now = time.time()
     handle = submission.handle
     info = submission.info
+    probe = submission.probe if isinstance(submission.probe, dict) else {}
+    tool_profile = (
+        str(probe.get("VIVADO_PROFILE") or getattr(info, "tool_profile", "") or "").strip()
+    )
+    mem_warn_raw = str(probe.get("MEMORY_WARNINGS") or "").strip()
+    mem_warnings = (
+        [w.strip() for w in mem_warn_raw.split(" | ") if w.strip()] if mem_warn_raw else []
+    )
     rec = {
         "handle": str(handle),
         "host": handle.host,
@@ -374,6 +420,7 @@ def record_cli_remote_submission(
         "top": getattr(info, "top", "") or "",
         "part": getattr(info, "part", "") or "",
         "vivado_version": info.vivado_version,
+        "tool_profile": tool_profile or info.vivado_version,
         "target": submission.options.target,
         "reference": submission.options.reference_handle or "",
         "jobs": submission.jobs,
@@ -393,6 +440,7 @@ def record_cli_remote_submission(
         "utilization": {},
         "artifacts": [],
         "log_tail": [],
+        "memory_warnings": mem_warnings,
         "last_error": "",
     }
     return _upsert_store_record(rec, store_path=store_path)
@@ -407,6 +455,7 @@ def submit_remote_xpr_build(
     reference: str | None = None,
     jobs: int | None = None,
     vivado_version: str | None = None,
+    tool_profile: str | None = None,
     goal: str = "",
     skip_preflight: bool = False,
     config_path: Path | str | None = None,
@@ -469,6 +518,7 @@ def submit_remote_xpr_build(
         target=eff_target,
         reference=eff_ref,
         workspace=eff_workspace,
+        tool_profile=tool_profile,
     )
     rec = record_cli_remote_submission(
         submission,
@@ -482,14 +532,90 @@ def submit_remote_xpr_build(
         "workspace": rec["workspace"],
         "project": rec["project"],
         "vivado_version": rec["vivado_version"],
+        "tool_profile": rec["tool_profile"],
         "target": eff_target,
         "jobs": submission.jobs,
         "state": rec["state"],
         "incremental_reference": auto_ref_note or rec["reference"],
     }
+    if rec.get("memory_warnings"):
+        out["memory_warnings"] = rec["memory_warnings"]
     pf_brief = warnings_brief(preflight_res) if preflight_res else None
     if pf_brief:
         out["preflight"] = pf_brief
+    return out
+
+
+def submit_remote_tcl_build(
+    host: str,
+    *,
+    manifest: str | Path | None = None,
+    tcl_file: str | Path | None = None,
+    name: str = "",
+    vivado_version: str | None = None,
+    tool_profile: str | None = None,
+    inputs: list[str] | tuple[str, ...] | None = None,
+    arguments: list[str] | tuple[str, ...] | None = None,
+    part: str = "",
+    root_dir: str | Path | None = None,
+    workspace: str | None = None,
+    jobs: int | None = None,
+    goal: str = "",
+    config_path: Path | str | None = None,
+    store_path: Path | None = None,
+) -> dict[str, Any]:
+    """提交远端原生 Tcl 作业（支持 manifest 清单或直传 tcl_file）并同步至 18765 控制台。"""
+    if not manifest and not tcl_file:
+        raise ValueError("action=run_tcl 需要 options.manifest（job.json）或 options.tcl_file")
+    cfg_file = Path(config_path).expanduser() if config_path else default_remote_config_path()
+    cfg = rcore.load_config(cfg_file)
+
+    default_ws_stem = ""
+    if manifest:
+        default_ws_stem = Path(str(manifest)).stem
+    elif tcl_file:
+        default_ws_stem = Path(str(tcl_file)).stem
+    eff_workspace = (
+        (workspace or "").strip()
+        or os.environ.get("CODEX_THREAD_ID", "").strip()
+        or f"otter-tcl-{default_ws_stem or 'job'}"
+    )
+    eff_workspace = re.sub(r"[^A-Za-z0-9._-]+", "-", eff_workspace).strip("-.") or "otter-tcl"
+
+    submission = rcore.submit_remote_tcl_job(
+        cfg,
+        host=host,
+        workspace=eff_workspace,
+        manifest=Path(manifest) if manifest else None,
+        tcl_file=Path(tcl_file) if tcl_file else None,
+        name=name,
+        vivado_version=vivado_version,
+        tool_profile=tool_profile,
+        inputs=list(inputs or ()),
+        arguments=[str(a) for a in (arguments or ())],
+        part=part,
+        root_dir=Path(root_dir) if root_dir else None,
+        jobs=jobs,
+    )
+    rec = record_cli_remote_submission(
+        submission,
+        goal=goal or f"Linux Tcl({host}) {submission.info.name}",
+        store_path=store_path,
+    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "handle": rec["handle"],
+        "host": host,
+        "workspace": rec["workspace"],
+        "project": rec["project"],
+        "vivado_version": rec["vivado_version"],
+        "tool_profile": rec["tool_profile"],
+        "target": "script",
+        "jobs": submission.jobs,
+        "state": rec["state"],
+    }
+    if rec.get("memory_warnings"):
+        out["memory_warnings"] = rec["memory_warnings"]
     return out
 
 
@@ -856,8 +982,14 @@ def to_console_remote_job(record: dict[str, Any]) -> dict[str, Any]:
             "warning_items": [],
         },
         "error_message": str(record.get("last_error") or ""),
-        "job_role": "full_build",
-        "script_label": f"Linux · {host}",
+        "tool_profile": str(record.get("tool_profile") or record.get("vivado_version") or ""),
+        "memory_warnings": list(record.get("memory_warnings") or []),
+        "job_role": "tcl_script" if str(record.get("target") or "") == "script" else "full_build",
+        "script_label": (
+            f"Linux Tcl · {host}"
+            if str(record.get("target") or "") == "script"
+            else f"Linux · {host}"
+        ),
     }
 
 

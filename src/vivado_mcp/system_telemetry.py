@@ -949,6 +949,237 @@ def scan_eda_processes(
     return results
 
 
+_RE_HW_SERVER_PORT = re.compile(r"(?:-s\s+tcp::|tcp::|:)(\d{2,5})\b", re.IGNORECASE)
+_RE_TOOLCHAIN_VER = re.compile(r"(?:^|[/\\_\-\s])(20\d{2}\.\d+)(?:$|[/\\_\-\s])")
+_RE_FMSH_MARKER = re.compile(
+    r"(?:fmsh|fdw|fudan|procise|vulture|vivado[-_]?fmsh|fmk\d+)",
+    re.IGNORECASE,
+)
+
+
+def classify_toolchain_identity(path_or_cmd: str) -> dict[str, str]:
+    """根据可执行路径或命令行推断工具链厂商（amd_xilinx / fmsh / unknown）与版本号。"""
+    text = str(path_or_cmd or "").strip()
+    if not text:
+        return {"vendor": "unknown", "version": ""}
+    low = text.lower()
+    if _RE_FMSH_MARKER.search(low):
+        vendor = "fmsh"
+    elif any(
+        tok in low
+        for tok in ("xilinx", "\\amd\\", "/amd/", "/tools/xilinx", "vivado", "vitis")
+    ):
+        vendor = "amd_xilinx"
+    else:
+        vendor = "unknown"
+    m_ver = _RE_TOOLCHAIN_VER.search(text)
+    version = m_ver.group(1) if m_ver else ""
+    return {"vendor": vendor, "version": version}
+
+
+def _query_listening_ports_for_pids(target_pids: set[int]) -> dict[int, list[int]]:
+    """只读查询指定 PID 监听的 TCP 端口（静默降级，绝不阻塞热路径）。"""
+    if not target_pids:
+        return {}
+    ports: dict[int, list[int]] = {}
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for line in (proc.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                    continue
+                try:
+                    pid = int(parts[4])
+                except ValueError:
+                    continue
+                if pid not in target_pids or ":" not in parts[1]:
+                    continue
+                try:
+                    pnum = int(parts[1].rsplit(":", 1)[1])
+                except ValueError:
+                    continue
+                ports.setdefault(pid, []).append(pnum)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    return {pid: sorted(set(ps)) for pid, ps in ports.items()}
+
+
+def _query_process_exe_path(pid: int) -> str:
+    """只读查询进程完整可执行路径（Windows QueryFullProcessImageNameW / Linux /proc）。"""
+    if sys.platform == "win32":
+        k32, _ = _win32_apis()
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ""
+        try:
+            buf_len = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)) and buf.value:
+                return str(buf.value)
+        finally:
+            k32.CloseHandle(handle)
+        return ""
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def inspect_hw_servers(
+    eda_processes: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """只读枚举当前运行的 hw_server 及其路径、厂商、版本与监听端口（绝不终止进程）。"""
+    procs = eda_processes if eda_processes is not None else scan_eda_processes()
+    hw_procs = [
+        p
+        for p in procs
+        if str(p.get("name") or "").lower() in {"hw_server.exe", "hw_server"}
+    ]
+    if not hw_procs:
+        return []
+    pids = {int(p["pid"]) for p in hw_procs if isinstance(p.get("pid"), int)}
+    port_map = _query_listening_ports_for_pids(pids)
+    servers: list[dict[str, Any]] = []
+    for p in hw_procs:
+        pid = int(p["pid"])
+        cmd_hint = str(p.get("command_hint") or "")
+        exe_path = str(p.get("exe_path") or "") or _query_process_exe_path(pid)
+        ident = classify_toolchain_identity(exe_path or cmd_hint)
+        ports = list(port_map.get(pid, []))
+        m_port = _RE_HW_SERVER_PORT.search(cmd_hint)
+        if m_port:
+            try:
+                cand_port = int(m_port.group(1))
+                if cand_port not in ports:
+                    ports.insert(0, cand_port)
+            except ValueError:
+                pass
+        if not ports:
+            ports = [3121]
+        servers.append(
+            {
+                "pid": pid,
+                "name": str(p.get("name") or "hw_server"),
+                "exe_path": exe_path,
+                "vendor": ident["vendor"],
+                "version": ident["version"],
+                "ports": ports,
+                "command_hint": cmd_hint[:200],
+            }
+        )
+    return servers
+
+
+def _parse_hw_server_url(url: str) -> tuple[str, int]:
+    raw = str(url or "localhost:3121").strip()
+    if raw.lower().startswith("tcp:"):
+        raw = raw[4:]
+    if raw.startswith("[") and "]:" in raw:
+        host, port_s = raw[1:].split("]:", 1)
+    elif ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+    else:
+        host, port_s = raw, "3121"
+    host = host.strip() or "localhost"
+    try:
+        port = int(port_s.strip())
+    except ValueError:
+        port = 3121
+    return host, port
+
+
+def check_hw_server_conflict(
+    expected_tool_path: str = "",
+    target_url: str = "localhost:3121",
+    *,
+    expected_version: str = "",
+    hw_servers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """只读检测目标本地端口上的 hw_server 是否与当前工具链厂商/版本冲突（绝不强杀）。"""
+    host, port = _parse_hw_server_url(target_url)
+    exp_ident = classify_toolchain_identity(expected_tool_path)
+    exp_vendor = exp_ident["vendor"]
+    raw_ver = (expected_version or "").strip()
+    exp_ver = raw_ver if re.fullmatch(r"20\d{2}\.\d+", raw_ver) else exp_ident["version"]
+    is_local = host.lower() in {"localhost", "127.0.0.1", "::1", ""}
+    if not is_local or (exp_vendor == "unknown" and not exp_ver):
+        return {
+            "checked": False,
+            "conflict": False,
+            "target_host": host,
+            "target_port": port,
+            "expected_vendor": exp_vendor,
+            "expected_version": exp_ver,
+            "running_servers": [],
+            "conflicting_server": None,
+            "message": "",
+            "hint": "",
+        }
+    servers = hw_servers if hw_servers is not None else inspect_hw_servers()
+    on_port = [s for s in servers if port in (s.get("ports") or [3121])]
+    conflicting: dict[str, Any] | None = None
+    reason = ""
+    for srv in on_port:
+        rv = str(srv.get("vendor") or "unknown")
+        rver = str(srv.get("version") or "")
+        if exp_vendor != "unknown" and rv != "unknown" and rv != exp_vendor:
+            conflicting = srv
+            reason = (
+                f"厂商不一致（目标 {exp_vendor} {exp_ver or ''} vs 端口 {port} 运行中 {rv} {rver}）"
+            )
+            break
+        if exp_ver and rver and rver != exp_ver:
+            conflicting = srv
+            reason = (
+                f"版本不一致（目标 {exp_ver} vs 端口 {port} 运行中 {rver}）"
+            )
+            break
+    if conflicting is None:
+        return {
+            "checked": True,
+            "conflict": False,
+            "target_host": host,
+            "target_port": port,
+            "expected_vendor": exp_vendor,
+            "expected_version": exp_ver,
+            "running_servers": servers,
+            "conflicting_server": None,
+            "message": "",
+            "hint": "",
+        }
+    msg = (
+        f"检测到本地 {host}:{port} 上运行中的 hw_server (PID {conflicting.get('pid')}) "
+        f"与当前工具链冲突：{reason}。"
+        f"运行路径：{conflicting.get('exe_path') or conflicting.get('command_hint') or '(未知)'}"
+    )
+    hint = (
+        "为避免误伤其它调试会话，插件不会自动终止已有 hw_server；"
+        "请确认无其它会话后手动关闭该 hw_server，"
+        "或使用独立端口启动匹配的 hw_server（如 hw_server -s tcp::3122）并传入 hw_server_url。"
+    )
+    return {
+        "checked": True,
+        "conflict": True,
+        "target_host": host,
+        "target_port": port,
+        "expected_vendor": exp_vendor,
+        "expected_version": exp_ver,
+        "running_servers": servers,
+        "conflicting_server": conflicting,
+        "message": msg,
+        "hint": hint,
+    }
+
+
 def collect_system_telemetry(
     known_pids: dict[int, dict[str, Any]] | None = None,
     *,

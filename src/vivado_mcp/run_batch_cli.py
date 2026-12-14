@@ -23,7 +23,7 @@ from pathlib import Path
 from vivado_mcp.batch_jobs import BatchJobRegistry
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
-from vivado_mcp.remote_bridge import submit_remote_xpr_build
+from vivado_mcp.remote_bridge import submit_remote_tcl_build, submit_remote_xpr_build
 from vivado_mcp.watch_cli import (
     _NON_TTY_HEARTBEAT_SEC,
     _parse_auto_or_int,
@@ -176,21 +176,33 @@ async def run_batch_cli_async(
         if bool(flow) == bool(tcl_file):
             raise ValueError("必须且只能指定 --tcl 或 --flow 之一")
         if remote_host:
-            if not flow or not getattr(args, "xpr", None):
-                raise ValueError("--host 需配合 --flow xpr_build --xpr 使用")
-            rem_ref = getattr(args, "remote_ref", None)
-            if rem_ref is None and str(getattr(args, "incremental", "keep")).lower() == "auto":
-                rem_ref = "auto"
-            res = submit_remote_xpr_build(
-                remote_host,
-                args.xpr,
-                workspace=getattr(args, "workspace", None),
-                target=getattr(args, "to_step", "write_bitstream"),
-                reference=rem_ref,
-                jobs=getattr(args, "jobs", None),
-                goal=goal,
-                skip_preflight=bool(getattr(args, "no_preflight", False)),
-            )
+            if tcl_file:
+                res = submit_remote_tcl_build(
+                    remote_host,
+                    tcl_file=tcl_file,
+                    workspace=getattr(args, "workspace", None),
+                    tool_profile=getattr(args, "profile", None),
+                    arguments=tclargs,
+                    jobs=getattr(args, "jobs", None),
+                    goal=goal,
+                )
+            elif flow and getattr(args, "xpr", None):
+                rem_ref = getattr(args, "remote_ref", None)
+                if rem_ref is None and str(getattr(args, "incremental", "keep")).lower() == "auto":
+                    rem_ref = "auto"
+                res = submit_remote_xpr_build(
+                    remote_host,
+                    args.xpr,
+                    workspace=getattr(args, "workspace", None),
+                    target=getattr(args, "to_step", "write_bitstream"),
+                    reference=rem_ref,
+                    jobs=getattr(args, "jobs", None),
+                    tool_profile=getattr(args, "profile", None),
+                    goal=goal,
+                    skip_preflight=bool(getattr(args, "no_preflight", False)),
+                )
+            else:
+                raise ValueError("--host 需配合 --flow xpr_build --xpr 或 --tcl 使用")
             if res.get("handle"):
                 port = preferred_console_port()
                 res["console_url"] = f"http://127.0.0.1:{port}/?job=remote:{res['handle']}"
