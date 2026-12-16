@@ -7,6 +7,7 @@ so UU Remote port forwarding works safely without exposing any LAN/public socket
 from __future__ import annotations
 
 import base64
+import ctypes
 import gzip
 import hashlib
 import http.client
@@ -17,6 +18,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -471,6 +474,40 @@ def _resolve_dialog_initial_dir(raw_path: str) -> str:
     return str(Path.home())
 
 
+@contextmanager
+def _per_monitor_dpi_v2() -> Iterator[None]:
+    """Enable Per-Monitor DPI v2 for native file/folder dialogs on Windows HiDPI screens."""
+    if sys.platform != "win32":
+        yield
+        return
+    prev = None
+    set_thread_dpi = None
+    try:
+        user32 = ctypes.windll.user32
+        try:
+            proc_fn = user32.SetProcessDpiAwarenessContext
+            proc_fn.argtypes = [ctypes.c_void_p]
+            proc_fn.restype = ctypes.c_int
+            proc_fn(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        set_thread_dpi = user32.SetThreadDpiAwarenessContext
+        set_thread_dpi.argtypes = [ctypes.c_void_p]
+        set_thread_dpi.restype = ctypes.c_void_p
+        prev = set_thread_dpi(ctypes.c_void_p(-4))
+    except Exception:
+        prev = None
+        set_thread_dpi = None
+    try:
+        yield
+    finally:
+        if prev and set_thread_dpi is not None:
+            try:
+                set_thread_dpi(ctypes.c_void_p(prev))
+            except Exception:
+                pass
+
+
 def browse_local_directory(
     initial_dir: str = "",
     *,
@@ -487,25 +524,26 @@ def browse_local_directory(
             raise RuntimeError(f"当前 Python 环境不可用本机文件夹对话框：{exc}") from exc
 
         init_dir = _resolve_dialog_initial_dir(initial_dir)
-        root = tk.Tk()
-        try:
-            root.withdraw()
+        with _per_monitor_dpi_v2():
+            root = tk.Tk()
             try:
-                root.attributes("-topmost", True)
-            except Exception:
-                pass
-            root.update_idletasks()
-            selected = filedialog.askdirectory(
-                parent=root,
-                title=str(title or "选择部署包目录 (board_bundle)"),
-                initialdir=init_dir,
-                mustexist=True,
-            )
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
+                root.withdraw()
+                try:
+                    root.attributes("-topmost", True)
+                except Exception:
+                    pass
+                root.update_idletasks()
+                selected = filedialog.askdirectory(
+                    parent=root,
+                    title=str(title or "选择部署包目录 (board_bundle)"),
+                    initialdir=init_dir,
+                    mustexist=True,
+                )
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
         if not selected:
             return {"cancelled": True, "path": ""}
         return {"cancelled": False, "path": str(Path(selected).expanduser().resolve())}

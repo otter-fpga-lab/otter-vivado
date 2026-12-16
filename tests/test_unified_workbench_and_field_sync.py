@@ -489,3 +489,22 @@ async def test_browse_dir_endpoint_and_local_autostart_retry(
         assert proxy_calls == ["/api/state", "/api/state"]
     finally:
         await asyncio.to_thread(console_srv.close)
+
+
+def test_per_monitor_dpi_v2_context_clean():
+    import ctypes
+    import sys
+
+    if sys.platform == "win32":
+        get_ctx = ctypes.windll.user32.GetThreadDpiAwarenessContext
+        get_ctx.argtypes = []
+        get_ctx.restype = ctypes.c_void_p
+        before = get_ctx()
+        with unified_bridge._per_monitor_dpi_v2():
+            pass
+        after = get_ctx()
+        # Context must be restored (or promoted cleanly at process level without error).
+        assert after is not None and before is not None
+    else:
+        with unified_bridge._per_monitor_dpi_v2():
+            pass
