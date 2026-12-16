@@ -388,3 +388,104 @@ async def test_live_loopback_proxy_and_delta_bundle_sync(
         await asyncio.to_thread(console_srv.close)
         edge_srv.shutdown()
         edge_srv.server_close()
+
+
+def test_collect_local_bundle_files_strict_allowlist(tmp_path: Path):
+    bdir = tmp_path / "strict_bundle"
+    bdir.mkdir()
+    (bdir / "top.bit").write_bytes(b"BIT")
+    (bdir / "launch_dbg.bat").write_text("@echo off\n", encoding="utf-8")
+    (bdir / "huge.dcp").write_bytes(b"DCP" * 10)
+    (bdir / "pic.png").write_bytes(b"PNG")
+    (bdir / "README.md").write_text("# Notes\n", encoding="utf-8")
+    (bdir / "board_bundle.json").write_text(
+        json.dumps(
+            {
+                "schema": "otter.board_bundle.v1",
+                "name": "strict_bundle",
+                "artifacts": {"bitstream": "top.bit"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    name, files = unified_bridge._collect_local_bundle_files(bdir)
+    assert name == "strict_bundle"
+    assert sorted(files.keys()) == ["README.md", "board_bundle.json", "top.bit"]
+
+    # Oversized explicit notes_file (>64 KiB) is skipped without failing sync.
+    (bdir / "big_notes.md").write_bytes(b"N" * (65 * 1024))
+    (bdir / "board_bundle.json").write_text(
+        json.dumps(
+            {
+                "schema": "otter.board_bundle.v1",
+                "name": "strict_bundle",
+                "artifacts": {"bitstream": "top.bit"},
+                "notes_file": "big_notes.md",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, files2 = unified_bridge._collect_local_bundle_files(bdir)
+    assert sorted(files2.keys()) == ["board_bundle.json", "top.bit"]
+
+
+async def test_browse_dir_endpoint_and_local_autostart_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from vivado_mcp import console_http as chttp
+
+    store_path = tmp_path / "deployment_targets.json"
+    monkeypatch.setattr(unified_bridge, "default_targets_store_path", lambda: store_path)
+
+    chosen = tmp_path / "picked_bundle"
+    chosen.mkdir()
+    monkeypatch.setattr(
+        chttp,
+        "browse_local_directory",
+        lambda initial_dir="", title="": {"cancelled": False, "path": str(chosen)},
+    )
+
+    ensure_calls: list[int] = []
+    proxy_calls: list[str] = []
+
+    def _fake_ensure() -> dict[str, Any]:
+        ensure_calls.append(1)
+        return {"ok": True, "started": True, "url": "http://127.0.0.1:18766"}
+
+    def _fake_proxy(_tgt: dict[str, Any], _method: str, subpath: str, **_kw: Any):
+        proxy_calls.append(subpath)
+        if len(proxy_calls) == 1:
+            return 503, json.dumps({"offline": True, "error": "down"}).encode("utf-8"), (
+                "application/json; charset=utf-8"
+            )
+        return 200, json.dumps({"installations": [], "workspaces": []}).encode("utf-8"), (
+            "application/json; charset=utf-8"
+        )
+
+    monkeypatch.setattr(chttp, "ensure_local_vitis_console", _fake_ensure)
+    monkeypatch.setattr(chttp, "proxy_vitis_request", _fake_proxy)
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    console_srv = ConsoleHttpServer(app_ctx, loop=asyncio.get_running_loop())
+    console_url = await asyncio.to_thread(console_srv.start)
+    try:
+        st, pick = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/browse-dir",
+            {"initial_dir": str(tmp_path)},
+        )
+        assert st == 200
+        assert pick == {"cancelled": False, "path": str(chosen)}
+
+        st_s, state = await asyncio.to_thread(_http_json, console_url, "GET", "/vitis-api/state")
+        assert st_s == 200
+        assert state == {"installations": [], "workspaces": []}
+        assert len(ensure_calls) == 1
+        assert proxy_calls == ["/api/state", "/api/state"]
+    finally:
+        await asyncio.to_thread(console_srv.close)

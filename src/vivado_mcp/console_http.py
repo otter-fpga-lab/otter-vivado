@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from vivado_mcp.unified_bridge import (
+    browse_local_directory,
     delete_deployment_target,
     delta_sync_bundle_to_target,
     ensure_local_vitis_console,
@@ -826,6 +827,16 @@ class ConsoleHttpServer:
                         st_p, raw_p, ctype_p = proxy_vitis_request(
                             tgt, "GET", sub, timeout=timeout
                         )
+                        if (
+                            st_p == 503
+                            and sub == "/api/state"
+                            and tgt.get("id") == "local"
+                        ):
+                            ensured = ensure_local_vitis_console()
+                            if ensured.get("ok"):
+                                st_p, raw_p, ctype_p = proxy_vitis_request(
+                                    tgt, "GET", sub, timeout=timeout
+                                )
                         self._respond(st_p, raw_p, ctype_p, allow_gzip=True)
                         return
                     if req_path == "/api/state":
@@ -923,7 +934,39 @@ class ConsoleHttpServer:
                             st_p, raw_p, ctype_p = proxy_vitis_request(
                                 tgt, "POST", "/api/action", body=raw, timeout=t_out
                             )
+                            if st_p == 503 and tgt.get("id") == "local":
+                                ensured = ensure_local_vitis_console()
+                                if ensured.get("ok"):
+                                    st_p, raw_p, ctype_p = proxy_vitis_request(
+                                        tgt, "POST", "/api/action", body=raw, timeout=t_out
+                                    )
                             self._respond(st_p, raw_p, ctype_p, allow_gzip=True)
+                        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+                            self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/browse-dir":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            raw = self.rfile.read(length) if length > 0 else b"{}"
+                            body = json.loads(raw.decode("utf-8")) if raw else {}
+                            if not isinstance(body, dict):
+                                raise ValueError("请求体必须是 JSON 对象")
+                            res = browse_local_directory(
+                                str(body.get("initial_dir") or ""),
+                                title=str(
+                                    body.get("title") or "选择部署包目录 (board_bundle)"
+                                ),
+                            )
+                            self._json(200, res)
+                        except RuntimeError as exc:
+                            self._json(409, {"error": str(exc)})
                         except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
                             self._json(400, {"error": str(exc)})
                         return

@@ -265,6 +265,7 @@ const ui = {
   bundleLoading: false,
   bundleError: "",
   bundleBusy: "",
+  browsingDir: false,
   bundleSyncResult: null,
   boardHwHost: "127.0.0.1",
   boardHwPort: "3121",
@@ -6331,6 +6332,56 @@ async function handleInspectBundle(dirPath, { updateInput = true } = {}) {
   renderUnifiedActivePane();
 }
 
+async function handleBrowseBundleDir() {
+  if (ui.browsingDir) return;
+  ui.browsingDir = true;
+  renderUnifiedActivePane();
+  try {
+    const res = await unifiedFetchJson("/api/unified/browse-dir", {
+      method: "POST",
+      body: JSON.stringify({
+        initial_dir: String(ui.bundleDirInput || "").trim(),
+        title: "选择部署包目录 (board_bundle)",
+      }),
+    });
+    if (res && !res.cancelled && res.path) {
+      ui.bundleDirInput = String(res.path);
+      if (getActiveUnifiedTarget().mode !== "field_edge") {
+        await handleInspectBundle(ui.bundleDirInput, { updateInput: true });
+      } else {
+        showToast(`已选择主力机同步源目录：${basename(ui.bundleDirInput)}`, "info");
+      }
+    }
+  } catch (err) {
+    showToast(`打开文件夹选择框失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.browsingDir = false;
+    renderUnifiedActivePane();
+  }
+}
+
+async function handleJtagQuickCmd(cmdText) {
+  const cmd = String(cmdText || "").trim();
+  if (!cmd) return;
+  if (!ui.jtagTerm.connected) {
+    ui.jtagTerm.draft = cmd;
+    const input = byId("jtag-term-input");
+    if (input) input.value = cmd;
+    showToast("尚未连接 JTAG Console，已填入命令输入框", "info");
+    return;
+  }
+  try {
+    await callVitisAction("jtag_console", {
+      op: "send",
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+      text: cmd,
+      append_newline: true,
+    });
+  } catch (err) {
+    showToast(`发送快捷命令失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
 async function handleRefreshSandboxBundles() {
   try {
     const res = await callVitisAction("list_bundles", {});
@@ -6861,17 +6912,58 @@ function renderBoardPane() {
     : `<tr><td colspan="5" class="u-sub">尚未载入部署包；输入目录路径或点击上方沙箱包即可载入（无需强制 SHA-256 锁定，支持同名热替换）。</td></tr>`;
 
   const tgtInfo = ui.bundle?.target || {};
+  const ts = ui.bundle?.test_status || null;
+  const tsVerdict = String(ts?.verdict || "").toUpperCase();
+  const tsTone =
+    tsVerdict === "PASS" ? "ok" : tsVerdict === "PARTIAL" || tsVerdict === "WARN" ? "warn" : tsVerdict === "FAIL" ? "fail" : "";
+  const ignoredCount = Number(ui.bundle?.ignored_count || 0);
+  const ignoredTip = Array.isArray(ui.bundle?.ignored_files) && ui.bundle.ignored_files.length
+    ? `已忽略无关文件：${ui.bundle.ignored_files.join(", ")}`
+    : "目录内无关文件已自动忽略";
   const bundleMeta = ui.bundle
     ? `
       <div class="u-row-tight">
         <span class="u-badge" data-tone="accent">${escapeHtml(ui.bundle.schema || "otter.board_bundle.v1")}</span>
+        ${ui.bundle.device ? `<span class="u-badge mono">${escapeHtml(ui.bundle.device)}</span>` : ""}
         <span class="u-badge">SoC: ${escapeHtml(tgtInfo.soc_family || "microblaze")}</span>
         <span class="u-badge">Target: ${escapeHtml(tgtInfo.processor_filter || "MicroBlaze*")}</span>
         ${tgtInfo.app_load_addr ? `<span class="u-badge mono">Load: ${escapeHtml(tgtInfo.app_load_addr)}</span>` : ""}
         <span class="u-badge" data-tone="${ui.bundle.console?.jtag_uart ? "ok" : ""}">JTAG UART: ${ui.bundle.console?.jtag_uart ? "支持" : "可选"}</span>
+        ${ts?.verdict ? `<span class="u-badge" data-tone="${tsTone}" title="${escapeHtml(ts.summary || "")}">测试: ${escapeHtml(ts.verdict)}</span>` : ""}
+        ${ignoredCount > 0 ? `<span class="u-badge" title="${escapeHtml(ignoredTip)}">已忽略 ${ignoredCount} 个无关文件</span>` : ""}
         ${ui.bundle.hash_errors?.length ? `<span class="u-badge" data-tone="fail">可选校验失败 ${ui.bundle.hash_errors.length} 项</span>` : ""}
       </div>
     `
+    : "";
+
+  const notesObj = ui.bundle?.notes || null;
+  const notesParts = [];
+  if (ts?.summary || ts?.tested_at || ts?.board) {
+    const metaBits = [ts.board, ts.tested_at, ts.summary].filter(Boolean).join(" · ");
+    notesParts.push(`<div class="u-muted">${escapeHtml(metaBits)}</div>`);
+  }
+  if (notesObj?.text) {
+    notesParts.push(
+      `<pre class="u-notes-body">${escapeHtml(notesObj.text)}</pre>${notesObj.truncated ? `<div class="u-sub">说明文件超过 16 KiB，仅展示前部内容（${escapeHtml(notesObj.name || "README.md")}）。</div>` : ""}`
+    );
+  }
+  const notesHtml = notesParts.length
+    ? `
+      <details class="u-notes-details">
+        <summary class="u-notes-summary">出包说明与测试记录${notesObj?.name ? ` · ${escapeHtml(notesObj.name)}` : ""}</summary>
+        ${notesParts.join("")}
+      </details>
+    `
+    : "";
+
+  const cmds = Array.isArray(ui.bundle?.commands) ? ui.bundle.commands : [];
+  const quickCmdBar = cmds.length
+    ? `<div class="u-cmd-bar"><span class="u-sub">快捷命令：</span>${cmds
+        .map(
+          (c) =>
+            `<button type="button" class="u-cmd-chip" data-u-act="jtag-quick-cmd" data-cmd="${escapeHtml(c.cmd)}" title="${escapeHtml(c.desc ? `${c.cmd} — ${c.desc}` : c.cmd)}">${escapeHtml(c.label || c.cmd)}</button>`
+        )
+        .join("")}</div>`
     : "";
 
   const busy = Boolean(ui.bundleBusy);
@@ -6955,6 +7047,7 @@ function renderBoardPane() {
         <label class="u-label" for="u-bundle-dir">${isField ? "本机部署包目录（增量同步至边端）" : "部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}</label>
         <div class="u-row">
           <input id="u-bundle-dir" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.bundleDirInput)}" placeholder="${isField ? "主力机本地源目录，如 E:\\proj\\board_bundle（不随远端沙箱包覆盖）" : "输入部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}" />
+          <button type="button" class="btn" data-u-act="browse-bundle-dir" ${ui.browsingDir ? "disabled" : ""}>${ui.browsingDir ? "打开中…" : "浏览…"}</button>
           <button type="button" class="btn primary" data-u-act="inspect-bundle" ${ui.bundleLoading ? "disabled" : ""}>${ui.bundleLoading ? "载入中…" : isField ? "载入远端路径" : "载入目录"}</button>
         </div>
       </div>
@@ -6967,6 +7060,7 @@ function renderBoardPane() {
           <tbody>${artRows}</tbody>
         </table>
       </div>
+      ${notesHtml}
       <div class="u-row">${deployBtns}</div>
       ${isField && ui.bundle?.bundle_dir ? `<div class="u-row-tight"><span class="u-sub">远端已载入包直烧：</span><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>Program &amp; Run</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>Reload App</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Program FPGA</button></div>` : ""}
       ${syncCard}
@@ -6985,6 +7079,7 @@ function renderBoardPane() {
         </div>
       </div>
       ${ui.jtagTerm.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(ui.jtagTerm.error)}</div>` : ""}
+      ${quickCmdBar}
       <pre id="jtag-term-out" class="u-term"></pre>
       <div class="u-term-input-row">
         <input id="jtag-term-input" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.jtagTerm.draft)}" placeholder="输入命令后按 Enter 发送至 JTAG UART / MDM 终端…" />
@@ -7033,6 +7128,7 @@ function bindUnifiedEvents() {
       renderBoardPane();
     } else if (act === "save-target") void handleSaveUnifiedTarget();
     else if (act === "delete-target") void handleDeleteUnifiedTarget(el.dataset.id || "");
+    else if (act === "browse-bundle-dir") void handleBrowseBundleDir();
     else if (act === "inspect-bundle") void handleInspectBundle(byId("u-bundle-dir")?.value || ui.bundleDirInput, { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
     else if (act === "pick-bundle") void handleInspectBundle(el.dataset.dir || "", { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
     else if (act === "refresh-bundles") void handleRefreshSandboxBundles();
@@ -7041,6 +7137,7 @@ function bindUnifiedEvents() {
     else if (act === "jtag-open") void handleJtagOpen();
     else if (act === "jtag-close") void handleJtagClose();
     else if (act === "jtag-send") void handleJtagSend();
+    else if (act === "jtag-quick-cmd") void handleJtagQuickCmd(el.dataset.cmd || "");
     else if (act === "jtag-clear") {
       ui.jtagTerm.text = "";
       updateJtagTermDom();

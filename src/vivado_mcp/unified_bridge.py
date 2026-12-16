@@ -24,6 +24,8 @@ from urllib.parse import quote, urlsplit
 from vivado_mcp.project_layout import user_cache_root
 
 _TARGETS_LOCK = threading.Lock()
+_LOCAL_ENSURE_LOCK = threading.Lock()
+_BROWSE_LOCK = threading.Lock()
 _TARGET_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 _BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ALLOWED_PROXY_PATHS = frozenset(
@@ -37,6 +39,10 @@ _ALLOWED_PROXY_PATHS = frozenset(
 )
 _MAX_SYNC_FILES = 64
 _MAX_LOCAL_FILE_BYTES = 64 * 1024 * 1024
+_MAX_NOTES_SYNC_BYTES = 64 * 1024
+_BUNDLE_ARTIFACT_KEYS = ("bitstream", "probes", "elf", "app_bin", "qspi_image")
+_AUTO_ARTIFACT_EXTS = frozenset({".bit", ".pdi", ".ltx", ".elf", ".bin"})
+_DEFAULT_NOTES_CANDIDATES = ("README.md", "BUNDLE_NOTES.md", "NOTES.md")
 _DEFAULT_LOCAL_URL = "http://127.0.0.1:18766"
 
 
@@ -285,31 +291,78 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_contained_bundle_file(root: Path, rel: str) -> tuple[str, Path] | None:
+    if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+        raise ValueError(f"非法的包内相对路径：{rel!r}")
+    norm = rel.strip().replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"部署包仅允许相对路径：{rel!r}")
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"部署包路径不允许越界：{rel!r}")
+    candidate = root.joinpath(*parts)
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"部署包路径逃逸出目录：{rel!r}")
+    if not resolved.is_file():
+        return None
+    return "/".join(parts), resolved
+
+
 def _collect_local_bundle_files(bundle_dir: Path) -> tuple[str, dict[str, Path]]:
+    """Collect ONLY allowlisted `otter.board_bundle.v1` files (stray files ignored)."""
     root = bundle_dir.expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"本地部署包目录不存在：{bundle_dir}")
     name = root.name
-    manifest_p = root / "board_bundle.json"
-    if manifest_p.is_file():
-        try:
-            mdata = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
-            if isinstance(mdata, dict) and isinstance(mdata.get("name"), str) and mdata["name"]:
-                name = mdata["name"].strip()
-        except (OSError, json.JSONDecodeError):
-            pass
     files: dict[str, Path] = {}
-    for entry in sorted(root.rglob("*")):
-        if not entry.is_file():
-            continue
-        rel = entry.relative_to(root)
-        if len(rel.parts) > 2 or entry.name.endswith(".tmp"):
-            continue
-        if any(p in {".", ".."} for p in rel.parts):
-            continue
-        files[rel.as_posix()] = entry
-        if len(files) >= _MAX_SYNC_FILES:
-            break
+    manifest_p = root / "board_bundle.json"
+    mdata: dict[str, Any] | None = None
+    if manifest_p.is_file():
+        files["board_bundle.json"] = manifest_p
+        try:
+            loaded = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                mdata = loaded
+                if isinstance(loaded.get("name"), str) and loaded["name"].strip():
+                    name = loaded["name"].strip()
+        except (OSError, json.JSONDecodeError):
+            mdata = None
+
+    use_declared_arts = mdata is not None and isinstance(mdata.get("artifacts"), dict)
+    if use_declared_arts:
+        raw_arts = mdata["artifacts"]  # type: ignore[index]
+        for key in _BUNDLE_ARTIFACT_KEYS:
+            rel = raw_arts.get(key)
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            item = _resolve_contained_bundle_file(root, rel)
+            if item is not None:
+                files[item[0]] = item[1]
+    else:
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file() or entry.name.endswith(".tmp"):
+                continue
+            if entry.suffix.lower() in _AUTO_ARTIFACT_EXTS:
+                files[entry.name] = entry
+            if len(files) >= _MAX_SYNC_FILES:
+                break
+
+    # Include optional notes file ONLY when <= 64 KiB.
+    raw_notes_file = mdata.get("notes_file") if mdata is not None else None
+    if isinstance(raw_notes_file, str) and raw_notes_file.strip():
+        note_item = _resolve_contained_bundle_file(root, raw_notes_file)
+        if note_item is not None and note_item[1].stat().st_size <= _MAX_NOTES_SYNC_BYTES:
+            files[note_item[0]] = note_item[1]
+    else:
+        for cname in _DEFAULT_NOTES_CANDIDATES:
+            cand = root / cname
+            if cand.is_file() and cand.stat().st_size <= _MAX_NOTES_SYNC_BYTES:
+                files[cname] = cand
+                break
+
     return name, files
 
 
@@ -404,43 +457,115 @@ def delta_sync_bundle_to_target(
     }
 
 
-def ensure_local_vitis_console(port: int = 18766, *, wait_sec: float = 5.0) -> dict[str, Any]:
+def _resolve_dialog_initial_dir(raw_path: str) -> str:
+    text = str(raw_path or "").strip().strip('"')
+    if text:
+        try:
+            p = Path(text).expanduser()
+            if p.is_dir():
+                return str(p.resolve())
+            if p.parent.is_dir():
+                return str(p.parent.resolve())
+        except OSError:
+            pass
+    return str(Path.home())
+
+
+def browse_local_directory(
+    initial_dir: str = "",
+    *,
+    title: str = "选择部署包目录 (board_bundle)",
+) -> dict[str, Any]:
+    """Open native OS folder picker without spawning a shell."""
+    if not _BROWSE_LOCK.acquire(blocking=False):
+        raise RuntimeError("文件夹选择对话框已打开，请先完成或取消当前选择。")
+    try:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception as exc:
+            raise RuntimeError(f"当前 Python 环境不可用本机文件夹对话框：{exc}") from exc
+
+        init_dir = _resolve_dialog_initial_dir(initial_dir)
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            root.update_idletasks()
+            selected = filedialog.askdirectory(
+                parent=root,
+                title=str(title or "选择部署包目录 (board_bundle)"),
+                initialdir=init_dir,
+                mustexist=True,
+            )
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        if not selected:
+            return {"cancelled": True, "path": ""}
+        return {"cancelled": False, "path": str(Path(selected).expanduser().resolve())}
+    finally:
+        _BROWSE_LOCK.release()
+
+
+def ensure_local_vitis_console(port: int = 18766, *, wait_sec: float = 8.0) -> dict[str, Any]:
     """Start sibling `otter-vitis` standalone console daemon on 127.0.0.1:18766 if offline."""
     target = {"id": "local", "url": f"http://127.0.0.1:{int(port)}", "token": ""}
     st, _, _ = proxy_vitis_request(target, "GET", "/api/health", timeout=0.6)
     if st == 200:
         return {"ok": True, "already_running": True, "url": target["url"]}
-    repo_root = Path(__file__).resolve().parents[2]
-    sibling_py = repo_root.parent / "otter-vitis" / ".venv" / "Scripts" / "python.exe"
-    if not sibling_py.is_file():
-        sibling_py = repo_root.parent / "otter-vitis" / ".venv" / "bin" / "python"
-    if not sibling_py.is_file():
-        return {
-            "ok": False,
-            "error": "未找到同级 otter-vitis 运行环境，请先启动 otter-vitis console。",
-        }
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    subprocess.Popen(
-        [str(sibling_py), "-B", "-m", "vitis_mcp", "console", "--port", str(int(port)), "--daemon"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        creationflags=creationflags,
-        close_fds=True,
-    )
-    deadline = time.monotonic() + max(0.5, wait_sec)
-    while time.monotonic() < deadline:
-        st, _, _ = proxy_vitis_request(target, "GET", "/api/health", timeout=0.5)
+    with _LOCAL_ENSURE_LOCK:
+        st, _, _ = proxy_vitis_request(target, "GET", "/api/health", timeout=0.6)
         if st == 200:
-            return {"ok": True, "started": True, "url": target["url"]}
-        time.sleep(0.25)
-    return {"ok": False, "error": f"已尝试拉起 otter-vitis，但 {target['url']} 暂未就绪。"}
+            return {"ok": True, "already_running": True, "url": target["url"]}
+        repo_root = Path(__file__).resolve().parents[2]
+        venv_scripts = repo_root.parent / "otter-vitis" / ".venv" / "Scripts"
+        sibling_py = venv_scripts / "pythonw.exe"
+        if not sibling_py.is_file():
+            sibling_py = venv_scripts / "python.exe"
+        if not sibling_py.is_file():
+            sibling_py = repo_root.parent / "otter-vitis" / ".venv" / "bin" / "python"
+        if not sibling_py.is_file():
+            return {
+                "ok": False,
+                "error": "未找到同级 otter-vitis 运行环境，请先启动 otter-vitis console。",
+            }
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        subprocess.Popen(
+            [
+                str(sibling_py),
+                "-B",
+                "-m",
+                "vitis_mcp",
+                "console",
+                "--port",
+                str(int(port)),
+                "--daemon",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        deadline = time.monotonic() + max(0.5, wait_sec)
+        while time.monotonic() < deadline:
+            st, _, _ = proxy_vitis_request(target, "GET", "/api/health", timeout=0.5)
+            if st == 200:
+                return {"ok": True, "started": True, "url": target["url"]}
+            time.sleep(0.25)
+        return {"ok": False, "error": f"已尝试拉起 otter-vitis，但 {target['url']} 暂未就绪。"}
