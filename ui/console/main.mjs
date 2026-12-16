@@ -244,6 +244,43 @@ const ui = {
   hierHideSelf: false,
   hierHotspotOnly: false,
   hierCollapsed: new Set(),
+  unifiedMode: "vivado", // "vivado" | "vitis" | "board"
+  unifiedTargets: {
+    active_id: "local",
+    targets: [],
+    active_health: null,
+    loading: false,
+    error: "",
+  },
+  showAddTargetForm: false,
+  newTargetDraft: { id: "", label: "", url: "127.0.0.1:18776", token: "" },
+  vitisState: null,
+  vitisLoading: false,
+  vitisError: "",
+  vitisBusyAction: "",
+  bundleDirInput: "",
+  bundle: null,
+  bundleList: [],
+  bundleSandboxRoot: "",
+  bundleLoading: false,
+  bundleError: "",
+  bundleBusy: "",
+  bundleSyncResult: null,
+  boardHwHost: "127.0.0.1",
+  boardHwPort: "3121",
+  boardSessionId: "board-console",
+  boardAutoResume: true,
+  jtagTerm: {
+    connected: false,
+    port: null,
+    seq: 0,
+    text: "",
+    truncated: false,
+    busy: false,
+    error: "",
+    pollTimer: null,
+    draft: "",
+  },
 };
 
 function byId(id) {
@@ -6029,13 +6066,1019 @@ document.addEventListener("visibilitychange", () => {
       clearTimeout(ui.autoTimer);
       ui.autoTimer = null;
     }
+    stopJtagPoll();
   } else {
     tickLiveTimers();
     if (ui.autoRefresh) {
       void refreshState({ silent: true }).then(() => scheduleAutoRefresh());
     }
+    if (ui.jtagTerm.connected && ui.unifiedMode === "board") {
+      scheduleJtagPoll();
+    }
   }
 });
+
+// ===== 统一工作台：Vitis 固件代理 & Board 部署包 / UU 边端 / JTAG Console =====
+
+function getActiveUnifiedTarget() {
+  const list = ui.unifiedTargets.targets || [];
+  return (
+    list.find((t) => t.id === ui.unifiedTargets.active_id) ||
+    list[0] || { id: "local", label: "本机直连 (127.0.0.1:18766)", url: "", mode: "local", builtin: true, has_token: false }
+  );
+}
+
+async function unifiedFetchJson(url, options = {}) {
+  const resp = await fetch(url, {
+    cache: "no-store",
+    ...options,
+    headers: {
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    const err = new Error(data?.error || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function normalizeLoopbackInputUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (text.includes("://")) return text;
+  return `http://${text}`;
+}
+
+async function loadUnifiedTargets({ silent = false } = {}) {
+  if (ui.transportMode !== "http") return;
+  if (!silent) {
+    ui.unifiedTargets.loading = true;
+    ui.unifiedTargets.error = "";
+    renderUnifiedActivePane();
+  }
+  try {
+    const data = await unifiedFetchJson("/api/unified/targets");
+    ui.unifiedTargets = {
+      active_id: data.active_id || "local",
+      targets: Array.isArray(data.targets) ? data.targets : [],
+      active_health: data.active_health || { online: false },
+      loading: false,
+      error: "",
+    };
+  } catch (err) {
+    ui.unifiedTargets.loading = false;
+    ui.unifiedTargets.error = err?.message || String(err);
+  }
+  renderUnifiedActivePane();
+}
+
+async function loadVitisState({ silent = false } = {}) {
+  if (ui.transportMode !== "http") return;
+  if (!silent) {
+    ui.vitisLoading = true;
+    ui.vitisError = "";
+    renderUnifiedActivePane();
+  }
+  try {
+    const data = await unifiedFetchJson("/vitis-api/state");
+    ui.vitisState = data;
+    ui.vitisLoading = false;
+    ui.vitisError = "";
+    if (Array.isArray(data?.bundles)) {
+      ui.bundleList = data.bundles;
+    }
+    if (typeof data?.sandbox_root === "string") {
+      ui.bundleSandboxRoot = data.sandbox_root;
+    }
+    if (ui.unifiedTargets.active_health) {
+      ui.unifiedTargets.active_health = {
+        ...ui.unifiedTargets.active_health,
+        online: true,
+        field_mode: Boolean(data?.field_mode),
+        sandbox_root: data?.sandbox_root || "",
+      };
+    }
+  } catch (err) {
+    ui.vitisLoading = false;
+    ui.vitisState = null;
+    ui.vitisError = err?.message || String(err);
+    ui.unifiedTargets.active_health = {
+      ...(ui.unifiedTargets.active_health || {}),
+      online: false,
+    };
+  }
+  renderUnifiedActivePane();
+}
+
+async function callVitisAction(action, payload = {}, { targetId = "" } = {}) {
+  const qs = targetId ? `?target=${encodeURIComponent(targetId)}` : "";
+  return unifiedFetchJson(`/vitis-api/action${qs}`, {
+    method: "POST",
+    body: JSON.stringify({ action, payload }),
+  });
+}
+
+async function handleEnsureLocalVitis() {
+  ui.vitisBusyAction = "ensure_local";
+  renderUnifiedActivePane();
+  try {
+    const res = await unifiedFetchJson("/api/unified/targets", {
+      method: "POST",
+      body: JSON.stringify({ op: "ensure_local" }),
+    });
+    showToast(res?.already_running ? "本机 Vitis 后端已在线" : "已启动本机 Vitis 后端", "success");
+    await loadUnifiedTargets({ silent: true });
+    await loadVitisState({ silent: false });
+  } catch (err) {
+    showToast(`启动 Vitis 后端失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.vitisBusyAction = "";
+    renderUnifiedActivePane();
+  }
+}
+
+async function handleSelectUnifiedTarget(targetId) {
+  if (!targetId) return;
+  stopJtagPoll();
+  ui.jtagTerm.connected = false;
+  ui.jtagTerm.port = null;
+  ui.bundleSyncResult = null;
+  try {
+    const data = await unifiedFetchJson("/api/unified/targets", {
+      method: "POST",
+      body: JSON.stringify({ op: "select", id: targetId }),
+    });
+    ui.unifiedTargets.active_id = data.active_id || targetId;
+    ui.unifiedTargets.targets = Array.isArray(data.targets) ? data.targets : [];
+    await loadUnifiedTargets({ silent: true });
+    await loadVitisState({ silent: true });
+    showToast(`已切换目标：${getActiveUnifiedTarget().label}`, "info");
+  } catch (err) {
+    showToast(`切换目标失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleSaveUnifiedTarget() {
+  const d = ui.newTargetDraft;
+  const tid = String(d.id || "").trim();
+  const url = normalizeLoopbackInputUrl(d.url);
+  if (!tid || !url) {
+    showToast("请填写目标 ID 与回环地址（如 127.0.0.1:18776）", "error");
+    return;
+  }
+  try {
+    await unifiedFetchJson("/api/unified/targets", {
+      method: "POST",
+      body: JSON.stringify({
+        op: "save",
+        id: tid,
+        label: String(d.label || tid).trim(),
+        url,
+        token: String(d.token || "").trim(),
+        mode: "field_edge",
+      }),
+    });
+    ui.showAddTargetForm = false;
+    ui.newTargetDraft = { id: "", label: "", url: "127.0.0.1:18776", token: "" };
+    await handleSelectUnifiedTarget(tid);
+  } catch (err) {
+    showToast(`保存 UU 边端失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleDeleteUnifiedTarget(targetId) {
+  if (!targetId || targetId === "local") return;
+  try {
+    const data = await unifiedFetchJson("/api/unified/targets", {
+      method: "POST",
+      body: JSON.stringify({ op: "delete", id: targetId }),
+    });
+    ui.unifiedTargets.active_id = data.active_id || "local";
+    ui.unifiedTargets.targets = Array.isArray(data.targets) ? data.targets : [];
+    showToast("已删除该边端目标", "info");
+    await loadUnifiedTargets({ silent: true });
+    await loadVitisState({ silent: true });
+  } catch (err) {
+    showToast(`删除目标失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleVitisBuildOrClean(op, ws, comp, compType, ver) {
+  const key = `${op}:${ws}:${comp}`;
+  ui.vitisBusyAction = key;
+  renderUnifiedActivePane();
+  try {
+    const payload = {
+      workspace: ws,
+      component: comp,
+      component_type: compType || "application",
+    };
+    if (ver) payload.version = ver;
+    await callVitisAction(op === "clean" ? "clean_component" : "build_component", payload);
+    showToast(op === "clean" ? `已提交清理：${comp}` : `已提交编译：${comp}`, "success");
+    await loadVitisState({ silent: true });
+  } catch (err) {
+    showToast(`操作失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.vitisBusyAction = "";
+    renderUnifiedActivePane();
+  }
+}
+
+async function handleCancelVitisJob(jobId) {
+  if (!jobId) return;
+  try {
+    await callVitisAction("cancel_job", { job_id: jobId });
+    showToast(`已请求取消任务 ${jobId.slice(0, 8)}`, "info");
+    await loadVitisState({ silent: true });
+  } catch (err) {
+    showToast(`取消任务失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function handleInspectBundle(dirPath, { updateInput = true } = {}) {
+  const targetDir = String(dirPath || ui.bundleDirInput || "").trim();
+  if (!targetDir) {
+    showToast("请输入 board_bundle 目录路径", "error");
+    return;
+  }
+  if (updateInput) {
+    ui.bundleDirInput = targetDir;
+  }
+  ui.bundleLoading = true;
+  ui.bundleError = "";
+  renderUnifiedActivePane();
+  try {
+    const res = await callVitisAction("inspect_bundle", { bundle_dir: targetDir });
+    ui.bundle = res?.bundle || null;
+    ui.bundleLoading = false;
+    showToast(`已载入部署包：${ui.bundle?.name || basename(targetDir)}`, "success");
+  } catch (err) {
+    ui.bundleLoading = false;
+    ui.bundleError = err?.message || String(err);
+  }
+  renderUnifiedActivePane();
+}
+
+async function handleRefreshSandboxBundles() {
+  try {
+    const res = await callVitisAction("list_bundles", {});
+    ui.bundleList = Array.isArray(res?.bundles) ? res.bundles : [];
+    if (res?.sandbox_root) ui.bundleSandboxRoot = String(res.sandbox_root);
+    showToast(`沙箱共找到 ${ui.bundleList.length} 个部署包`, "info");
+  } catch (err) {
+    showToast(`刷新沙箱包失败: ${err?.message || String(err)}`, "error");
+  }
+  renderUnifiedActivePane();
+}
+
+async function handleLocalBundleDeploy(deployMode) {
+  const dirPath = String(ui.bundle?.bundle_dir || ui.bundleDirInput || "").trim();
+  if (!dirPath) {
+    showToast("请先载入一个部署包目录", "error");
+    return;
+  }
+  ui.bundleBusy = deployMode;
+  ui.bundleError = "";
+  renderUnifiedActivePane();
+  try {
+    const payload = {
+      bundle_dir: dirPath,
+      deploy_mode: deployMode,
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+      auto_resume: Boolean(ui.boardAutoResume),
+    };
+    const res = await callVitisAction("bundle_deploy", payload);
+    if (res?.bundle) ui.bundle = res.bundle;
+    if (res?.state) ui.vitisState = res.state;
+    const steps = Array.isArray(res?.steps) ? res.steps.join(" → ") : deployMode;
+    showToast(`部署完成：${steps}`, "success");
+  } catch (err) {
+    ui.bundleError = err?.message || String(err);
+    showToast(`部署失败: ${ui.bundleError}`, "error");
+  } finally {
+    ui.bundleBusy = "";
+    renderUnifiedActivePane();
+  }
+}
+
+async function handleFieldSyncBundle(deployMode = "") {
+  const dirPath = String(ui.bundleDirInput || "").trim();
+  if (!dirPath) {
+    showToast("请先填写主力机本机部署包目录路径（用于增量同步至边端）", "error");
+    return;
+  }
+  const active = getActiveUnifiedTarget();
+  ui.bundleBusy = deployMode ? `sync_${deployMode}` : "sync_only";
+  ui.bundleError = "";
+  renderUnifiedActivePane();
+  try {
+    const body = {
+      bundle_dir: dirPath,
+      target_id: active.id,
+      deploy_mode: deployMode,
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+      auto_resume: Boolean(ui.boardAutoResume),
+    };
+    const res = await unifiedFetchJson("/api/unified/sync-bundle", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    ui.bundleSyncResult = res?.sync || null;
+    const dBundle = res?.deploy?.bundle || res?.sync?.bundle;
+    if (dBundle) ui.bundle = dBundle;
+    if (res?.deploy?.state) ui.vitisState = res.deploy.state;
+    const s = res?.sync || {};
+    const msg = deployMode
+      ? `同步并部署完成（更新 ${(s.synced_files || []).length} / 跳过 ${(s.skipped_files || []).length}）`
+      : `增量同步完成（更新 ${(s.synced_files || []).length} / 跳过 ${(s.skipped_files || []).length}）`;
+    showToast(msg, "success");
+  } catch (err) {
+    if (err?.data?.sync) ui.bundleSyncResult = err.data.sync;
+    ui.bundleError = err?.message || String(err);
+    showToast(`边端同步/部署失败: ${ui.bundleError}`, "error");
+  } finally {
+    ui.bundleBusy = "";
+    renderUnifiedActivePane();
+  }
+}
+
+function stopJtagPoll() {
+  if (ui.jtagTerm.pollTimer) {
+    clearTimeout(ui.jtagTerm.pollTimer);
+    ui.jtagTerm.pollTimer = null;
+  }
+}
+
+function updateJtagTermDom() {
+  const pre = byId("jtag-term-out");
+  if (!pre) return;
+  const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+  pre.textContent = ui.jtagTerm.text || (ui.jtagTerm.connected ? "（已连接，等待板端输出…）" : "（未连接 JTAG Console）");
+  if (nearBottom) {
+    pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+function scheduleJtagPoll() {
+  stopJtagPoll();
+  if (!ui.jtagTerm.connected || document.hidden || ui.unifiedMode !== "board") return;
+  ui.jtagTerm.pollTimer = setTimeout(async () => {
+    ui.jtagTerm.pollTimer = null;
+    if (!ui.jtagTerm.connected || document.hidden) return;
+    try {
+      const res = await callVitisAction("jtag_console", {
+        op: "read",
+        session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+        since_seq: ui.jtagTerm.seq,
+      });
+      if (typeof res?.connected === "boolean" && !res.connected) {
+        ui.jtagTerm.connected = false;
+        ui.jtagTerm.port = null;
+        renderUnifiedActivePane();
+        return;
+      }
+      if (typeof res?.seq === "number") ui.jtagTerm.seq = res.seq;
+      if (res?.text) {
+        ui.jtagTerm.text += res.text;
+        if (ui.jtagTerm.text.length > 65536) {
+          ui.jtagTerm.text = ui.jtagTerm.text.slice(-65536);
+        }
+        updateJtagTermDom();
+      }
+    } catch (err) {
+      ui.jtagTerm.error = err?.message || String(err);
+    }
+    scheduleJtagPoll();
+  }, 500);
+}
+
+async function handleJtagOpen() {
+  ui.jtagTerm.busy = true;
+  ui.jtagTerm.error = "";
+  renderUnifiedActivePane();
+  try {
+    const res = await callVitisAction("jtag_console", {
+      op: "open",
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+    });
+    ui.jtagTerm.connected = true;
+    ui.jtagTerm.port = res?.port || null;
+    ui.jtagTerm.seq = 0;
+    showToast(`JTAG Console 已连接（socket ${res?.port ?? "?"}）`, "success");
+    renderUnifiedActivePane();
+    scheduleJtagPoll();
+  } catch (err) {
+    ui.jtagTerm.error = err?.message || String(err);
+    showToast(`连接 JTAG Console 失败: ${ui.jtagTerm.error}`, "error");
+    renderUnifiedActivePane();
+  } finally {
+    ui.jtagTerm.busy = false;
+  }
+}
+
+async function handleJtagClose() {
+  stopJtagPoll();
+  try {
+    await callVitisAction("jtag_console", {
+      op: "close",
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+    });
+  } catch {
+    // Ignore close errors when already disconnected
+  }
+  ui.jtagTerm.connected = false;
+  ui.jtagTerm.port = null;
+  showToast("JTAG Console 已断开", "info");
+  renderUnifiedActivePane();
+}
+
+async function handleJtagSend() {
+  const input = byId("jtag-term-input");
+  const text = input ? input.value : ui.jtagTerm.draft;
+  if (!ui.jtagTerm.connected) {
+    showToast("请先连接 JTAG Console", "error");
+    return;
+  }
+  try {
+    await callVitisAction("jtag_console", {
+      op: "send",
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+      text: String(text ?? ""),
+      append_newline: true,
+    });
+    ui.jtagTerm.draft = "";
+    if (input) input.value = "";
+  } catch (err) {
+    showToast(`发送失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+function handleJtagExport() {
+  const blob = new Blob([ui.jtagTerm.text || ""], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `jtag_console_${new Date().toISOString().replace(/[:.]/g, "-")}.log`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function setUnifiedMode(mode) {
+  const next = ["vivado", "vitis", "board"].includes(mode) ? mode : "vivado";
+  if (next !== "vivado" && ui.transportMode !== "http") {
+    showToast("请在独立 Local Web 控制台中使用统一 Vitis / Board 模式", "info");
+    return;
+  }
+  ui.unifiedMode = next;
+  const vivadoMain = byId("workspace-main");
+  const vitisPane = byId("vitis-workspace-pane");
+  const boardPane = byId("board-workspace-pane");
+  if (vivadoMain) vivadoMain.hidden = next !== "vivado";
+  if (vitisPane) vitisPane.hidden = next !== "vitis";
+  if (boardPane) boardPane.hidden = next !== "board";
+  for (const btn of document.querySelectorAll(".unified-mode-btn")) {
+    const active = btn.dataset.unifiedMode === next;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  if (next === "vivado") {
+    stopJtagPoll();
+    return;
+  }
+  renderUnifiedActivePane();
+  void loadUnifiedTargets({ silent: true }).then(() => loadVitisState({ silent: false }));
+  if (next === "board" && ui.jtagTerm.connected) {
+    scheduleJtagPoll();
+  } else {
+    stopJtagPoll();
+  }
+}
+
+function renderUnifiedActivePane() {
+  if (ui.unifiedMode === "vitis") renderVitisPane();
+  else if (ui.unifiedMode === "board") renderBoardPane();
+}
+
+function renderTargetStatusStrip() {
+  const active = getActiveUnifiedTarget();
+  const health = ui.unifiedTargets.active_health || {};
+  const online = Boolean(health.online);
+  const modeBadge = active.mode === "field_edge" ? "UU 边端" : "本机直连";
+  const fieldBadge = health.field_mode ? '<span class="u-badge" data-tone="accent">Field Agent</span>' : "";
+  const startBtn =
+    !online && active.id === "local"
+      ? `<button type="button" class="btn primary" data-u-act="ensure-local" ${ui.vitisBusyAction === "ensure_local" ? "disabled" : ""}>${ui.vitisBusyAction === "ensure_local" ? "启动中…" : "启动本机 Vitis 后端"}</button>`
+      : "";
+  return `
+    <div class="u-row u-between">
+      <div class="u-row-tight">
+        <span class="u-dot" data-online="${online ? "true" : "false"}"></span>
+        <strong>${escapeHtml(active.label)}</strong>
+        <span class="u-badge" data-tone="${online ? "ok" : "fail"}">${online ? "在线" : "离线"}</span>
+        <span class="u-badge">${escapeHtml(modeBadge)}</span>
+        ${fieldBadge}
+        ${active.url ? `<span class="u-sub mono">${escapeHtml(active.url)}</span>` : ""}
+      </div>
+      <div class="u-row-tight">
+        ${startBtn}
+        <button type="button" class="btn" data-u-act="refresh-vitis">${ui.vitisLoading ? "刷新中…" : "刷新状态"}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderVitisPane() {
+  const host = byId("vitis-workspace-pane");
+  if (!host) return;
+  const st = ui.vitisState;
+  const online = Boolean(st) && !ui.vitisError;
+  if (!online) {
+    const active = getActiveUnifiedTarget();
+    const tip =
+      active.id === "local"
+        ? "当前未检测到本机 Vitis 后端（127.0.0.1:18766）。点击上方「启动本机 Vitis 后端」即可在后台自动拉起，无需另开窗口。"
+        : "无法连接所选 UU 边端服务。请确认出差笔记本已运行 `otter-vitis field-agent --port 18766 --token auto`，且 UU 远程已配置端口映射。";
+    host.innerHTML = `
+      <section class="u-card">
+        <div class="u-card-head"><span class="u-card-title">Vitis 固件工作区</span></div>
+        ${renderTargetStatusStrip()}
+        <div class="u-banner" data-tone="${ui.vitisError ? "fail" : ""}">${escapeHtml(ui.vitisError || "等待连接 Vitis 后端")}</div>
+        <div class="u-muted">${escapeHtml(tip)}</div>
+      </section>
+    `;
+    return;
+  }
+
+  const installs = Array.isArray(st.installations) ? st.installations : [];
+  const workspaces = Array.isArray(st.workspaces) ? st.workspaces : [];
+  const jobs = Array.isArray(st.jobs) ? st.jobs : [];
+  const sessions = Array.isArray(st.debug_sessions) ? st.debug_sessions : [];
+
+  const installRows = installs.length
+    ? installs
+        .map((it) => {
+          const isLab = it.api_style === "vivado_lab_xsdb";
+          return `
+            <tr>
+              <td class="mono-cell">${escapeHtml(it.version || "—")}</td>
+              <td><span class="u-badge" data-tone="${isLab ? "accent" : "ok"}">${escapeHtml(it.api_style || "—")}</span></td>
+              <td class="mono-cell">${escapeHtml(it.root || "—")}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="3" class="u-sub">未发现 Vitis / Vivado Lab 安装</td></tr>`;
+
+  const wsHtml = workspaces.length
+    ? workspaces
+        .map((ws) => {
+          const comps = Array.isArray(ws.components) ? ws.components : [];
+          const compRows = comps.length
+            ? comps
+                .map((c) => {
+                  const busyKey = `${ws.workspace}:${c.name}`;
+                  const isBusy = ui.vitisBusyAction.endsWith(busyKey);
+                  return `
+                    <div class="u-comp-row">
+                      <div class="u-row-tight">
+                        <strong>${escapeHtml(c.name || "—")}</strong>
+                        <span class="u-badge">${escapeHtml(c.type || "component")}</span>
+                        ${c.platform ? `<span class="u-sub">${escapeHtml(c.platform)}</span>` : ""}
+                      </div>
+                      <div class="u-row-tight">
+                        <button type="button" class="btn primary" data-u-act="vitis-build" data-ws="${escapeHtml(ws.workspace || "")}" data-comp="${escapeHtml(c.name || "")}" data-type="${escapeHtml(c.type || "application")}" data-ver="${escapeHtml(ws.preferred_version || "")}" ${isBusy ? "disabled" : ""}>Build</button>
+                        <button type="button" class="btn" data-u-act="vitis-clean" data-ws="${escapeHtml(ws.workspace || "")}" data-comp="${escapeHtml(c.name || "")}" data-type="${escapeHtml(c.type || "application")}" data-ver="${escapeHtml(ws.preferred_version || "")}" ${isBusy ? "disabled" : ""}>Clean</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")
+            : `<div class="u-sub">无组件记录</div>`;
+          return `
+            <div class="u-ws-item">
+              <div class="u-card-head">
+                <div class="u-row-tight">
+                  <strong>${escapeHtml(ws.label || basename(ws.workspace || ""))}</strong>
+                  <span class="u-badge">${escapeHtml(ws.style || "unknown")}</span>
+                  ${ws.preferred_version ? `<span class="u-badge" data-tone="accent">${escapeHtml(ws.preferred_version)}</span>` : ""}
+                </div>
+                <span class="u-sub mono">${escapeHtml(ws.workspace || "")}</span>
+              </div>
+              ${compRows}
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="u-empty">暂无已固定或近期使用的 Vitis 工作区</div>`;
+
+  const jobRows = jobs.length
+    ? jobs
+        .slice(0, 12)
+        .map((j) => {
+          const jState = String(j.state || "").toUpperCase();
+          const tone = jState === "PASSED" || jState === "COMPLETED" ? "ok" : jState === "RUNNING" ? "accent" : jState.includes("FAIL") ? "fail" : "";
+          const cancelBtn =
+            jState === "RUNNING"
+              ? `<button type="button" class="btn" data-u-act="vitis-cancel" data-job="${escapeHtml(j.job_id || "")}">取消</button>`
+              : "—";
+          return `
+            <tr>
+              <td class="mono-cell">${escapeHtml(String(j.job_id || "").slice(0, 10))}</td>
+              <td><span class="u-badge" data-tone="${tone}">${escapeHtml(jState || "—")}</span></td>
+              <td>${escapeHtml(j.action || "—")}</td>
+              <td class="mono-cell">${escapeHtml(j.component || "—")}</td>
+              <td>${escapeHtml(j.progress?.phase || j.progress?.step || "—")}</td>
+              <td>${cancelBtn}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="6" class="u-sub">暂无编译任务</td></tr>`;
+
+  const sessRows = sessions.length
+    ? sessions
+        .slice(0, 10)
+        .map((s) => {
+          const alive = s.liveness === "alive";
+          return `
+            <tr>
+              <td class="mono-cell">${escapeHtml(s.session_id || "—")}</td>
+              <td><span class="u-badge" data-tone="${alive ? "ok" : ""}">${escapeHtml(s.bringup_state || s.liveness || "—")}</span></td>
+              <td>${escapeHtml(s.worker_kind || "—")}</td>
+              <td>${escapeHtml(s.soc_family || "—")}</td>
+              <td class="mono-cell">${s.connected_host ? escapeHtml(`${s.connected_host}:${s.connected_port || 3121}`) : "—"}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="u-sub">暂无调试会话</td></tr>`;
+
+  host.innerHTML = `
+    <section class="u-card">
+      <div class="u-card-head">
+        <span class="u-card-title">Vitis 固件后端</span>
+        <button type="button" class="btn" data-u-act="goto-board">前往 Board 部署与调试 →</button>
+      </div>
+      ${renderTargetStatusStrip()}
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head"><span class="u-card-title">已发现工具链（含 Vivado Lab Edition）</span></div>
+      <div class="u-table-wrap">
+        <table class="u-table">
+          <thead><tr><th>版本</th><th>后端类型</th><th>安装路径</th></tr></thead>
+          <tbody>${installRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head"><span class="u-card-title">工作区与固件组件</span></div>
+      ${wsHtml}
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head"><span class="u-card-title">构建任务（最近 12 条）</span></div>
+      <div class="u-table-wrap">
+        <table class="u-table">
+          <thead><tr><th>ID</th><th>状态</th><th>操作</th><th>组件</th><th>阶段</th><th>操作</th></tr></thead>
+          <tbody>${jobRows}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head"><span class="u-card-title">调试会话</span></div>
+      <div class="u-table-wrap">
+        <table class="u-table">
+          <thead><tr><th>Session</th><th>状态</th><th>Worker</th><th>SoC</th><th>hw_server</th></tr></thead>
+          <tbody>${sessRows}</tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+function renderBoardPane() {
+  const host = byId("board-workspace-pane");
+  if (!host) return;
+  const targets = ui.unifiedTargets.targets || [];
+  const active = getActiveUnifiedTarget();
+  const isField = active.mode === "field_edge";
+  const health = ui.unifiedTargets.active_health || {};
+  const online = Boolean(health.online);
+
+  const targetOptions = targets
+    .map(
+      (t) =>
+        `<option value="${escapeHtml(t.id)}" ${t.id === active.id ? "selected" : ""}>${escapeHtml(t.label)} [${t.mode === "field_edge" ? "UU 边端" : "本机"}]</option>`
+    )
+    .join("");
+
+  const addFormHtml = ui.showAddTargetForm
+    ? `
+      <div class="u-add-form">
+        <div class="u-grid-4">
+          <div class="u-field">
+            <label class="u-label" for="u-tgt-id">目标 ID</label>
+            <input id="u-tgt-id" class="text-field mono" type="text" value="${escapeHtml(ui.newTargetDraft.id)}" placeholder="laptop-uu" />
+          </div>
+          <div class="u-field">
+            <label class="u-label" for="u-tgt-label">显示名称</label>
+            <input id="u-tgt-label" class="text-field" type="text" value="${escapeHtml(ui.newTargetDraft.label)}" placeholder="出差笔记本 (UU)" />
+          </div>
+          <div class="u-field">
+            <label class="u-label" for="u-tgt-url">回环映射地址</label>
+            <input id="u-tgt-url" class="text-field mono" type="text" value="${escapeHtml(ui.newTargetDraft.url)}" placeholder="127.0.0.1:18776" />
+          </div>
+          <div class="u-field">
+            <label class="u-label" for="u-tgt-token">配对 Token</label>
+            <input id="u-tgt-token" class="text-field mono" type="password" value="${escapeHtml(ui.newTargetDraft.token)}" placeholder="field-agent 打印的 token" />
+          </div>
+        </div>
+        <div class="u-row">
+          <button type="button" class="btn primary" data-u-act="save-target">保存并切换</button>
+          <button type="button" class="btn" data-u-act="cancel-add-target">取消</button>
+          <span class="u-sub">仅允许回环地址（127.0.0.1 / localhost），Token 仅本机保存且不回显。</span>
+        </div>
+      </div>
+    `
+    : "";
+
+  const sandboxPills = (ui.bundleList || [])
+    .map(
+      (b) =>
+        `<button type="button" class="u-pill" data-u-act="pick-bundle" data-dir="${escapeHtml(b.bundle_dir || "")}" title="${escapeHtml(b.bundle_dir || "")}">${escapeHtml(b.name || basename(b.bundle_dir || ""))}</button>`
+    )
+    .join("");
+
+  const arts = ui.bundle?.artifacts || {};
+  const artLabels = [
+    ["bitstream", "Bitstream (.bit)"],
+    ["probes", "Probes (.ltx)"],
+    ["elf", "Firmware (.elf)"],
+    ["app_bin", "Bare App (.bin)"],
+    ["qspi_image", "QSPI Image"],
+  ];
+  const artRows = ui.bundle
+    ? artLabels
+        .map(([k, label]) => {
+          const item = arts[k];
+          if (!item) return "";
+          const exists = Boolean(item.exists);
+          return `
+            <tr>
+              <td>${escapeHtml(label)}</td>
+              <td class="mono-cell">${escapeHtml(item.relative_path || item.name || "—")}</td>
+              <td class="mono-cell">${exists ? escapeHtml(fmtBytes(item.size)) : "—"}</td>
+              <td class="mono-cell">${exists && item.mtime ? escapeHtml(fmtTime(item.mtime)) : "—"}</td>
+              <td><span class="u-badge" data-tone="${exists ? "ok" : "fail"}">${exists ? "就绪" : "缺失"}</span></td>
+            </tr>
+          `;
+        })
+        .filter(Boolean)
+        .join("") || `<tr><td colspan="5" class="u-sub">未在该目录自动发现 .bit/.ltx/.elf/.bin 产物</td></tr>`
+    : `<tr><td colspan="5" class="u-sub">尚未载入部署包；输入目录路径或点击上方沙箱包即可载入（无需强制 SHA-256 锁定，支持同名热替换）。</td></tr>`;
+
+  const tgtInfo = ui.bundle?.target || {};
+  const bundleMeta = ui.bundle
+    ? `
+      <div class="u-row-tight">
+        <span class="u-badge" data-tone="accent">${escapeHtml(ui.bundle.schema || "otter.board_bundle.v1")}</span>
+        <span class="u-badge">SoC: ${escapeHtml(tgtInfo.soc_family || "microblaze")}</span>
+        <span class="u-badge">Target: ${escapeHtml(tgtInfo.processor_filter || "MicroBlaze*")}</span>
+        ${tgtInfo.app_load_addr ? `<span class="u-badge mono">Load: ${escapeHtml(tgtInfo.app_load_addr)}</span>` : ""}
+        <span class="u-badge" data-tone="${ui.bundle.console?.jtag_uart ? "ok" : ""}">JTAG UART: ${ui.bundle.console?.jtag_uart ? "支持" : "可选"}</span>
+        ${ui.bundle.hash_errors?.length ? `<span class="u-badge" data-tone="fail">可选校验失败 ${ui.bundle.hash_errors.length} 项</span>` : ""}
+      </div>
+    `
+    : "";
+
+  const busy = Boolean(ui.bundleBusy);
+  const deployBtns = isField
+    ? `
+      <button type="button" class="btn primary" data-u-act="sync-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_program_run" ? "同步部署中…" : "Sync & Program & Run"}</button>
+      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_reload_app" ? "同步热替换中…" : "Sync & Reload App"}</button>
+      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Sync & Program FPGA</button>
+      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_only" ? "同步中…" : "仅增量同步"}</button>
+      <button type="button" class="btn" data-u-act="open-hw-probes">Hardware Probes (ILA)</button>
+    `
+    : `
+      <button type="button" class="btn primary" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "program_run" ? "烧录运行中…" : "Program & Run"}</button>
+      <button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Program FPGA</button>
+      <button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>Reload App</button>
+      <button type="button" class="btn" data-u-act="open-hw-probes">Hardware Probes (ILA)</button>
+    `;
+
+  const sr = ui.bundleSyncResult;
+  const syncCard = sr
+    ? `
+      <div class="u-sync-summary">
+        <div><strong>最近增量同步：</strong>更新 ${(sr.synced_files || []).length} 个文件，跳过未变更 ${(sr.skipped_files || []).length} 个 · 原始 ${escapeHtml(fmtBytes(sr.raw_bytes || 0))} → 压缩 ${escapeHtml(fmtBytes(sr.compressed_bytes || 0))} · 耗时 ${escapeHtml(String(sr.elapsed_sec ?? 0))}s</div>
+        <div class="u-sub mono">远端沙箱：${escapeHtml(sr.remote_bundle_dir || "—")}</div>
+        ${sr.synced_files?.length ? `<div class="u-sub mono">已同步：${escapeHtml(sr.synced_files.join(", "))}</div>` : ""}
+      </div>
+    `
+    : "";
+
+  const startLocalBtn =
+    !online && active.id === "local"
+      ? `<button type="button" class="btn primary" data-u-act="ensure-local">启动本机 Vitis 后端</button>`
+      : "";
+
+  host.innerHTML = `
+    <section class="u-card">
+      <div class="u-card-head">
+        <span class="u-card-title">部署目标与 hw_server</span>
+        <div class="u-row-tight">
+          <span class="u-dot" data-online="${online ? "true" : "false"}"></span>
+          <span class="u-badge" data-tone="${online ? "ok" : "fail"}">${online ? "在线" : "离线"}</span>
+          ${health.field_mode ? '<span class="u-badge" data-tone="accent">Vivado Lab / Field Agent</span>' : ""}
+          ${startLocalBtn}
+          <button type="button" class="btn" data-u-act="refresh-targets">探测</button>
+        </div>
+      </div>
+
+      <div class="u-row">
+        <select id="u-target-select" class="u-select u-grow" aria-label="选择部署目标">${targetOptions}</select>
+        <button type="button" class="btn" data-u-act="toggle-add-target">+ 添加 UU 边端</button>
+        ${!active.builtin ? `<button type="button" class="btn" data-u-act="delete-target" data-id="${escapeHtml(active.id)}">删除</button>` : ""}
+      </div>
+      ${addFormHtml}
+
+      <div class="u-row">
+        <div class="u-field u-w-150">
+          <label class="u-label" for="u-hw-host">hw_server 地址</label>
+          <input id="u-hw-host" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwHost)}" />
+        </div>
+        <div class="u-field u-w-88">
+          <label class="u-label" for="u-hw-port">端口</label>
+          <input id="u-hw-port" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwPort)}" />
+        </div>
+        <div class="u-field u-w-150">
+          <label class="u-label" for="u-hw-sid">Session ID</label>
+          <input id="u-hw-sid" class="text-field mono" type="text" value="${escapeHtml(ui.boardSessionId)}" />
+        </div>
+        <label class="u-check u-check-offset">
+          <input id="u-auto-resume" type="checkbox" ${ui.boardAutoResume ? "checked" : ""} />
+          <span>下载后自动运行</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head">
+        <span class="u-card-title">部署包（otter.board_bundle.v1 · 单目录热替换）</span>
+        <button type="button" class="btn" data-u-act="refresh-bundles">刷新沙箱包</button>
+      </div>
+      <div class="u-field">
+        <label class="u-label" for="u-bundle-dir">${isField ? "本机部署包目录（增量同步至边端）" : "部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}</label>
+        <div class="u-row">
+          <input id="u-bundle-dir" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.bundleDirInput)}" placeholder="${isField ? "主力机本地源目录，如 E:\\proj\\board_bundle（不随远端沙箱包覆盖）" : "输入部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}" />
+          <button type="button" class="btn primary" data-u-act="inspect-bundle" ${ui.bundleLoading ? "disabled" : ""}>${ui.bundleLoading ? "载入中…" : isField ? "载入远端路径" : "载入目录"}</button>
+        </div>
+      </div>
+      ${sandboxPills ? `<div class="u-pill-list">${sandboxPills}</div>` : ui.bundleSandboxRoot ? `<div class="u-sub mono">沙箱目录：${escapeHtml(ui.bundleSandboxRoot)}（暂无已同步包）</div>` : ""}
+      ${ui.bundleError ? `<div class="u-banner" data-tone="fail">${escapeHtml(ui.bundleError)}</div>` : ""}
+      ${bundleMeta}
+      <div class="u-table-wrap">
+        <table class="u-table">
+          <thead><tr><th>类型</th><th>包内路径</th><th>大小</th><th>修改时间</th><th>状态</th></tr></thead>
+          <tbody>${artRows}</tbody>
+        </table>
+      </div>
+      <div class="u-row">${deployBtns}</div>
+      ${isField && ui.bundle?.bundle_dir ? `<div class="u-row-tight"><span class="u-sub">远端已载入包直烧：</span><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>Program &amp; Run</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>Reload App</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Program FPGA</button></div>` : ""}
+      ${syncCard}
+    </section>
+
+    <section class="u-card">
+      <div class="u-card-head">
+        <div class="u-row-tight">
+          <span class="u-card-title">JTAG Console</span>
+          <span class="u-badge" data-tone="${ui.jtagTerm.connected ? "ok" : ""}">${ui.jtagTerm.connected ? `已连接 · socket ${escapeHtml(String(ui.jtagTerm.port ?? "—"))}` : "未连接"}</span>
+        </div>
+        <div class="u-row-tight">
+          ${ui.jtagTerm.connected ? `<button type="button" class="btn" data-u-act="jtag-close">断开</button>` : `<button type="button" class="btn primary" data-u-act="jtag-open" ${ui.jtagTerm.busy ? "disabled" : ""}>连接终端</button>`}
+          <button type="button" class="btn" data-u-act="jtag-clear">清空</button>
+          <button type="button" class="btn" data-u-act="jtag-export">导出日志</button>
+        </div>
+      </div>
+      ${ui.jtagTerm.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(ui.jtagTerm.error)}</div>` : ""}
+      <pre id="jtag-term-out" class="u-term"></pre>
+      <div class="u-term-input-row">
+        <input id="jtag-term-input" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.jtagTerm.draft)}" placeholder="输入命令后按 Enter 发送至 JTAG UART / MDM 终端…" />
+        <button type="button" class="btn primary" data-u-act="jtag-send">发送</button>
+      </div>
+    </section>
+  `;
+  updateJtagTermDom();
+}
+
+function bindUnifiedEvents() {
+  byId("unified-mode-switch")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-unified-mode]");
+    if (!btn) return;
+    setUnifiedMode(btn.dataset.unifiedMode || "vivado");
+  });
+
+  const handlePaneClick = (ev) => {
+    const el = ev.target.closest("[data-u-act]");
+    if (!el) return;
+    const act = el.dataset.uAct;
+    if (act === "ensure-local") void handleEnsureLocalVitis();
+    else if (act === "refresh-vitis") void loadVitisState({ silent: false });
+    else if (act === "refresh-targets") {
+      void loadUnifiedTargets({ silent: false }).then(() => loadVitisState({ silent: true }));
+    } else if (act === "goto-board") setUnifiedMode("board");
+    else if (act === "open-hw-probes") {
+      ui.activeTab = "sessions";
+      setUnifiedMode("vivado");
+      renderAll();
+    } else if (act === "vitis-build" || act === "vitis-clean") {
+      void handleVitisBuildOrClean(
+        act === "vitis-clean" ? "clean" : "build",
+        el.dataset.ws || "",
+        el.dataset.comp || "",
+        el.dataset.type || "application",
+        el.dataset.ver || ""
+      );
+    } else if (act === "vitis-cancel") {
+      void handleCancelVitisJob(el.dataset.job || "");
+    } else if (act === "toggle-add-target") {
+      ui.showAddTargetForm = !ui.showAddTargetForm;
+      renderBoardPane();
+    } else if (act === "cancel-add-target") {
+      ui.showAddTargetForm = false;
+      renderBoardPane();
+    } else if (act === "save-target") void handleSaveUnifiedTarget();
+    else if (act === "delete-target") void handleDeleteUnifiedTarget(el.dataset.id || "");
+    else if (act === "inspect-bundle") void handleInspectBundle(byId("u-bundle-dir")?.value || ui.bundleDirInput, { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
+    else if (act === "pick-bundle") void handleInspectBundle(el.dataset.dir || "", { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
+    else if (act === "refresh-bundles") void handleRefreshSandboxBundles();
+    else if (act === "local-deploy") void handleLocalBundleDeploy(el.dataset.mode || "program_run");
+    else if (act === "sync-deploy") void handleFieldSyncBundle(el.dataset.mode || "");
+    else if (act === "jtag-open") void handleJtagOpen();
+    else if (act === "jtag-close") void handleJtagClose();
+    else if (act === "jtag-send") void handleJtagSend();
+    else if (act === "jtag-clear") {
+      ui.jtagTerm.text = "";
+      updateJtagTermDom();
+    } else if (act === "jtag-export") handleJtagExport();
+  };
+
+  byId("vitis-workspace-pane")?.addEventListener("click", handlePaneClick);
+  const boardPane = byId("board-workspace-pane");
+  boardPane?.addEventListener("click", handlePaneClick);
+  boardPane?.addEventListener("change", (ev) => {
+    const id = ev.target?.id;
+    if (id === "u-target-select") void handleSelectUnifiedTarget(ev.target.value);
+    else if (id === "u-auto-resume") ui.boardAutoResume = Boolean(ev.target.checked);
+  });
+  boardPane?.addEventListener("input", (ev) => {
+    const id = ev.target?.id;
+    if (id === "u-bundle-dir") ui.bundleDirInput = ev.target.value;
+    else if (id === "u-hw-host") ui.boardHwHost = ev.target.value;
+    else if (id === "u-hw-port") ui.boardHwPort = ev.target.value;
+    else if (id === "u-hw-sid") ui.boardSessionId = ev.target.value;
+    else if (id === "u-tgt-id") ui.newTargetDraft.id = ev.target.value;
+    else if (id === "u-tgt-label") ui.newTargetDraft.label = ev.target.value;
+    else if (id === "u-tgt-url") ui.newTargetDraft.url = ev.target.value;
+    else if (id === "u-tgt-token") ui.newTargetDraft.token = ev.target.value;
+    else if (id === "jtag-term-input") ui.jtagTerm.draft = ev.target.value;
+  });
+  boardPane?.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    const id = ev.target?.id;
+    if (id === "u-bundle-dir") {
+      ev.preventDefault();
+      void handleInspectBundle(ev.target.value);
+    } else if (id === "jtag-term-input") {
+      ev.preventDefault();
+      void handleJtagSend();
+    }
+  });
+}
 
 function bindEvents() {
   byId("btn-inspect").addEventListener("click", () => {
@@ -6065,9 +7108,8 @@ function bindEvents() {
   byId("btn-clear-finished")?.addEventListener("click", handleClearFinished);
   byId("btn-sb-copy-url")?.addEventListener("click", () => handleCopyLocalUrl("", { source: "status" }));
   byId("btn-sb-open-browser")?.addEventListener("click", () => handleOpenLocalUrl("", { isConsole: true }));
-  byId("btn-sb-vitis")?.addEventListener("click", () =>
-    handleOpenLocalUrl("http://127.0.0.1:18766/", { isConsole: false })
-  );
+  byId("btn-sb-vitis")?.addEventListener("click", () => setUnifiedMode("vitis"));
+  bindUnifiedEvents();
   byId("btn-sb-orphans")?.addEventListener("click", () => {
     ui.activeTab = "sessions";
     renderAll();
@@ -6309,11 +7351,18 @@ async function initHttpMode() {
     if (["overview", "diagnostics", "reports", "sessions"].includes(qTab)) {
       ui.activeTab = qTab;
     }
+    const qMode = (qs.get("mode") || "").trim();
+    if (["vivado", "vitis", "board"].includes(qMode)) {
+      ui.unifiedMode = qMode;
+    }
   } catch {
     // Ignore malformed query string
   }
   hydrateCachedHttpState();
   await refreshState({ silent: Boolean(ui.state), force: true });
+  if (ui.unifiedMode !== "vivado") {
+    setUnifiedMode(ui.unifiedMode);
+  }
   syncAutoRefresh();
 }
 

@@ -22,7 +22,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files as pkg_files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+from vivado_mcp.unified_bridge import (
+    delete_deployment_target,
+    delta_sync_bundle_to_target,
+    ensure_local_vitis_console,
+    get_target,
+    list_deployment_targets,
+    proxy_vitis_request,
+    set_active_target,
+    upsert_deployment_target,
+)
 
 if TYPE_CHECKING:
     from vivado_mcp.server import AppContext
@@ -785,6 +796,38 @@ class ConsoleHttpServer:
                             },
                         )
                         return
+                    if req_path == "/api/unified/targets":
+                        listing = list_deployment_targets()
+                        active_t = get_target(listing["active_id"])
+                        st_h, raw_h, _ = proxy_vitis_request(
+                            active_t, "GET", "/api/health", timeout=0.8
+                        )
+                        health_info: dict[str, Any] = {"online": st_h == 200}
+                        if st_h == 200:
+                            try:
+                                parsed_h = json.loads(raw_h.decode("utf-8"))
+                                if isinstance(parsed_h, dict):
+                                    health_info.update(parsed_h)
+                            except (UnicodeError, json.JSONDecodeError):
+                                pass
+                        listing["active_health"] = health_info
+                        self._json(200, listing)
+                        return
+                    if req_path in {"/vitis-api/health", "/vitis-api/state"}:
+                        qs = parse_qs(urlsplit(self.path).query)
+                        tid = (qs.get("target") or [""])[0].strip() or None
+                        try:
+                            tgt = get_target(tid)
+                        except ValueError as exc:
+                            self._json(400, {"error": str(exc)})
+                            return
+                        sub = "/api/health" if req_path.endswith("/health") else "/api/state"
+                        timeout = 1.5 if sub == "/api/health" else 20.0
+                        st_p, raw_p, ctype_p = proxy_vitis_request(
+                            tgt, "GET", sub, timeout=timeout
+                        )
+                        self._respond(st_p, raw_p, ctype_p, allow_gzip=True)
+                        return
                     if req_path == "/api/state":
                         try:
                             use_ttl = not os.environ.get("PYTEST_CURRENT_TEST")
@@ -849,6 +892,136 @@ class ConsoleHttpServer:
                 def do_POST(self):
                     if not self._allowed_source(write=True):
                         self._respond(403, b"Forbidden")
+                        return
+                    req_path = urlsplit(self.path).path
+                    if req_path == "/vitis-api/action":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            raw = self.rfile.read(length)
+                            parsed_body = json.loads(raw.decode("utf-8"))
+                            if not isinstance(parsed_body, dict):
+                                raise ValueError("请求体必须是 JSON 对象")
+                            qs = parse_qs(urlsplit(self.path).query)
+                            tid = (qs.get("target") or [""])[0].strip() or None
+                            tgt = get_target(tid)
+                            act_name = str(parsed_body.get("action") or "")
+                            long_set = {
+                                "bundle_deploy",
+                                "debug_bringup",
+                                "build_component",
+                                "package_boot_image",
+                                "inspect_elf_audit",
+                            }
+                            t_out = 360.0 if act_name in long_set else 45.0
+                            st_p, raw_p, ctype_p = proxy_vitis_request(
+                                tgt, "POST", "/api/action", body=raw, timeout=t_out
+                            )
+                            self._respond(st_p, raw_p, ctype_p, allow_gzip=True)
+                        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+                            self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/targets":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            body = json.loads(self.rfile.read(length).decode("utf-8"))
+                            op = str(body.get("op") or "").strip().lower()
+                            if op == "select":
+                                res = set_active_target(str(body.get("id") or ""))
+                                self._json(200, res)
+                            elif op == "save":
+                                res = upsert_deployment_target(
+                                    target_id=str(body.get("id") or ""),
+                                    label=str(body.get("label") or ""),
+                                    url=str(body.get("url") or ""),
+                                    token=str(body.get("token") or ""),
+                                    mode=str(body.get("mode") or "field_edge"),
+                                )
+                                self._json(200, res)
+                            elif op == "delete":
+                                res = delete_deployment_target(str(body.get("id") or ""))
+                                self._json(200, res)
+                            elif op == "ensure_local":
+                                res = ensure_local_vitis_console()
+                                self._json(200 if res.get("ok") else 503, res)
+                            else:
+                                raise ValueError(f"不支持的 op：{op!r}")
+                        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+                            self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/sync-bundle":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            body = json.loads(self.rfile.read(length).decode("utf-8"))
+                            bundle_dir = str(body.get("bundle_dir") or "").strip()
+                            if not bundle_dir:
+                                raise ValueError("缺少 bundle_dir")
+                            tid = str(body.get("target_id") or "").strip() or None
+                            tgt = get_target(tid)
+                            sync_res = delta_sync_bundle_to_target(
+                                bundle_dir,
+                                tgt,
+                                bundle_name=str(body.get("bundle_name") or ""),
+                            )
+                            deploy_res = None
+                            deploy_mode = str(body.get("deploy_mode") or "").strip().lower()
+                            if deploy_mode in {"program_run", "program_fpga", "reload_app"}:
+                                deploy_payload: dict[str, Any] = {
+                                    "bundle_dir": sync_res["remote_bundle_dir"],
+                                    "deploy_mode": deploy_mode,
+                                }
+                                for opt_k in ("host", "port", "session_id", "auto_resume"):
+                                    if opt_k in body and body[opt_k] is not None:
+                                        deploy_payload[opt_k] = body[opt_k]
+                                raw_d = json.dumps(
+                                    {"action": "bundle_deploy", "payload": deploy_payload}
+                                ).encode("utf-8")
+                                st_d, out_d, _ = proxy_vitis_request(
+                                    tgt, "POST", "/api/action", body=raw_d, timeout=360.0
+                                )
+                                raw_text = out_d.decode("utf-8", errors="replace")
+                                try:
+                                    parsed_d = json.loads(raw_text)
+                                    if not isinstance(parsed_d, dict):
+                                        parsed_d = {"error": raw_text[:300]}
+                                except json.JSONDecodeError:
+                                    parsed_d = {"error": raw_text[:300]}
+                                if st_d != 200:
+                                    err_msg = parsed_d.get("error") or f"HTTP {st_d}"
+                                    self._json(
+                                        st_d,
+                                        {"error": err_msg, "sync": sync_res, "deploy": parsed_d},
+                                    )
+                                    return
+                                deploy_res = parsed_d
+                            self._json(
+                                200,
+                                {"ok": True, "sync": sync_res, "deploy": deploy_res},
+                            )
+                        except (ValueError, FileNotFoundError, UnicodeError) as exc:
+                            self._json(400, {"error": str(exc)})
+                        except RuntimeError as exc:
+                            self._json(502, {"error": str(exc)})
                         return
                     if self.path != "/api/action":
                         self._respond(404, b"Not found")

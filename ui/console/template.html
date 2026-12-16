@@ -20,6 +20,11 @@
           </svg>
           <span>Vivado 控制台</span>
         </div>
+        <div id="unified-mode-switch" class="seg seg-sm unified-mode-switch" role="tablist" aria-label="工作台模式">
+          <button type="button" class="unified-mode-btn active" role="tab" data-unified-mode="vivado" aria-selected="true" title="Vivado 构建、时序报告与进程管理">Vivado</button>
+          <button type="button" class="unified-mode-btn" role="tab" data-unified-mode="vitis" aria-selected="false" title="Vitis 固件工具链、工作区与编译任务">Vitis 固件</button>
+          <button type="button" class="unified-mode-btn" role="tab" data-unified-mode="board" aria-selected="false" title="Board 部署包热替换、UU 边端增量同步与 JTAG Console">Board 部署</button>
+        </div>
       </div>
 
       <div class="island-slot">
@@ -197,6 +202,9 @@
       </section>
     </main>
 
+    <main id="vitis-workspace-pane" class="unified-pane" aria-label="Vitis 固件工作区" hidden></main>
+    <main id="board-workspace-pane" class="unified-pane" aria-label="Board 部署与调试工作区" hidden></main>
+
     <footer class="status-bar">
       <span id="sb-transport" class="sb-item sb-pill">MCP App</span>
       <span id="sb-local-wrap" class="sb-local-wrap" hidden>
@@ -225,8 +233,8 @@
         type="button"
         id="btn-sb-vitis"
         class="sb-vitis-link"
-        title="在新标签页打开 Otter Vitis 独立控制台 (127.0.0.1:18766)"
-      >Vitis 控制台 ↗</button>
+        title="在当前窗口切换到 Vitis 固件工作区"
+      >Vitis 固件</button>
       <span id="conn-badge" class="sb-item sb-conn" data-state="connecting">连接中</span>
       <div class="right">
         <span id="sb-sys-wrap" class="sb-sys-wrap" data-level="normal" hidden>

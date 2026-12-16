@@ -85,6 +85,7 @@ vivado_path="<实际可执行文件>")`，再执行 `version -short` 核对实�
 | 远程 Linux 构建、原生 Tcl 和离线报告 | [远程构建](docs/REMOTE_BUILD.md) / [原生 Tcl](docs/REMOTE_TCL.md) |
 | 同步本地 batch、统一 Tcl 构建、中文路径与日志摘要 | [批处理用法](docs/USAGE.md#本地批处理与统一构建) |
 | 用 ILA/VIO 调试和读取波形 | [硬件调试](docs/HARDWARE_DEBUG.md) / [波形](docs/ILA_WAVEFORM.md) / [分析](docs/ILA_ANALYSIS.md) |
+| 统一工作台、热替换部署包与 UU 远程外出联调 | [外出联调指南](docs/FIELD_DEBUG_UU.md) |
 | 准备调试 IP、核对/导出 bit/ltx、编排实验 | [工程准备](docs/DEBUG_DESIGN.md) / [产物](docs/DEBUG_ARTIFACTS.md) / [导出](docs/DEBUG_BUNDLE.md) / [实验](docs/DEBUG_EXPERIMENT.md) / [控件](docs/DEBUG_CONTROLS.md) / [停止边界](docs/ILA_STOP.md) |
 | 遇版本、IP 或能力边界问题 | [版本兼容](docs/VERSION_COMPATIBILITY.md) / [IP 实践](docs/IP_DEBUG_GUIDE.md) / [限制](PITFALLS.md) |
 

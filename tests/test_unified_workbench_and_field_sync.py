@@ -1,0 +1,390 @@
+"""Unit & live loopback integration tests for unified workbench bridge & field delta sync."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import hashlib
+import http.client
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from vivado_mcp import batch_jobs, unified_bridge
+from vivado_mcp.console_http import ConsoleHttpServer
+from vivado_mcp.server import AppContext
+from vivado_mcp.vivado.session_manager import SessionManager
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    headers: dict[str, str] = {
+        "Host": f"{host}:{port}",
+        "Accept": "application/json",
+    }
+    raw: bytes | None = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        headers["Origin"] = f"http://{host}:{port}"
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(raw))
+    conn = http.client.HTTPConnection(host, port, timeout=10.0)
+    try:
+        conn.request(method, path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        return int(resp.status), data
+    finally:
+        conn.close()
+
+
+def test_validate_loopback_target_url():
+    assert unified_bridge.validate_loopback_target_url("http://127.0.0.1:18776") == (
+        "http://127.0.0.1:18776",
+        "127.0.0.1",
+        18776,
+    )
+    assert unified_bridge.validate_loopback_target_url("http://localhost:18766/") == (
+        "http://127.0.0.1:18766",
+        "127.0.0.1",
+        18766,
+    )
+    for bad in (
+        "https://127.0.0.1:18766",
+        "http://192.168.1.10:18766",
+        "http://10.0.0.5:18766",
+        "http://example.com:18766",
+        "http://user:pass@127.0.0.1:18766",
+        "http://127.0.0.1:18766/sub",
+        "http://127.0.0.1:18766?x=1",
+        "http://127.0.0.1:18766#frag",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1",
+    ):
+        with pytest.raises(ValueError):
+            unified_bridge.validate_loopback_target_url(bad)
+
+
+def test_target_store_persistence_masks_token_and_protects_local(tmp_path: Path):
+    store = tmp_path / "targets.json"
+    secret = "otter-pair-secret-token-xyz"
+
+    initial = unified_bridge.list_deployment_targets(store)
+    assert initial["active_id"] == "local"
+    assert len(initial["targets"]) == 1
+    assert initial["targets"][0]["builtin"] is True
+
+    saved = unified_bridge.upsert_deployment_target(
+        target_id="laptop-uu",
+        label="出差笔记本 (UU)",
+        url="http://localhost:18776",
+        token=secret,
+        mode="field_edge",
+        store_path=store,
+    )
+    assert secret not in json.dumps(saved)
+    edge = next(t for t in saved["targets"] if t["id"] == "laptop-uu")
+    assert edge["url"] == "http://127.0.0.1:18776"
+    assert edge["has_token"] is True
+    assert "token" not in edge
+
+    # Updating label without passing token keeps existing secret.
+    updated = unified_bridge.upsert_deployment_target(
+        target_id="laptop-uu",
+        label="笔记本热备",
+        url="http://127.0.0.1:18776",
+        token="",
+        mode="field_edge",
+        store_path=store,
+    )
+    assert secret not in json.dumps(updated)
+    assert unified_bridge.get_target("laptop-uu", store_path=store)["token"] == secret
+
+    selected = unified_bridge.set_active_target("laptop-uu", store_path=store)
+    assert selected["active_id"] == "laptop-uu"
+
+    with pytest.raises(ValueError):
+        unified_bridge.upsert_deployment_target(
+            target_id="local",
+            label="override",
+            url="http://127.0.0.1:18776",
+            store_path=store,
+        )
+    with pytest.raises(ValueError):
+        unified_bridge.delete_deployment_target("local", store_path=store)
+
+    deleted = unified_bridge.delete_deployment_target("laptop-uu", store_path=store)
+    assert deleted["active_id"] == "local"
+    assert [t["id"] for t in deleted["targets"]] == ["local"]
+
+
+class _EdgeStubState:
+    def __init__(self, sandbox_root: Path, token: str) -> None:
+        self.sandbox_root = sandbox_root
+        self.token = token
+        self.deploy_calls: list[dict[str, Any]] = []
+        self.sync_batches: list[list[str]] = []
+
+
+def _start_edge_stub(state: _EdgeStubState) -> tuple[ThreadingHTTPServer, str]:
+    class EdgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _check_token(self) -> bool:
+            return self.headers.get("X-Otter-Token") == state.token
+
+        def _reply(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_token():
+                self._reply(403, {"error": "Invalid token"})
+                return
+            parsed = urlsplit(self.path)
+            if parsed.path == "/api/health":
+                self._reply(
+                    200,
+                    {
+                        "ok": True,
+                        "field_mode": True,
+                        "token_required": True,
+                        "sandbox_root": str(state.sandbox_root),
+                    },
+                )
+                return
+            if parsed.path == "/api/state":
+                self._reply(
+                    200,
+                    {
+                        "field_mode": True,
+                        "sandbox_root": str(state.sandbox_root),
+                        "installations": [
+                            {
+                                "version": "2024.2",
+                                "api_style": "vivado_lab_xsdb",
+                                "root": "C:/Xilinx/Vivado_Lab/2024.2",
+                            }
+                        ],
+                        "workspaces": [],
+                        "jobs": [],
+                        "debug_sessions": [],
+                        "bundles": [],
+                    },
+                )
+                return
+            if parsed.path == "/api/bundle/manifest":
+                qs = parse_qs(parsed.query)
+                bname = (qs.get("name") or ["demo"])[0]
+                bdir = state.sandbox_root / bname
+                files_map: dict[str, dict[str, Any]] = {}
+                if bdir.is_dir():
+                    for fp in sorted(bdir.rglob("*")):
+                        if fp.is_file():
+                            data = fp.read_bytes()
+                            files_map[fp.relative_to(bdir).as_posix()] = {
+                                "size": len(data),
+                                "sha256": _sha256_bytes(data),
+                            }
+                self._reply(
+                    200,
+                    {
+                        "name": bname,
+                        "bundle_dir": str(bdir),
+                        "files": files_map,
+                    },
+                )
+                return
+            self._reply(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_token():
+                self._reply(403, {"error": "Invalid token"})
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            parsed = urlsplit(self.path)
+            if parsed.path == "/api/bundle/sync":
+                bname = str(body["name"])
+                bdir = state.sandbox_root / bname
+                bdir.mkdir(parents=True, exist_ok=True)
+                received: list[str] = []
+                for item in body.get("files") or []:
+                    rel = str(item["path"])
+                    raw_gz = base64.b64decode(item["gzip_b64"])
+                    data = gzip.decompress(raw_gz)
+                    assert _sha256_bytes(data) == item["sha256"]
+                    dst = bdir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(data)
+                    received.append(rel)
+                state.sync_batches.append(received)
+                self._reply(
+                    200,
+                    {
+                        "ok": True,
+                        "bundle_dir": str(bdir),
+                        "bundle": {"name": bname, "bundle_dir": str(bdir)},
+                    },
+                )
+                return
+            if parsed.path == "/api/action":
+                act = body.get("action")
+                payload = body.get("payload") or {}
+                if act == "bundle_deploy":
+                    state.deploy_calls.append(payload)
+                    self._reply(
+                        200,
+                        {
+                            "action": "bundle_deploy",
+                            "deploy_mode": payload.get("deploy_mode"),
+                            "steps": [f"stub:{payload.get('deploy_mode')}"],
+                            "bundle": {
+                                "name": Path(payload["bundle_dir"]).name,
+                                "bundle_dir": payload["bundle_dir"],
+                            },
+                        },
+                    )
+                    return
+                self._reply(400, {"error": f"Unexpected action {act}"})
+                return
+            self._reply(404, {"error": "Not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EdgeHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+async def test_live_loopback_proxy_and_delta_bundle_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    store_path = tmp_path / "deployment_targets.json"
+    monkeypatch.setattr(unified_bridge, "default_targets_store_path", lambda: store_path)
+
+    token = "uu-live-pair-token-12345"
+    sandbox = tmp_path / "edge_sandbox"
+    stub_state = _EdgeStubState(sandbox_root=sandbox, token=token)
+    edge_srv, edge_url = _start_edge_stub(stub_state)
+
+    bundle_dir = tmp_path / "my_board_bundle"
+    bundle_dir.mkdir()
+    bit_bytes = b"BITSTREAM_DATA_" * 2048
+    app_v1 = b"APP_BIN_V1_" * 128
+    (bundle_dir / "top.bit").write_bytes(bit_bytes)
+    (bundle_dir / "APP.bin").write_bytes(app_v1)
+
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    console_srv = ConsoleHttpServer(app_ctx, loop=asyncio.get_running_loop())
+    console_url = await asyncio.to_thread(console_srv.start)
+    try:
+        st, saved = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/targets",
+            {
+                "op": "save",
+                "id": "laptop-uu",
+                "label": "出差笔记本",
+                "url": edge_url,
+                "token": token,
+                "mode": "field_edge",
+            },
+        )
+        assert st == 200
+        assert token not in json.dumps(saved)
+
+        st, _ = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/targets",
+            {"op": "select", "id": "laptop-uu"},
+        )
+        assert st == 200
+
+        st, listing = await asyncio.to_thread(
+            _http_json, console_url, "GET", "/api/unified/targets"
+        )
+        assert st == 200
+        assert listing["active_id"] == "laptop-uu"
+        assert listing["active_health"]["online"] is True
+        assert listing["active_health"]["field_mode"] is True
+        assert token not in json.dumps(listing)
+
+        st, health = await asyncio.to_thread(_http_json, console_url, "GET", "/vitis-api/health")
+        assert st == 200 and health["field_mode"] is True
+
+        st, vstate = await asyncio.to_thread(_http_json, console_url, "GET", "/vitis-api/state")
+        assert st == 200
+        assert vstate["installations"][0]["api_style"] == "vivado_lab_xsdb"
+
+        # First sync: pushes both top.bit and APP.bin gzipped, deploys program_run.
+        st, res1 = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/sync-bundle",
+            {
+                "bundle_dir": str(bundle_dir),
+                "target_id": "laptop-uu",
+                "deploy_mode": "program_run",
+            },
+        )
+        assert st == 200
+        assert res1["ok"] is True
+        assert sorted(res1["sync"]["synced_files"]) == ["APP.bin", "top.bit"]
+        assert res1["sync"]["skipped_files"] == []
+        assert res1["sync"]["compressed_bytes"] < res1["sync"]["raw_bytes"]
+        assert stub_state.deploy_calls[-1]["deploy_mode"] == "program_run"
+
+        # Second sync after overwriting ONLY APP.bin: skips top.bit, deploys reload_app.
+        app_v2 = b"APP_BIN_V2_HOTSWAP_" * 140
+        (bundle_dir / "APP.bin").write_bytes(app_v2)
+        st, res2 = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/sync-bundle",
+            {
+                "bundle_dir": str(bundle_dir),
+                "target_id": "laptop-uu",
+                "deploy_mode": "reload_app",
+            },
+        )
+        assert st == 200
+        assert res2["sync"]["synced_files"] == ["APP.bin"]
+        assert res2["sync"]["skipped_files"] == ["top.bit"]
+        assert stub_state.deploy_calls[-1]["deploy_mode"] == "reload_app"
+        assert (sandbox / "my_board_bundle" / "APP.bin").read_bytes() == app_v2
+        assert (sandbox / "my_board_bundle" / "top.bit").read_bytes() == bit_bytes
+    finally:
+        await asyncio.to_thread(console_srv.close)
+        edge_srv.shutdown()
+        edge_srv.server_close()
