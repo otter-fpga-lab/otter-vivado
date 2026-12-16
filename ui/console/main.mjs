@@ -279,7 +279,7 @@ const ui = {
     targetsList: [],
     processorFilter: "MicroBlaze*",
     ctrlOutput: "",
-    memAddr: "0x80000000",
+    memAddr: "",
     memCount: "4",
     memValue: "",
     memNonIntrusive: false,
@@ -6745,9 +6745,17 @@ async function handleJtagProbeTargets() {
       session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
     });
     const rawT = res?.targets;
-    ui.vitisDbg.targetsRaw = typeof rawT === "string" ? rawT : JSON.stringify(rawT || "", null, 2);
     ui.vitisDbg.targetsList = Array.isArray(rawT) ? rawT : [];
-    showToast("已扫描 JTAG 链路目标", "success");
+    ui.vitisDbg.targetsRaw =
+      typeof res?.targets_raw === "string"
+        ? res.targets_raw
+        : typeof rawT === "string"
+          ? rawT
+          : "";
+    showToast(
+      res?.message || `已扫描到 ${ui.vitisDbg.targetsList.length} 个 JTAG 目标`,
+      "success"
+    );
   } catch (err) {
     ui.vitisDbg.error = err?.message || String(err);
     showToast(`扫描 JTAG 失败: ${ui.vitisDbg.error}`, "error");
@@ -6757,7 +6765,17 @@ async function handleJtagProbeTargets() {
   }
 }
 
+const JTAG_CTRL_LABELS = {
+  stop: "暂停核",
+  resume: "继续运行",
+  reset_proc: "复位核",
+  reset_sys: "系统复位",
+  state: "核状态 / PC",
+  registers: "CPU 寄存器",
+};
+
 async function handleJtagTargetCtrl(op) {
+  const opLabel = JTAG_CTRL_LABELS[op] || op;
   ui.vitisDbg.busy = op;
   ui.vitisDbg.error = "";
   renderBoardPane();
@@ -6769,11 +6787,11 @@ async function handleJtagTargetCtrl(op) {
       port: Number(ui.boardHwPort || 3121) || 3121,
       session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
     });
-    ui.vitisDbg.ctrlOutput = String(res?.output || `(已完成 ${op})`);
-    showToast(`目标控制 ${op} 完成`, "success");
+    ui.vitisDbg.ctrlOutput = String(res?.output || `（已完成：${opLabel}）`);
+    showToast(`已完成：${opLabel}`, "success");
   } catch (err) {
     ui.vitisDbg.error = err?.message || String(err);
-    showToast(`目标控制失败: ${ui.vitisDbg.error}`, "error");
+    showToast(`${opLabel}失败: ${ui.vitisDbg.error}`, "error");
   } finally {
     ui.vitisDbg.busy = "";
     renderBoardPane();
@@ -6781,13 +6799,27 @@ async function handleJtagTargetCtrl(op) {
 }
 
 async function handleJtagMemory(op) {
+  const addr = String(ui.vitisDbg.memAddr || "").trim();
+  if (!addr) {
+    ui.vitisDbg.error = "请先填写起始地址（十六进制，例如 0x40000000）。";
+    showToast(ui.vitisDbg.error, "error");
+    renderBoardPane();
+    return;
+  }
+  const writeVal = String(ui.vitisDbg.memValue || "").trim();
+  if (op === "write" && !writeVal) {
+    ui.vitisDbg.error = "请先填写要写入的十六进制数值（例如 0x00000001）。";
+    showToast(ui.vitisDbg.error, "error");
+    renderBoardPane();
+    return;
+  }
   ui.vitisDbg.busy = `mem_${op}`;
   ui.vitisDbg.error = "";
   renderBoardPane();
   try {
     const payload = {
       op,
-      address: String(ui.vitisDbg.memAddr || "").trim(),
+      address: addr,
       count: Math.max(1, Math.min(Number(ui.vitisDbg.memCount || 4) || 4, 256)),
       force: true,
       non_intrusive: Boolean(ui.vitisDbg.memNonIntrusive),
@@ -6796,9 +6828,9 @@ async function handleJtagMemory(op) {
       port: Number(ui.boardHwPort || 3121) || 3121,
       session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
     };
-    if (op === "write") payload.value = String(ui.vitisDbg.memValue || "").trim();
+    if (op === "write") payload.value = writeVal;
     const res = await callVitisAction("jtag_memory", payload);
-    ui.vitisDbg.memOutput = String(res?.output || `(已完成 ${op})`);
+    ui.vitisDbg.memOutput = String(res?.output || `（已完成内存${op === "write" ? "写入" : "读取"}）`);
     showToast(`内存${op === "write" ? "写入" : "读取"}完成`, "success");
   } catch (err) {
     ui.vitisDbg.error = err?.message || String(err);
@@ -7169,8 +7201,8 @@ function renderBoardPane() {
         <span class="u-badge" data-tone="accent">${escapeHtml(ui.bundle.schema || "otter.board_bundle.v1")}</span>
         ${ui.bundle.device ? `<span class="u-badge mono">${escapeHtml(ui.bundle.device)}</span>` : ""}
         <span class="u-badge">SoC: ${escapeHtml(tgtInfo.soc_family || "microblaze")}</span>
-        <span class="u-badge">Target: ${escapeHtml(tgtInfo.processor_filter || "MicroBlaze*")}</span>
-        ${tgtInfo.app_load_addr ? `<span class="u-badge mono">Load: ${escapeHtml(tgtInfo.app_load_addr)}</span>` : ""}
+        <span class="u-badge">目标核: ${escapeHtml(tgtInfo.processor_filter || "MicroBlaze*")}</span>
+        ${tgtInfo.app_load_addr ? `<span class="u-badge mono">加载地址: ${escapeHtml(tgtInfo.app_load_addr)}</span>` : ""}
         <span class="u-badge" data-tone="${ui.bundle.console?.jtag_uart ? "ok" : ""}">JTAG UART: ${ui.bundle.console?.jtag_uart ? "支持" : "可选"}</span>
         ${ts?.verdict ? `<span class="u-badge" data-tone="${tsTone}" title="${escapeHtml(ts.summary || "")}">测试: ${escapeHtml(ts.verdict)}</span>` : ""}
         ${ignoredCount > 0 ? `<span class="u-badge" title="${escapeHtml(ignoredTip)}">已忽略 ${ignoredCount} 个无关文件</span>` : ""}
@@ -7212,17 +7244,17 @@ function renderBoardPane() {
   const busy = Boolean(ui.bundleBusy);
   const deployBtns = isField
     ? `
-      <button type="button" class="btn primary" data-u-act="sync-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_program_run" ? "同步部署中…" : "Sync & Program & Run"}</button>
-      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_reload_app" ? "同步热替换中…" : "Sync & Reload App"}</button>
-      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Sync & Program FPGA</button>
+      <button type="button" class="btn primary" data-u-act="sync-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_program_run" ? "同步部署中…" : "同步并烧录运行"}</button>
+      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_reload_app" ? "同步热替换中…" : "同步并重载程序"}</button>
+      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>同步并烧录 FPGA</button>
       <button type="button" class="btn" data-u-act="sync-deploy" data-mode="" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_only" ? "同步中…" : "仅增量同步"}</button>
-      <button type="button" class="btn" data-u-act="open-hw-probes">Hardware Probes (ILA)</button>
+      <button type="button" class="btn" data-u-act="open-hw-probes">硬件探针 (VIO/ILA)</button>
     `
     : `
-      <button type="button" class="btn primary" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "program_run" ? "烧录运行中…" : "Program & Run"}</button>
-      <button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Program FPGA</button>
-      <button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>Reload App</button>
-      <button type="button" class="btn" data-u-act="open-hw-probes">Hardware Probes (ILA)</button>
+      <button type="button" class="btn primary" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "program_run" ? "烧录运行中…" : "烧录并运行"}</button>
+      <button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>仅烧录 FPGA (.bit)</button>
+      <button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>仅重载程序</button>
+      <button type="button" class="btn" data-u-act="open-hw-probes">硬件探针 (VIO/ILA)</button>
     `;
 
   const sr = ui.bundleSyncResult;
@@ -7243,12 +7275,21 @@ function renderBoardPane() {
 
   const vd = ui.vitisDbg;
   const targetPickRows = vd.targetsList.length
-    ? `<div class="u-table-wrap"><table class="u-table"><thead><tr><th>ID</th><th>名称 / 链路</th><th>状态</th></tr></thead><tbody>${vd.targetsList
+    ? `<div class="u-sub">点击任意目标行即可填入上方「目标核」：</div><div class="u-table-wrap"><table class="u-table"><thead><tr><th>ID</th><th>目标名称</th><th>状态</th><th>类型</th></tr></thead><tbody>${vd.targetsList
         .map((t) => {
-          const tName = typeof t === "string" ? t : t.name || t.target || JSON.stringify(t);
-          const tId = typeof t === "object" && t ? t.id ?? "—" : "—";
-          const tState = typeof t === "object" && t ? t.state || "—" : "—";
-          return `<tr class="u-target-pick" data-u-act="pick-jtag-target" data-filter="${escapeHtml(tName)}"><td class="mono-cell">${escapeHtml(String(tId))}</td><td class="mono-cell">${escapeHtml(tName)}</td><td>${escapeHtml(String(tState))}</td></tr>`;
+          const tObj = typeof t === "object" && t ? t : null;
+          const tName = tObj ? tObj.name || tObj.target || JSON.stringify(tObj) : String(t);
+          const tFilter = tObj ? tObj.suggested_filter || tObj.base_name || tName : tName;
+          const tId = tObj ? tObj.target_id ?? tObj.id ?? "—" : "—";
+          const tState = tObj ? tObj.state || "—" : "—";
+          const tKind = tObj
+            ? tObj.is_processor
+              ? "处理器"
+              : tObj.is_init_target
+                ? "初始化核"
+                : "其他"
+            : "其他";
+          return `<tr class="u-target-pick" data-u-act="pick-jtag-target" data-filter="${escapeHtml(tFilter)}"><td class="mono-cell">${escapeHtml(String(tId))}</td><td class="mono-cell">${escapeHtml(tName)}</td><td>${escapeHtml(String(tState))}</td><td>${escapeHtml(tKind)}</td></tr>`;
         })
         .join("")}</tbody></table></div>`
     : vd.targetsRaw
@@ -7257,32 +7298,43 @@ function renderBoardPane() {
 
   const vitisDbgCard = `
     <details id="u-vitis-dbg-det" class="u-debug-details"${ui.vitisDbgOpen ? " open" : ""}>
-      <summary class="u-debug-summary">Vitis 调试（JTAG 链路 · CPU 控制 · 寄存器读写）</summary>
+      <summary class="u-debug-summary">Vitis 调试（JTAG 链路 · CPU 控制 · 内存与寄存器读写）</summary>
       ${vd.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(vd.error)}</div>` : ""}
       <div class="u-row">
-        <button type="button" class="btn primary" data-u-act="jtag-probe" ${vd.busy ? "disabled" : ""}>${vd.busy === "probe" ? "扫描中…" : "扫描 JTAG 链路"}</button>
+        <button type="button" class="btn primary u-check-offset" data-u-act="jtag-probe" ${vd.busy ? "disabled" : ""} title="连接 hw_server 并列出 JTAG 链路上的所有处理器和器件">${vd.busy === "probe" ? "扫描中…" : "扫描 JTAG 链路"}</button>
         <div class="u-field u-w-220">
-          <input id="u-dbg-filter" class="text-field mono" type="text" value="${escapeHtml(vd.processorFilter)}" placeholder="处理器过滤，如 MicroBlaze*" />
+          <label class="u-label" for="u-dbg-filter">目标核（通配或点下方表）</label>
+          <input id="u-dbg-filter" class="text-field mono" type="text" value="${escapeHtml(vd.processorFilter)}" placeholder="如 MicroBlaze*" />
         </div>
-        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="stop" ${vd.busy ? "disabled" : ""}>Halt</button>
-        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="resume" ${vd.busy ? "disabled" : ""}>Resume</button>
-        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="reset_proc" ${vd.busy ? "disabled" : ""}>Reset Core</button>
-        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="state" ${vd.busy ? "disabled" : ""}>State</button>
-        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="registers" ${vd.busy ? "disabled" : ""}>Registers</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="stop" ${vd.busy ? "disabled" : ""} title="暂停当前目标处理器运行 (XSDB stop)">暂停核</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="resume" ${vd.busy ? "disabled" : ""} title="恢复当前目标处理器继续运行 (XSDB con)">继续运行</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="reset_proc" ${vd.busy ? "disabled" : ""} title="仅复位当前目标处理器核，不复位整板 (XSDB rst -processor)">复位核</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="state" ${vd.busy ? "disabled" : ""} title="查看目标核运行状态与当前 PC 指针 (XSDB state / rrd pc)">核状态 / PC</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="registers" ${vd.busy ? "disabled" : ""} title="读取当前目标核通用寄存器与控制寄存器 (XSDB rrd)">CPU 寄存器</button>
       </div>
       ${targetPickRows}
       ${vd.ctrlOutput ? `<pre class="u-debug-out">${escapeHtml(vd.ctrlOutput)}</pre>` : ""}
       <div class="u-row">
-        <input id="u-mem-addr" class="text-field mono u-w-150" type="text" value="${escapeHtml(vd.memAddr)}" placeholder="0x80000000" />
-        <input id="u-mem-count" class="text-field mono u-w-88" type="text" value="${escapeHtml(vd.memCount)}" placeholder="字数" />
-        <input id="u-mem-val" class="text-field mono u-w-120" type="text" value="${escapeHtml(vd.memValue)}" placeholder="写入值 0x..." />
-        <label class="u-check">
+        <div class="u-field u-w-150">
+          <label class="u-label" for="u-mem-addr">起始地址 (十六进制)</label>
+          <input id="u-mem-addr" class="text-field mono" type="text" value="${escapeHtml(vd.memAddr)}" placeholder="如 0x40000000" />
+        </div>
+        <div class="u-field u-w-88">
+          <label class="u-label" for="u-mem-count">读取字数 (32位)</label>
+          <input id="u-mem-count" class="text-field mono" type="text" value="${escapeHtml(vd.memCount)}" placeholder="4" title="连续读取的 32-bit 字数（4 字 = 16 字节，最大 256）" />
+        </div>
+        <div class="u-field u-w-120">
+          <label class="u-label" for="u-mem-val">写入值 (仅写入用)</label>
+          <input id="u-mem-val" class="text-field mono" type="text" value="${escapeHtml(vd.memValue)}" placeholder="如 0x00000001" />
+        </div>
+        <label class="u-check u-check-offset" title="通过 Zynq APU/PSU DAP 总线直接读内存，不暂停 CPU；MicroBlaze 软核通常不支持">
           <input id="u-mem-ni" type="checkbox" ${vd.memNonIntrusive ? "checked" : ""} />
-          <span>非侵入 (DAP)</span>
+          <span>不中断运行读取 (DAP)</span>
         </label>
-        <button type="button" class="btn" data-u-act="jtag-mem" data-op="read" ${vd.busy ? "disabled" : ""}>读取 (mrd)</button>
-        <button type="button" class="btn" data-u-act="jtag-mem" data-op="write" ${vd.busy ? "disabled" : ""}>写入 (mwr)</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="read" ${vd.busy ? "disabled" : ""} title="按 32 位字读取内存/外设寄存器 (XSDB mrd)">读取内存</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="write" ${vd.busy ? "disabled" : ""} title="写入单个 32 位字到起始地址 (XSDB mwr)">写入内存</button>
       </div>
+      <div class="u-sub">按 32 位字（4 字节/字）读写片上内存或 AXI 外设寄存器；例如起始地址填 0x40000000、字数填 4，即连续读取 16 字节。</div>
       ${vd.memOutput ? `<pre class="u-debug-out">${escapeHtml(vd.memOutput)}</pre>` : ""}
     </details>
   `;
@@ -7321,7 +7373,7 @@ function renderBoardPane() {
   const capHtml = cap?.summary
     ? `
       <div class="u-muted">已抓取 <strong>${escapeHtml(cap.ila_name || "")}</strong> · 共 ${escapeHtml(String(cap.summary.total_samples ?? 0))} 点 · 触发点 ${escapeHtml(String(cap.summary.trigger_sample ?? "—"))} · 边端 CSV：<span class="mono">${escapeHtml(cap.csv_path || "")}</span></div>
-      <div class="u-table-wrap"><table class="u-table"><thead><tr><th>Sample</th>${(cap.summary.columns || []).slice(0, 8).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead><tbody>
+      <div class="u-table-wrap"><table class="u-table"><thead><tr><th>采样点</th>${(cap.summary.columns || []).slice(0, 8).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead><tbody>
         ${(cap.summary.rows || [])
           .slice(0, 32)
           .map(
@@ -7337,18 +7389,30 @@ function renderBoardPane() {
       <summary class="u-debug-summary">Vivado 硬件探针（VIO / ILA · 边端本地 vivado_lab）</summary>
       ${hp.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(hp.error)}</div>` : ""}
       <div class="u-row">
-        <input id="u-ltx-override" class="text-field mono u-grow" type="text" value="${escapeHtml(hp.ltxOverride)}" placeholder="可选覆盖 .ltx 路径（留空则自动使用当前部署包内的 .ltx）" />
-        <button type="button" class="btn primary" data-u-act="hp-scan" ${hp.busy ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
-        <button type="button" class="btn" data-u-act="hp-vio-read" ${hp.busy ? "disabled" : ""}>刷新 VIO</button>
+        <div class="u-field u-grow">
+          <label class="u-label" for="u-ltx-override">探针文件 .ltx（留空自动取当前部署包）</label>
+          <input id="u-ltx-override" class="text-field mono" type="text" value="${escapeHtml(hp.ltxOverride)}" placeholder="可选覆盖 .ltx 绝对路径" />
+        </div>
+        <button type="button" class="btn primary u-check-offset" data-u-act="hp-scan" ${hp.busy ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
+        <button type="button" class="btn u-check-offset" data-u-act="hp-vio-read" ${hp.busy ? "disabled" : ""}>刷新 VIO</button>
       </div>
       ${hp.devices.length ? `<div class="u-sub">器件：${escapeHtml(hp.devices.join(", "))}</div>` : ""}
       ${vioRows}
       <div class="u-row">
-        <select id="u-ila-select" class="u-select u-w-220" aria-label="选择 ILA">${ilaOpts || '<option value="">(自动首个 ILA)</option>'}</select>
-        <input id="u-ila-probe" class="text-field mono u-w-220" type="text" value="${escapeHtml(hp.trigProbe)}" placeholder="可选触发探针名" />
-        <input id="u-ila-val" class="text-field mono u-w-88" type="text" value="${escapeHtml(hp.trigValue)}" placeholder="值" />
-        <label class="u-check"><input id="u-ila-imm" type="checkbox" ${hp.immediate ? "checked" : ""} /><span>立即触发</span></label>
-        <button type="button" class="btn primary" data-u-act="hp-ila-cap" ${hp.busy ? "disabled" : ""}>${hp.busy === "ila_capture" ? "抓取中…" : "抓取波形"}</button>
+        <div class="u-field u-w-220">
+          <label class="u-label" for="u-ila-select">目标 ILA 核</label>
+          <select id="u-ila-select" class="u-select" aria-label="目标 ILA 核">${ilaOpts || '<option value="">(自动首个 ILA)</option>'}</select>
+        </div>
+        <div class="u-field u-w-220">
+          <label class="u-label" for="u-ila-probe">触发探针名（留空即立即抓）</label>
+          <input id="u-ila-probe" class="text-field mono" type="text" value="${escapeHtml(hp.trigProbe)}" placeholder="如 dbg_valid" />
+        </div>
+        <div class="u-field u-w-88">
+          <label class="u-label" for="u-ila-val">触发比较值 (Hex)</label>
+          <input id="u-ila-val" class="text-field mono" type="text" value="${escapeHtml(hp.trigValue)}" placeholder="1" />
+        </div>
+        <label class="u-check u-check-offset"><input id="u-ila-imm" type="checkbox" ${hp.immediate ? "checked" : ""} /><span>立即触发（不等待条件）</span></label>
+        <button type="button" class="btn primary u-check-offset" data-u-act="hp-ila-cap" ${hp.busy ? "disabled" : ""}>${hp.busy === "ila_capture" ? "抓取中…" : "抓取波形"}</button>
       </div>
       ${capHtml}
     </details>
@@ -7418,14 +7482,14 @@ function renderBoardPane() {
       </div>
       ${notesHtml}
       <div class="u-row">${deployBtns}</div>
-      ${isField && ui.bundle?.bundle_dir ? `<div class="u-row-tight"><span class="u-sub">远端已载入包直烧：</span><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>Program &amp; Run</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>Reload App</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>Program FPGA</button></div>` : ""}
+      ${isField && ui.bundle?.bundle_dir ? `<div class="u-row-tight"><span class="u-sub">远端已载入包直烧：</span><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>烧录并运行</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>仅重载程序</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>仅烧录 FPGA</button></div>` : ""}
       ${syncCard}
     </section>
 
     <section class="u-card">
       <div class="u-card-head">
         <div class="u-row-tight">
-          <span class="u-card-title">JTAG Console</span>
+          <span class="u-card-title">JTAG 虚拟串口终端</span>
           <span class="u-badge" data-tone="${ui.jtagTerm.connected ? "ok" : ""}">${ui.jtagTerm.connected ? `已连接 · socket ${escapeHtml(String(ui.jtagTerm.port ?? "—"))}` : "未连接"}</span>
         </div>
         <div class="u-row-tight">
@@ -7466,9 +7530,9 @@ function bindUnifiedEvents() {
       void loadUnifiedTargets({ silent: false }).then(() => loadVitisState({ silent: true }));
     } else if (act === "goto-board") setUnifiedMode("board");
     else if (act === "open-hw-probes") {
-      ui.activeTab = "sessions";
-      setUnifiedMode("vivado");
-      renderAll();
+      ui.hwProbesOpen = true;
+      renderBoardPane();
+      byId("u-hw-probes-det")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } else if (act === "vitis-build" || act === "vitis-clean") {
       void handleVitisBuildOrClean(
         act === "vitis-clean" ? "clean" : "build",
