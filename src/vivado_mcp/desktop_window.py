@@ -732,6 +732,43 @@ def run_desktop_window(
         window.events.closed += api._cleanup_icons
         window.events.closed += stop_watch.set
 
+        def _attach_native_drop() -> None:
+            try:
+                from webview.dom import DOMEventHandler
+
+                def _on_dragover(_ev: Any) -> None:
+                    return None
+
+                def _on_drop(ev: Any) -> None:
+                    try:
+                        dt = ev.get("dataTransfer") if isinstance(ev, dict) else None
+                        raw_files = dt.get("files") if isinstance(dt, dict) else None
+                        paths = [
+                            str(item["pywebviewFullPath"])
+                            for item in (raw_files or [])
+                            if isinstance(item, dict) and item.get("pywebviewFullPath")
+                        ]
+                        if paths:
+                            payload = json.dumps(paths, ensure_ascii=False)
+                            js_code = (
+                                "window.__otterOnNativeDrop && "
+                                f"window.__otterOnNativeDrop({payload})"
+                            )
+                            window.evaluate_js(js_code)
+                    except Exception:
+                        pass
+
+                window.dom.document.events.dragover += DOMEventHandler(
+                    _on_dragover, prevent_default=True, stop_propagation=False
+                )
+                window.dom.document.events.drop += DOMEventHandler(
+                    _on_drop, prevent_default=True, stop_propagation=False
+                )
+            except Exception:
+                pass
+
+        window.events.loaded += _attach_native_drop
+
         nav_file = state_dir / "pending_nav.txt"
 
         def _watch_pending_nav() -> None:

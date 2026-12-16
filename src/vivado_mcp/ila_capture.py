@@ -46,6 +46,22 @@ async def export_capture(
             time_interpretation="vcd_ticks_only", sample_period_seconds=None,
         )
         _save_new(directory / "manifest.json", record)
+        try:
+            from vivado_mcp.eda_leases import record_shared_capture
+            from vivado_mcp.shared_registry import detect_client_source
+
+            record_shared_capture(
+                client=detect_client_source(),
+                target=str(target),
+                ila_name=str(core),
+                file_path=str(directory / "capture.vcd"),
+                summary={
+                    "sample_count": fields[3],
+                    "trigger_position": fields[4],
+                },
+            )
+        except Exception:
+            pass
     except (Exception, asyncio.CancelledError) as exc:
         record.update(status="unknown", error=str(exc) or type(exc).__name__)
         _receipt(directory / "result.json", record)

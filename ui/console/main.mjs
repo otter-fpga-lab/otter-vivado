@@ -269,7 +269,23 @@ const ui = {
   browsingDir: false,
   notesExpanded: false,
   vitisDbgOpen: false,
-  hwProbesOpen: false,
+  hwProbesOpen: true,
+  guardianOpen: false,
+  guardianBusy: false,
+  pinnedBundles: [],
+  pinnedBundlesLoaded: false,
+  bundleDropActive: false,
+  deployMenuOpen: false,
+  connDetailsOpen: false,
+  boardTakeover: false,
+  lastDeployed: (() => {
+    try {
+      const raw = window.localStorage?.getItem("otter_last_deployed_v1");
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })(),
   lastPersistedEtag: "",
   persistTimer: null,
   vitisDbg: {
@@ -294,10 +310,22 @@ const ui = {
     ilas: [],
     selectedIla: "",
     trigProbe: "",
+    trigOp: "immediate",
     trigValue: "1",
+    trigPos: "",
     immediate: true,
     timeoutSec: "15",
+    hwManagerAlive: false,
+    vioAutoPoll: false,
     captureResult: null,
+    waveform: null,
+    waveFilter: "",
+    viewStart: 0,
+    viewEnd: 0,
+    cursorA: null,
+    cursorB: null,
+    hoverSample: null,
+    radixBySig: {},
     vioDrafts: {},
   },
   bundleSyncResult: null,
@@ -1616,22 +1644,87 @@ function renderSystemStatusBar(installsCount, sessionsCount) {
   }
 
   if (orphanBtn) {
-    const orphanCount = Number(sys?.orphan_count || 0);
+    const inv = getCombinedProcessInventory();
+    const orphanCount = inv.orphans.length;
     if (orphanCount > 0) {
       orphanBtn.hidden = false;
       orphanBtn.textContent = `${orphanCount} 残留`;
+      orphanBtn.title = `发现 ${orphanCount} 个疑似残留 Vivado/Vitis 进程（约 ${Math.round(inv.orphanRamMb)} MB），点击打开体检与一键清理`;
+    } else if (inv.managed.length + inv.gui.length > 0) {
+      orphanBtn.hidden = false;
+      orphanBtn.textContent = `${inv.managed.length + inv.gui.length} 活跃`;
+      orphanBtn.title = "点击打开全局 EDA 进程体检面板";
     } else {
       orphanBtn.hidden = true;
     }
   }
   renderOrphanAlertBar();
+  if (ui.guardianOpen) renderProcessGuardian();
+}
+
+function getCombinedProcessInventory() {
+  const byPid = new Map();
+  for (const p of ui.state?.system?.eda_processes || []) {
+    if (!p || !p.pid) continue;
+    const pid = Number(p.pid);
+    const tier =
+      p.tier ||
+      (p.is_orphan
+        ? "orphan"
+        : p.owner_client === "GUI" || p.owner_client === "Vivado GUI" || p.has_window
+          ? "gui"
+          : "managed");
+    byPid.set(pid, {
+      pid,
+      name: p.name || "vivado",
+      source: "vivado",
+      tier,
+      client: p.owner_client || (tier === "orphan" ? "无主残留" : "外部"),
+      label: p.associated_label || p.mode || "",
+      ramMb: Number(p.rss_mb) || 0,
+      killable: Boolean(p.killable !== false && tier === "orphan"),
+      exePath: p.exe_path || "",
+    });
+  }
+  for (const p of ui.vitisState?.system?.vitis_processes || []) {
+    if (!p || !p.pid) continue;
+    const pid = Number(p.pid);
+    const existing = byPid.get(pid);
+    const tier =
+      p.tier ||
+      (p.is_orphan
+        ? "orphan"
+        : p.client === "Vitis GUI" || p.has_window
+          ? "gui"
+          : "managed");
+    if (existing) {
+      if (existing.tier !== "managed" && tier === "managed") existing.tier = "managed";
+      if (!existing.killable && p.killable && tier === "orphan") existing.killable = true;
+      continue;
+    }
+    byPid.set(pid, {
+      pid,
+      name: p.name || "vitis",
+      source: "vitis",
+      tier,
+      client: p.client || (tier === "orphan" ? "无主残留" : "外部"),
+      label: p.workspace_hint || p.role || "",
+      ramMb: Number(p.ram_mb) || 0,
+      killable: Boolean(p.killable && tier === "orphan"),
+      exePath: p.exe_path || "",
+    });
+  }
+  const all = Array.from(byPid.values());
+  const orphans = all.filter((x) => x.tier === "orphan" && x.killable);
+  const managed = all.filter((x) => x.tier === "managed");
+  const gui = all.filter((x) => x.tier === "gui");
+  const orphanRamMb = orphans.reduce((a, b) => a + b.ramMb, 0);
+  return { all, orphans, managed, gui, orphanRamMb };
 }
 
 function getOrphanSummary() {
-  const procs = ui.state?.system?.eda_processes || [];
-  const orphans = procs.filter((p) => p && p.is_orphan && p.killable !== false);
-  const ramMb = orphans.reduce((acc, p) => acc + (Number(p.rss_mb) || 0), 0);
-  return { count: orphans.length, ramMb, orphans };
+  const inv = getCombinedProcessInventory();
+  return { count: inv.orphans.length, ramMb: inv.orphanRamMb, orphans: inv.orphans };
 }
 
 function renderOrphanAlertBar() {
@@ -6392,10 +6485,290 @@ async function handleCancelVitisJob(jobId) {
   }
 }
 
-async function handleInspectBundle(dirPath, { updateInput = true } = {}) {
+async function loadPinnedBundles({ silent = true, render = false } = {}) {
+  if (ui.transportMode !== "http") return;
+  try {
+    const res = await unifiedFetchJson("/api/unified/bundles");
+    ui.pinnedBundles = Array.isArray(res?.bundles) ? res.bundles : [];
+    ui.pinnedBundlesLoaded = true;
+    if (render) renderBoardPane();
+  } catch (err) {
+    if (!silent) showToast(`读取常用硬件包失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+async function pinBundleDir(dirPath) {
+  if (!dirPath || ui.transportMode !== "http") return;
+  try {
+    const res = await unifiedFetchJson("/api/unified/bundles", {
+      method: "POST",
+      body: JSON.stringify({ op: "pin", bundle_dir: dirPath }),
+    });
+    if (Array.isArray(res?.bundles)) ui.pinnedBundles = res.bundles;
+    ui.pinnedBundlesLoaded = true;
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function unpinBundleDir(dirPath) {
+  if (!dirPath || ui.transportMode !== "http") return;
+  try {
+    const res = await unifiedFetchJson("/api/unified/bundles", {
+      method: "POST",
+      body: JSON.stringify({ op: "unpin", bundle_dir: dirPath }),
+    });
+    if (Array.isArray(res?.bundles)) ui.pinnedBundles = res.bundles;
+    renderBoardPane();
+  } catch (err) {
+    showToast(`移除收藏失败: ${err?.message || String(err)}`, "error");
+  }
+}
+
+function bundleFingerprintMap(bundle) {
+  const arts = bundle?.artifacts || {};
+  const map = {};
+  for (const k of ["bitstream", "probes", "elf", "app_bin"]) {
+    const a = arts[k];
+    if (a && a.exists) map[k] = `${a.name || ""}|${a.size || 0}|${a.mtime || ""}`;
+  }
+  return map;
+}
+
+function recordBundleDeployed(bundle, deployMode) {
+  const dir = String(bundle?.bundle_dir || ui.bundleDirInput || "").trim();
+  if (!dir) return;
+  const key = dir.toLowerCase();
+  const prev = ui.lastDeployed[key] || {};
+  const cur = bundleFingerprintMap(bundle);
+  const next = { ...prev };
+  if (deployMode === "program_run" || deployMode === "program_fpga") {
+    if (cur.bitstream) next.bitstream = cur.bitstream;
+    if (cur.probes) next.probes = cur.probes;
+  }
+  if (deployMode === "program_run" || deployMode === "reload_app") {
+    if (cur.elf) next.elf = cur.elf;
+    if (cur.app_bin) next.app_bin = cur.app_bin;
+  }
+  ui.lastDeployed[key] = next;
+  try {
+    window.localStorage?.setItem("otter_last_deployed_v1", JSON.stringify(ui.lastDeployed));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function getArtifactChangedFlags(bundle) {
+  const dir = String(bundle?.bundle_dir || ui.bundleDirInput || "").trim().toLowerCase();
+  const prev = (dir && ui.lastDeployed[dir]) || {};
+  const cur = bundleFingerprintMap(bundle);
+  return {
+    cur,
+    bitChanged: Boolean(cur.bitstream && cur.bitstream !== prev.bitstream),
+    ltxChanged: Boolean(cur.probes && cur.probes !== prev.probes),
+    elfChanged: Boolean(cur.elf && cur.elf !== prev.elf),
+    binChanged: Boolean(cur.app_bin && cur.app_bin !== prev.app_bin),
+    everDeployed: Object.keys(prev).length > 0,
+  };
+}
+
+function computeSmartDeploy(bundle, isField) {
+  const arts = bundle?.artifacts || {};
+  const hasBit = Boolean(arts.bitstream?.exists);
+  const hasLtx = Boolean(arts.probes?.exists);
+  const hasSw = Boolean(arts.elf?.exists || arts.app_bin?.exists);
+  const prefix = isField ? "同步并" : "";
+  if (!bundle || (!hasBit && !hasSw)) {
+    return { mode: "program_run", label: `${prefix}烧录并运行`, hint: "载入含 .bit / .elf / .ltx 的硬件包后自动推荐", autoScan: false };
+  }
+  const ch = getArtifactChangedFlags(bundle);
+  const swChanged = ch.elfChanged || ch.binChanged;
+  if (hasSw && (!hasBit || (ch.everDeployed && !ch.bitChanged && swChanged))) {
+    return { mode: "reload_app", label: `${prefix}热更新程序 (仅 ELF)`, hint: "检测到 .bit 未变化，仅重载软件", autoScan: false };
+  }
+  if (hasBit && hasSw) {
+    return { mode: "program_run", label: `${prefix}烧录运行 (BIT + ELF)`, hint: ch.bitChanged ? "检测到 .bit 已更新" : "完整下载比特流与程序", autoScan: hasLtx };
+  }
+  if (hasBit && hasLtx) {
+    return { mode: "program_fpga", label: `${prefix}烧录并挂载探针 (BIT + LTX)`, hint: "下载完成后自动扫描 ILA/VIO", autoScan: true };
+  }
+  return { mode: "program_fpga", label: `${prefix}烧录 FPGA (.bit)`, hint: "仅下载比特流", autoScan: false };
+}
+
+function getActiveBoardHolders() {
+  const fromState = Array.isArray(ui.vitisState?.external_board_holders)
+    ? ui.vitisState.external_board_holders
+    : [];
+  if (fromState.length) return fromState;
+  const leases = Array.isArray(ui.vitisState?.board_leases) ? ui.vitisState.board_leases : [];
+  return leases.filter((ls) => ls && (ls.kind === "jtag" || ls.kind === "ila") && ls.client !== "Console");
+}
+
+function isBoardActionLocked() {
+  return getActiveBoardHolders().length > 0 && !ui.boardTakeover;
+}
+
+function openProcessGuardian() {
+  ui.guardianOpen = true;
+  if (ui.transportMode === "http" && !ui.vitisState) {
+    void loadVitisState({ silent: true, render: false }).then(() => renderProcessGuardian());
+  }
+  renderProcessGuardian();
+}
+
+function closeProcessGuardian() {
+  ui.guardianOpen = false;
+  const bg = byId("process-guardian-backdrop");
+  const dr = byId("process-guardian-drawer");
+  if (bg) bg.hidden = true;
+  if (dr) dr.hidden = true;
+}
+
+function renderProcessGuardian() {
+  const bg = byId("process-guardian-backdrop");
+  const dr = byId("process-guardian-drawer");
+  if (!bg || !dr) return;
+  if (!ui.guardianOpen) {
+    bg.hidden = true;
+    dr.hidden = true;
+    return;
+  }
+  bg.hidden = false;
+  dr.hidden = false;
+  const inv = getCombinedProcessInventory();
+  const renderRows = (items, allowKill) =>
+    items.length
+      ? items
+          .map(
+            (p) => `
+        <div class="pg-row">
+          <div class="pg-row-main">
+            <div><span class="mono"><strong>${escapeHtml(p.name)}</strong> · PID ${escapeHtml(String(p.pid))}</span> <span class="u-badge">${escapeHtml(p.source === "vivado" ? "Vivado" : "Vitis")}</span> <span class="u-badge">${escapeHtml(p.client)}</span></div>
+            <div class="pg-row-sub">${escapeHtml([p.label, p.exePath].filter(Boolean).join(" · ") || "—")}</div>
+          </div>
+          <div class="u-row-tight">
+            <span class="mono u-sub">${escapeHtml(p.ramMb >= 1 ? `${Math.round(p.ramMb)} MB` : "—")}</span>
+            ${allowKill ? `<button type="button" class="btn" data-pg-act="kill-one" data-src="${escapeHtml(p.source)}" data-pid="${escapeHtml(String(p.pid))}" ${ui.guardianBusy ? "disabled" : ""}>结束</button>` : `<span class="u-badge" data-tone="ok">受保护</span>`}
+          </div>
+        </div>`
+          )
+          .join("")
+      : `<div class="u-sub">当前无此类进程</div>`;
+
+  dr.innerHTML = `
+    <div class="pg-head">
+      <div>
+        <div class="pg-title">全局 EDA 进程体检与清理（Vivado + Vitis）</div>
+        <div class="u-sub">按安装路径严格校验并检测可见窗口，自动保护所有 AI 智能体与手动打开的 GUI</div>
+      </div>
+      <div class="u-row-tight">
+        <button type="button" class="btn" data-pg-act="refresh" ${ui.guardianBusy ? "disabled" : ""}>刷新</button>
+        <button type="button" class="btn" data-pg-act="close">关闭</button>
+      </div>
+    </div>
+    <div class="pg-body">
+      <div class="pg-tier">
+        <div class="pg-tier-head">
+          <span><span class="pg-dot" data-tier="orphan"></span>确认残留 / 孤儿进程（${inv.orphans.length} · 约 ${Math.round(inv.orphanRamMb)} MB）</span>
+          <button type="button" class="btn danger" data-pg-act="kill-all" ${ui.guardianBusy || !inv.orphans.length ? "disabled" : ""}>${ui.guardianBusy ? "清理中…" : "一键清空全部残留 + 释放锁"}</button>
+        </div>
+        ${renderRows(inv.orphans, true)}
+      </div>
+      <div class="pg-tier">
+        <div class="pg-tier-head">
+          <span><span class="pg-dot" data-tier="managed"></span>智能体受管活跃（${inv.managed.length}）</span>
+          <span class="u-sub">WorkBuddy / CodeBuddy / Cursor / Claude / Codex / DSH / Antigravity</span>
+        </div>
+        ${renderRows(inv.managed, false)}
+      </div>
+      <div class="pg-tier">
+        <div class="pg-tier-head">
+          <span><span class="pg-dot" data-tier="gui"></span>手动打开的 GUI 窗口（${inv.gui.length}）</span>
+          <span class="u-sub">检测到可见主窗口，默认保护</span>
+        </div>
+        ${renderRows(inv.gui, false)}
+      </div>
+    </div>
+  `;
+}
+
+async function handleUnifiedKillAllOrphans() {
+  ui.guardianBusy = true;
+  renderProcessGuardian();
+  try {
+    const res = await unifiedFetchJson("/api/unified/kill-all-orphans", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showToast(res?.message || "清理完成", "success");
+    await Promise.all([
+      refreshState({ silent: true }),
+      loadVitisState({ silent: true, render: false }),
+    ]);
+  } catch (err) {
+    showToast(`清理残留失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.guardianBusy = false;
+    renderProcessGuardian();
+    renderSystemStatusBar(0, 0);
+  }
+}
+
+async function handleGuardianKillSingle(source, pid) {
+  ui.guardianBusy = true;
+  renderProcessGuardian();
+  try {
+    if (source === "vitis") {
+      await callVitisAction("kill_process", { pid: Number(pid) });
+    } else {
+      await transportRunAction({ action: "kill_process", pid: Number(pid) });
+    }
+    showToast(`已结束进程 PID ${pid}`, "success");
+    await Promise.all([
+      refreshState({ silent: true }),
+      loadVitisState({ silent: true, render: false }),
+    ]);
+  } catch (err) {
+    showToast(`结束 PID ${pid} 失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.guardianBusy = false;
+    renderProcessGuardian();
+  }
+}
+
+async function handleNativeDropPaths(paths) {
+  if (!Array.isArray(paths) || !paths.length) return;
+  const first = String(paths[0] || "").trim();
+  if (!first) return;
+  if (ui.unifiedMode !== "board") setUnifiedMode("board");
+  try {
+    const res = await unifiedFetchJson("/api/unified/bundles", {
+      method: "POST",
+      body: JSON.stringify({ op: "resolve_drop", path: first }),
+    });
+    if (res?.kind === "waveform" && res.path) {
+      ui.hwProbesOpen = true;
+      await handleHwProbes("load_waveform", { waveform_path: res.path });
+      byId("u-hw-probes-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    if (res?.kind === "bundle_dir" && res.bundle_dir) {
+      if (Array.isArray(res.bundles)) ui.pinnedBundles = res.bundles;
+      ui.bundleDirInput = res.bundle_dir;
+      await handleInspectBundle(res.bundle_dir, { updateInput: true });
+    }
+  } catch (err) {
+    showToast(`拖入识别失败: ${err?.message || String(err)}`, "error");
+  }
+}
+window.__otterOnNativeDrop = (paths) => {
+  void handleNativeDropPaths(paths);
+};
+
+async function handleInspectBundle(dirPath, { updateInput = true, autoPin = true } = {}) {
   const targetDir = String(dirPath || ui.bundleDirInput || "").trim();
   if (!targetDir) {
-    showToast("请输入 board_bundle 目录路径", "error");
+    showToast("请输入硬件包目录路径", "error");
     return;
   }
   if (updateInput) {
@@ -6408,7 +6781,10 @@ async function handleInspectBundle(dirPath, { updateInput = true } = {}) {
     const res = await callVitisAction("inspect_bundle", { bundle_dir: targetDir });
     ui.bundle = res?.bundle || null;
     ui.bundleLoading = false;
-    showToast(`已载入部署包：${ui.bundle?.name || basename(targetDir)}`, "success");
+    if (autoPin && ui.bundle?.bundle_dir && getActiveUnifiedTarget().mode !== "field_edge") {
+      void pinBundleDir(ui.bundle.bundle_dir).then(() => renderBoardPane());
+    }
+    showToast(`已载入硬件包：${ui.bundle?.name || basename(targetDir)}`, "success");
   } catch (err) {
     ui.bundleLoading = false;
     ui.bundleError = err?.message || String(err);
@@ -6494,14 +6870,15 @@ async function handleRefreshSandboxBundles() {
   renderUnifiedActivePane();
 }
 
-async function handleLocalBundleDeploy(deployMode) {
+async function handleLocalBundleDeploy(deployMode, { autoScan = false } = {}) {
   const dirPath = String(ui.bundle?.bundle_dir || ui.bundleDirInput || "").trim();
   if (!dirPath) {
-    showToast("请先载入一个部署包目录", "error");
+    showToast("请先载入一个硬件包目录", "error");
     return;
   }
   ui.bundleBusy = deployMode;
   ui.bundleError = "";
+  ui.deployMenuOpen = false;
   renderUnifiedActivePane();
   try {
     const payload = {
@@ -6515,8 +6892,12 @@ async function handleLocalBundleDeploy(deployMode) {
     const res = await callVitisAction("bundle_deploy", payload);
     if (res?.bundle) ui.bundle = res.bundle;
     if (res?.state) ui.vitisState = res.state;
+    recordBundleDeployed(ui.bundle, deployMode);
     const steps = Array.isArray(res?.steps) ? res.steps.join(" → ") : deployMode;
     showToast(`部署完成：${steps}`, "success");
+    if (autoScan && ui.bundle?.artifacts?.probes?.exists) {
+      void handleHwProbes("scan");
+    }
   } catch (err) {
     ui.bundleError = err?.message || String(err);
     showToast(`部署失败: ${ui.bundleError}`, "error");
@@ -6526,15 +6907,16 @@ async function handleLocalBundleDeploy(deployMode) {
   }
 }
 
-async function handleFieldSyncBundle(deployMode = "") {
+async function handleFieldSyncBundle(deployMode = "", { autoScan = false } = {}) {
   const dirPath = String(ui.bundleDirInput || "").trim();
   if (!dirPath) {
-    showToast("请先填写主力机本机部署包目录路径（用于增量同步至边端）", "error");
+    showToast("请先填写主力机本机硬件包目录路径（用于增量同步至边端）", "error");
     return;
   }
   const active = getActiveUnifiedTarget();
   ui.bundleBusy = deployMode ? `sync_${deployMode}` : "sync_only";
   ui.bundleError = "";
+  ui.deployMenuOpen = false;
   renderUnifiedActivePane();
   try {
     const body = {
@@ -6554,11 +6936,15 @@ async function handleFieldSyncBundle(deployMode = "") {
     const dBundle = res?.deploy?.bundle || res?.sync?.bundle;
     if (dBundle) ui.bundle = dBundle;
     if (res?.deploy?.state) ui.vitisState = res.deploy.state;
+    if (deployMode) recordBundleDeployed(ui.bundle, deployMode);
     const s = res?.sync || {};
     const msg = deployMode
       ? `同步并部署完成（更新 ${(s.synced_files || []).length} / 跳过 ${(s.skipped_files || []).length}）`
       : `增量同步完成（更新 ${(s.synced_files || []).length} / 跳过 ${(s.skipped_files || []).length}）`;
     showToast(msg, "success");
+    if (autoScan && ui.bundle?.artifacts?.probes?.exists) {
+      void handleHwProbes("scan");
+    }
   } catch (err) {
     if (err?.data?.sync) ui.bundleSyncResult = err.data.sync;
     ui.bundleError = err?.message || String(err);
@@ -6714,14 +7100,23 @@ function setUnifiedMode(mode) {
   }
   if (next === "vivado") {
     stopJtagPoll();
+    stopVioAutoPoll();
     return;
   }
   const hasFreshCache = Boolean(ui.vitisState) && Date.now() - ui.vitisStateLoadedAt < 5000;
+  if (next === "board" && !ui.pinnedBundlesLoaded) {
+    void loadPinnedBundles({ silent: true, render: true });
+  }
   renderUnifiedActivePane();
   if (next === "board" && ui.jtagTerm.connected) {
     scheduleJtagPoll();
   } else {
     stopJtagPoll();
+  }
+  if (next === "board" && ui.hwProbes.vioAutoPoll) {
+    startVioAutoPoll();
+  } else {
+    stopVioAutoPoll();
   }
   if (hasFreshCache) {
     return;
@@ -6841,10 +7236,53 @@ async function handleJtagMemory(op) {
   }
 }
 
-async function handleHwProbes(op, extra = {}) {
-  ui.hwProbes.busy = op;
-  ui.hwProbes.error = "";
-  renderBoardPane();
+let _vioPollTimer = null;
+function stopVioAutoPoll() {
+  if (_vioPollTimer) {
+    clearInterval(_vioPollTimer);
+    _vioPollTimer = null;
+  }
+}
+function startVioAutoPoll() {
+  stopVioAutoPoll();
+  _vioPollTimer = setInterval(() => {
+    if (
+      ui.unifiedMode !== "board" ||
+      !ui.hwProbes.vioAutoPoll ||
+      ui.hwProbes.busy ||
+      isBoardActionLocked() ||
+      !ui.hwProbes.vios.length
+    ) {
+      return;
+    }
+    void handleHwProbes("vio_read", {}, { silent: true });
+  }, 1500);
+}
+
+function setWaveformData(wf) {
+  ui.hwProbes.waveform = wf || null;
+  if (wf && wf.total_samples > 0) {
+    const n = wf.total_samples;
+    if (wf.trigger_sample !== null && wf.trigger_sample !== undefined && n > 64) {
+      const half = Math.max(16, Math.min(64, Math.floor(n / 4)));
+      ui.hwProbes.viewStart = Math.max(0, wf.trigger_sample - half);
+      ui.hwProbes.viewEnd = Math.min(n - 1, ui.hwProbes.viewStart + half * 2);
+      ui.hwProbes.cursorA = wf.trigger_sample;
+    } else {
+      ui.hwProbes.viewStart = 0;
+      ui.hwProbes.viewEnd = Math.max(1, n - 1);
+      ui.hwProbes.cursorA = wf.trigger_sample ?? 0;
+    }
+    ui.hwProbes.cursorB = null;
+  }
+}
+
+async function handleHwProbes(op, extra = {}, { silent = false } = {}) {
+  if (!silent) {
+    ui.hwProbes.busy = op;
+    ui.hwProbes.error = "";
+    renderBoardPane();
+  }
   try {
     const payload = {
       op,
@@ -6856,9 +7294,21 @@ async function handleHwProbes(op, extra = {}) {
     if (ltxOv) payload.ltx_path = ltxOv;
     else if (ui.bundle?.bundle_dir) payload.bundle_dir = ui.bundle.bundle_dir;
     const res = await callVitisAction("hw_probes", payload);
-    if (op === "ila_capture") {
+    if (typeof res?.hw_manager_alive === "boolean") {
+      ui.hwProbes.hwManagerAlive = res.hw_manager_alive;
+    }
+    if (op === "close") {
+      ui.hwProbes.hwManagerAlive = false;
+      stopVioAutoPoll();
+      ui.hwProbes.vioAutoPoll = false;
+      if (!silent) showToast("已释放常驻 vivado_lab 会话", "info");
+    } else if (op === "ila_capture" || op === "load_waveform" || op === "latest_capture") {
       ui.hwProbes.captureResult = res;
-      showToast(`ILA 抓取完成（${res?.summary?.total_samples || 0} 采样点）`, "success");
+      if (res?.waveform) setWaveformData(res.waveform);
+      if (!silent) {
+        const who = res?.client && res.client !== "Console" ? `[${res.client}] ` : "";
+        showToast(`${who}已加载波形（${res?.summary?.total_samples || 0} 采样点）`, "success");
+      }
     } else {
       ui.hwProbes.devices = Array.isArray(res?.devices) ? res.devices : [];
       ui.hwProbes.vios = Array.isArray(res?.vios) ? res.vios : [];
@@ -6866,18 +7316,434 @@ async function handleHwProbes(op, extra = {}) {
       if (!ui.hwProbes.selectedIla && ui.hwProbes.ilas.length) {
         ui.hwProbes.selectedIla = ui.hwProbes.ilas[0].name || "";
       }
-      showToast(
-        op === "vio_write" ? "VIO 写入并回读完成" : `已扫描 ${ui.hwProbes.vios.length} 个 VIO / ${ui.hwProbes.ilas.length} 个 ILA`,
-        "success"
-      );
+      if (!silent) {
+        showToast(
+          op === "vio_write"
+            ? "VIO 已写入并回读"
+            : `已扫描 ${ui.hwProbes.vios.length} 个 VIO / ${ui.hwProbes.ilas.length} 个 ILA`,
+          "success"
+        );
+      }
     }
   } catch (err) {
     ui.hwProbes.error = err?.message || String(err);
-    showToast(`硬件探针操作失败: ${ui.hwProbes.error}`, "error");
+    if (!silent) showToast(`硬件探针操作失败: ${ui.hwProbes.error}`, "error");
   } finally {
-    ui.hwProbes.busy = "";
+    if (!silent) ui.hwProbes.busy = "";
     renderBoardPane();
   }
+}
+
+const RADIX_ORDER = ["HEX", "DEC", "SINT", "BIN", "ANA"];
+function parseWaveInt(rawVal, width) {
+  const s = String(rawVal || "").trim();
+  if (!s || /[xzXZ]/.test(s)) return null;
+  try {
+    if (width <= 1) return s === "1" ? 1n : 0n;
+    if (/^[01]+$/.test(s) && s.length > 4 && width === s.length) {
+      return BigInt(`0b${s}`);
+    }
+    return BigInt(`0x${s.replace(/^0x/i, "")}`);
+  } catch {
+    return null;
+  }
+}
+function formatWaveVal(rawVal, width, radix) {
+  const s = String(rawVal ?? "").trim();
+  if (!s) return "—";
+  if (/[xzXZ]/.test(s)) return s.toUpperCase();
+  if (radix === "BIN") {
+    const n = parseWaveInt(s, width);
+    return n !== null ? n.toString(2).padStart(Math.min(width, 16), "0") : s;
+  }
+  if (radix === "DEC" || radix === "ANA") {
+    const n = parseWaveInt(s, width);
+    return n !== null ? n.toString(10) : s;
+  }
+  if (radix === "SINT") {
+    const n = parseWaveInt(s, width);
+    if (n === null) return s;
+    const bw = BigInt(Math.max(1, Math.min(width, 64)));
+    const signBit = 1n << (bw - 1n);
+    const signed = n >= signBit ? n - (1n << bw) : n;
+    return signed.toString(10);
+  }
+  return width > 1 ? `0x${s.replace(/^0x/i, "").toUpperCase()}` : s;
+}
+function valueAtSample(changes, sampleIdx) {
+  if (!Array.isArray(changes) || !changes.length) return "";
+  let lo = 0;
+  let hi = changes.length - 1;
+  let ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (Number(changes[mid][0]) <= sampleIdx) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return String(changes[ans][1] ?? "");
+}
+
+function getFilteredWaveSignals() {
+  const wf = ui.hwProbes.waveform;
+  if (!wf || !Array.isArray(wf.signals)) return [];
+  const q = String(ui.hwProbes.waveFilter || "").trim().toLowerCase();
+  if (!q) return wf.signals;
+  return wf.signals.filter((s) => String(s.name || "").toLowerCase().includes(q));
+}
+
+function drawIlaCanvas() {
+  const canvas = byId("u-ila-canvas");
+  if (!canvas) return;
+  const wf = ui.hwProbes.waveform;
+  const sigs = getFilteredWaveSignals();
+  if (!wf || !sigs.length || !wf.total_samples) return;
+
+  const styles = getComputedStyle(document.documentElement);
+  const cv = (k, fb) => styles.getPropertyValue(k).trim() || fb;
+  const colBg = cv("--log", "#19191B");
+  const colLabelBg = cv("--sidebar", "#252527");
+  const colGrid = cv("--hairline", "rgba(255,255,255,0.08)");
+  const colText = cv("--label", "#EBEBF5");
+  const colMuted = cv("--label-3", "rgba(235,235,245,0.58)");
+  const colBit = cv("--green", "#30D158");
+  const colBus = cv("--rx", "#64D2FF");
+  const colTrig = cv("--red", "#FF453A");
+  const colCurA = cv("--accent", "#54A8FF");
+  const colCurB = cv("--tx", "#FF9F0A");
+
+  const LABEL_W = 220;
+  const RULER_H = 26;
+  const ROW_H = 38;
+  const width = Math.max(480, Math.floor(canvas.clientWidth || canvas.parentElement?.clientWidth || 720));
+  const height = RULER_H + sigs.length * ROW_H + 8;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+  }
+  canvas.style.height = `${height}px`;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const waveW = Math.max(120, width - LABEL_W);
+  const nTot = Math.max(1, wf.total_samples);
+  const vStart = Math.max(0, Math.min(nTot - 1, Number(ui.hwProbes.viewStart) || 0));
+  const vEnd = Math.max(vStart + 1, Math.min(nTot, Number(ui.hwProbes.viewEnd) || nTot - 1) + 0.0001);
+  const span = Math.max(1, vEnd - vStart);
+  const xOf = (idx) => LABEL_W + ((idx - vStart) / span) * waveW;
+
+  ctx.fillStyle = colBg;
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = colLabelBg;
+  ctx.fillRect(0, 0, LABEL_W, height);
+
+  // Ruler
+  ctx.strokeStyle = colGrid;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, RULER_H);
+  ctx.lineTo(width, RULER_H);
+  ctx.stroke();
+
+  const targetTicks = Math.max(4, Math.min(12, Math.floor(waveW / 75)));
+  const rawStep = span / targetTicks;
+  const pow = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStep))));
+  const step = [1, 2, 5, 10].map((m) => m * pow).find((s) => s >= rawStep) || Math.ceil(rawStep);
+  ctx.font = '10.5px "JetBrains Mono Variable", Consolas, monospace';
+  ctx.fillStyle = colMuted;
+  for (let t = Math.ceil(vStart / step) * step; t <= vEnd; t += step) {
+    const x = Math.round(xOf(t)) + 0.5;
+    if (x < LABEL_W || x > width) continue;
+    ctx.strokeStyle = colGrid;
+    ctx.beginPath();
+    ctx.moveTo(x, RULER_H - 6);
+    ctx.lineTo(x, height);
+    ctx.stroke();
+    ctx.fillText(String(t), x + 3, 17);
+  }
+  ctx.fillStyle = colMuted;
+  ctx.fillText("信号 / 游标值", 10, 17);
+
+  const curIdx = ui.hwProbes.hoverSample ?? ui.hwProbes.cursorA ?? wf.trigger_sample ?? 0;
+  canvas._radixHits = [];
+  canvas._waveMeta = { LABEL_W, waveW, vStart, span, nTot };
+
+  sigs.forEach((sig, rowIdx) => {
+    const yTop = RULER_H + rowIdx * ROW_H;
+    const yMid = yTop + ROW_H / 2;
+    const yHigh = yTop + 9;
+    const yLow = yTop + ROW_H - 9;
+    const radix = ui.hwProbes.radixBySig[sig.name] || (sig.is_bus ? sig.radix || "HEX" : "BIN");
+    const chs = Array.isArray(sig.changes) ? sig.changes : [];
+
+    // Row divider
+    ctx.strokeStyle = colGrid;
+    ctx.beginPath();
+    ctx.moveTo(0, yTop + ROW_H);
+    ctx.lineTo(width, yTop + ROW_H);
+    ctx.stroke();
+
+    // Label column
+    const shortName = String(sig.name || "").split("/").pop();
+    ctx.font = '11px "JetBrains Mono Variable", Consolas, monospace';
+    ctx.fillStyle = colText;
+    ctx.fillText(shortName.length > 22 ? `…${shortName.slice(-21)}` : shortName, 8, yTop + 15);
+    const valStr = formatWaveVal(valueAtSample(chs, curIdx), sig.width || 1, radix);
+    ctx.fillStyle = colMuted;
+    ctx.font = '10px "JetBrains Mono Variable", Consolas, monospace';
+    ctx.fillText(valStr.length > 22 ? `${valStr.slice(0, 21)}…` : valStr, 8, yTop + 30);
+
+    // Clickable radix pill
+    const pillW = 34;
+    const pillH = 16;
+    const pillX = LABEL_W - pillW - 6;
+    const pillY = yTop + 11;
+    ctx.fillStyle = "rgba(128,128,128,0.18)";
+    ctx.fillRect(pillX, pillY, pillW, pillH);
+    ctx.strokeStyle = colGrid;
+    ctx.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
+    ctx.fillStyle = sig.is_bus ? colBus : colMuted;
+    ctx.font = '9.5px "JetBrains Mono Variable", Consolas, monospace';
+    ctx.fillText(radix === "SINT" ? "INT" : radix, pillX + 5, pillY + 11);
+    canvas._radixHits.push({ x: pillX, y: pillY, w: pillW, h: pillH, name: sig.name, isBus: sig.is_bus });
+
+    // Clip to wave area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(LABEL_W, yTop, waveW, ROW_H);
+    ctx.clip();
+
+    if (radix === "ANA" && sig.is_bus) {
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (const [, rv] of chs) {
+        const bv = parseWaveInt(rv, sig.width || 1);
+        if (bv !== null) {
+          const fv = Number(bv);
+          if (fv < minV) minV = fv;
+          if (fv > maxV) maxV = fv;
+        }
+      }
+      const range = maxV > minV ? maxV - minV : 1;
+      ctx.strokeStyle = colBus;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < chs.length; i++) {
+        const t0 = Number(chs[i][0]);
+        const t1 = i + 1 < chs.length ? Number(chs[i + 1][0]) : nTot;
+        const bv = parseWaveInt(chs[i][1], sig.width || 1);
+        if (bv === null) continue;
+        const py = yLow - ((Number(bv) - minV) / range) * (yLow - yHigh);
+        const px0 = xOf(t0);
+        const px1 = xOf(t1);
+        if (!started) {
+          ctx.moveTo(px0, py);
+          started = true;
+        } else {
+          ctx.lineTo(px0, py);
+        }
+        ctx.lineTo(px1, py);
+      }
+      ctx.stroke();
+    } else if (!sig.is_bus) {
+      ctx.lineWidth = 1.7;
+      for (let i = 0; i < chs.length; i++) {
+        const t0 = Number(chs[i][0]);
+        const t1 = i + 1 < chs.length ? Number(chs[i + 1][0]) : nTot;
+        const v = String(chs[i][1] || "0").toUpperCase();
+        const px0 = xOf(t0);
+        const px1 = xOf(t1);
+        if (px1 < LABEL_W || px0 > width) continue;
+        const isXz = v !== "0" && v !== "1";
+        ctx.strokeStyle = isXz ? colTrig : colBit;
+        const py = v === "1" ? yHigh : isXz ? yMid : yLow;
+        if (i > 0) {
+          const prevV = String(chs[i - 1][1] || "0").toUpperCase();
+          const prevY = prevV === "1" ? yHigh : prevV !== "0" ? yMid : yLow;
+          ctx.beginPath();
+          ctx.moveTo(px0, prevY);
+          ctx.lineTo(px0, py);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.moveTo(Math.max(LABEL_W, px0), py);
+        ctx.lineTo(Math.min(width, px1), py);
+        ctx.stroke();
+      }
+    } else {
+      ctx.lineWidth = 1.25;
+      ctx.font = '10.5px "JetBrains Mono Variable", Consolas, monospace';
+      for (let i = 0; i < chs.length; i++) {
+        const t0 = Number(chs[i][0]);
+        const t1 = i + 1 < chs.length ? Number(chs[i + 1][0]) : nTot;
+        const px0 = xOf(t0);
+        const px1 = xOf(t1);
+        if (px1 < LABEL_W || px0 > width) continue;
+        const segW = px1 - px0;
+        const slant = Math.min(4, segW / 4);
+        ctx.strokeStyle = /[xzXZ]/.test(String(chs[i][1])) ? colTrig : colBus;
+        ctx.beginPath();
+        ctx.moveTo(px0, yMid);
+        ctx.lineTo(px0 + slant, yHigh);
+        ctx.lineTo(Math.max(px0 + slant, px1 - slant), yHigh);
+        ctx.lineTo(px1, yMid);
+        ctx.lineTo(Math.max(px0 + slant, px1 - slant), yLow);
+        ctx.lineTo(px0 + slant, yLow);
+        ctx.closePath();
+        ctx.stroke();
+        if (segW >= 34) {
+          const txt = formatWaveVal(chs[i][1], sig.width || 8, radix);
+          const clipped = txt.length * 6.5 > segW - 10 ? txt.slice(0, Math.max(1, Math.floor((segW - 12) / 6.5))) : txt;
+          ctx.fillStyle = colText;
+          ctx.fillText(clipped, Math.max(LABEL_W + 4, px0 + 6), yMid + 3.5);
+        }
+      }
+    }
+    ctx.restore();
+  });
+
+  // Trigger marker
+  if (wf.trigger_sample !== null && wf.trigger_sample !== undefined) {
+    const tx = Math.round(xOf(wf.trigger_sample)) + 0.5;
+    if (tx >= LABEL_W && tx <= width) {
+      ctx.save();
+      ctx.strokeStyle = colTrig;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(tx, RULER_H);
+      ctx.lineTo(tx, height);
+      ctx.stroke();
+      ctx.fillStyle = colTrig;
+      ctx.font = 'bold 10.5px sans-serif';
+      ctx.fillText("★T", tx + 2, 13);
+      ctx.restore();
+    }
+  }
+
+  // Cursors A & B & Hover
+  const drawCursor = (sample, color, tag) => {
+    if (sample === null || sample === undefined) return;
+    const cx = Math.round(xOf(sample)) + 0.5;
+    if (cx < LABEL_W || cx > width) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, RULER_H);
+    ctx.lineTo(cx, height);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fillRect(cx - 6, 2, 12, 12);
+    ctx.fillStyle = "#111";
+    ctx.font = 'bold 9px monospace';
+    ctx.fillText(tag, cx - 3, 11);
+  };
+  drawCursor(ui.hwProbes.cursorA, colCurA, "A");
+  drawCursor(ui.hwProbes.cursorB, colCurB, "B");
+  if (ui.hwProbes.hoverSample !== null && ui.hwProbes.hoverSample !== undefined) {
+    const hx = Math.round(xOf(ui.hwProbes.hoverSample)) + 0.5;
+    if (hx >= LABEL_W && hx <= width) {
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, RULER_H);
+      ctx.lineTo(hx, height);
+      ctx.stroke();
+    }
+  }
+}
+
+function bindIlaCanvasEvents() {
+  const canvas = byId("u-ila-canvas");
+  if (!canvas || canvas.__ilaBound) return;
+  canvas.__ilaBound = true;
+  let dragging = false;
+  let dragStartX = 0;
+  let dragMoved = false;
+  let origStart = 0;
+  let origEnd = 0;
+
+  canvas.addEventListener("wheel", (ev) => {
+    const meta = canvas._waveMeta;
+    if (!meta || ev.offsetX < meta.LABEL_W) return;
+    ev.preventDefault();
+    const frac = Math.max(0, Math.min(1, (ev.offsetX - meta.LABEL_W) / meta.waveW));
+    const anchor = meta.vStart + frac * meta.span;
+    const factor = ev.deltaY < 0 ? 0.72 : 1.38;
+    const nextSpan = Math.max(8, Math.min(meta.nTot, meta.span * factor));
+    ui.hwProbes.viewStart = Math.max(0, Math.min(meta.nTot - nextSpan, anchor - frac * nextSpan));
+    ui.hwProbes.viewEnd = Math.min(meta.nTot - 1, ui.hwProbes.viewStart + nextSpan);
+    drawIlaCanvas();
+  }, { passive: false });
+
+  canvas.addEventListener("pointerdown", (ev) => {
+    const meta = canvas._waveMeta;
+    if (!meta || ev.button !== 0) return;
+    dragging = true;
+    dragStartX = ev.offsetX;
+    dragMoved = false;
+    origStart = Number(ui.hwProbes.viewStart) || 0;
+    origEnd = Number(ui.hwProbes.viewEnd) || meta.nTot - 1;
+  });
+
+  canvas.addEventListener("pointermove", (ev) => {
+    const meta = canvas._waveMeta;
+    if (!meta) return;
+    if (dragging && ev.offsetX >= meta.LABEL_W) {
+      const dx = ev.offsetX - dragStartX;
+      if (Math.abs(dx) > 4) {
+        dragMoved = true;
+        const deltaS = (dx / meta.waveW) * (origEnd - origStart);
+        const span = Math.max(8, origEnd - origStart);
+        ui.hwProbes.viewStart = Math.max(0, Math.min(meta.nTot - span, origStart - deltaS));
+        ui.hwProbes.viewEnd = Math.min(meta.nTot - 1, ui.hwProbes.viewStart + span);
+        drawIlaCanvas();
+        return;
+      }
+    }
+    if (ev.offsetX >= meta.LABEL_W) {
+      const s = Math.max(0, Math.min(meta.nTot - 1, Math.round(meta.vStart + ((ev.offsetX - meta.LABEL_W) / meta.waveW) * meta.span)));
+      ui.hwProbes.hoverSample = s;
+      drawIlaCanvas();
+    }
+  });
+
+  const endDrag = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    const meta = canvas._waveMeta;
+    if (dragMoved || !meta) return;
+    const hit = (canvas._radixHits || []).find(
+      (h) => ev.offsetX >= h.x && ev.offsetX <= h.x + h.w && ev.offsetY >= h.y && ev.offsetY <= h.y + h.h
+    );
+    if (hit) {
+      const cur = ui.hwProbes.radixBySig[hit.name] || (hit.isBus ? "HEX" : "BIN");
+      const idx = RADIX_ORDER.indexOf(cur);
+      ui.hwProbes.radixBySig[hit.name] = RADIX_ORDER[(idx + 1) % RADIX_ORDER.length];
+      drawIlaCanvas();
+      return;
+    }
+    if (ev.offsetX >= meta.LABEL_W) {
+      const s = Math.max(0, Math.min(meta.nTot - 1, Math.round(meta.vStart + ((ev.offsetX - meta.LABEL_W) / meta.waveW) * meta.span)));
+      if (ev.shiftKey) ui.hwProbes.cursorB = s;
+      else ui.hwProbes.cursorA = s;
+      renderBoardPane();
+    }
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointerleave", () => {
+    dragging = false;
+    if (ui.hwProbes.hoverSample !== null) {
+      ui.hwProbes.hoverSample = null;
+      drawIlaCanvas();
+    }
+  });
 }
 
 function setPaneHtmlIfChanged(host, html) {
@@ -6888,8 +7754,8 @@ function setPaneHtmlIfChanged(host, html) {
   }
   const vDbgDet = host.querySelector("#u-vitis-dbg-det");
   if (vDbgDet) ui.vitisDbgOpen = Boolean(vDbgDet.open);
-  const hwDet = host.querySelector("#u-hw-probes-det");
-  if (hwDet) ui.hwProbesOpen = Boolean(hwDet.open);
+  const connDet = host.querySelector("#u-conn-det");
+  if (connDet) ui.connDetailsOpen = Boolean(connDet.open);
   const prevScroll = host.scrollTop;
   host.__lastHtml = html;
   host.innerHTML = html;
@@ -7113,6 +7979,32 @@ function renderBoardPane() {
   const isField = active.mode === "field_edge";
   const health = ui.unifiedTargets.active_health || {};
   const online = Boolean(health.online);
+  const holders = getActiveBoardHolders();
+  const hasHolders = holders.length > 0;
+  const locked = hasHolders && !ui.boardTakeover;
+  if (!hasHolders && ui.boardTakeover) ui.boardTakeover = false;
+
+  const lockBanner = hasHolders
+    ? `
+      <div class="u-lock-banner" data-takeover="${ui.boardTakeover ? "true" : "false"}">
+        <div class="u-lock-head">
+          <div>
+            <strong>${ui.boardTakeover ? "⚡ 已手动接管板卡" : `🔒 ${escapeHtml(holders[0].client)} 正在使用板卡`}</strong>
+            <span class="u-sub"> · ${escapeHtml(holders.map((h) => `${h.client}(${h.target}${h.label ? ` · ${h.label}` : ""})`).join(" / "))}${ui.boardTakeover ? " — 操作完毕请交还围观" : " — 当前为安全围观模式（写入已锁定防打架）"}</span>
+          </div>
+          <button type="button" class="btn${ui.boardTakeover ? "" : " primary"}" data-u-act="toggle-takeover">${ui.boardTakeover ? "交还围观" : "接管板卡"}</button>
+        </div>
+        ${
+          holders.flatMap((h) => h.recent_events || []).length
+            ? `<div class="u-lock-events">${holders
+                .flatMap((h) => (h.recent_events || []).map((e) => `<span class="u-lock-chip">${escapeHtml(h.client)}: ${escapeHtml(e.op || "")} ${escapeHtml(e.detail || "")}</span>`))
+                .slice(-6)
+                .join("")}</div>`
+            : ""
+        }
+      </div>
+    `
+    : "";
 
   const targetOptions = targets
     .map(
@@ -7151,6 +8043,13 @@ function renderBoardPane() {
     `
     : "";
 
+  const curDirKey = String(ui.bundle?.bundle_dir || ui.bundleDirInput || "").toLowerCase();
+  const pinnedPills = (ui.pinnedBundles || [])
+    .map((b) => {
+      const isAct = String(b.bundle_dir || "").toLowerCase() === curDirKey;
+      return `<span class="u-pin-chip" data-active="${isAct ? "true" : "false"}"><button type="button" class="u-pin-btn" data-u-act="pick-bundle" data-dir="${escapeHtml(b.bundle_dir)}" title="${escapeHtml(b.bundle_dir)}">${escapeHtml(b.label || basename(b.bundle_dir))}${b.exists === false ? " (缺失)" : ""}</button><button type="button" class="u-pin-x" data-u-act="unpin-bundle" data-dir="${escapeHtml(b.bundle_dir)}" title="移除收藏">×</button></span>`;
+    })
+    .join("");
   const sandboxPills = (ui.bundleList || [])
     .map(
       (b) =>
@@ -7159,76 +8058,53 @@ function renderBoardPane() {
     .join("");
 
   const arts = ui.bundle?.artifacts || {};
-  const artLabels = [
-    ["bitstream", "Bitstream (.bit)"],
-    ["probes", "Probes (.ltx)"],
-    ["elf", "Firmware (.elf)"],
-    ["app_bin", "Bare App (.bin)"],
-    ["qspi_image", "QSPI Image"],
+  const chFlags = ui.bundle ? getArtifactChangedFlags(ui.bundle) : null;
+  const artDefs = [
+    ["bitstream", "FPGA (.bit)", chFlags?.bitChanged],
+    ["probes", "探针 (.ltx)", chFlags?.ltxChanged],
+    ["elf", "程序 (.elf)", chFlags?.elfChanged],
+    ["app_bin", "裸程序 (.bin)", chFlags?.binChanged],
+    ["qspi_image", "QSPI 镜像", false],
   ];
-  const artRows = ui.bundle
-    ? artLabels
-        .map(([k, label]) => {
+  const artChips = ui.bundle
+    ? `<div class="u-art-grid">${artDefs
+        .map(([k, label, changed]) => {
           const item = arts[k];
-          if (!item) return "";
-          const exists = Boolean(item.exists);
-          return `
-            <tr>
-              <td>${escapeHtml(label)}</td>
-              <td class="mono-cell">${escapeHtml(item.relative_path || item.name || "—")}</td>
-              <td class="mono-cell">${exists ? escapeHtml(fmtBytes(item.size)) : "—"}</td>
-              <td class="mono-cell">${exists && item.mtime ? escapeHtml(fmtTime(item.mtime)) : "—"}</td>
-              <td><span class="u-badge" data-tone="${exists ? "ok" : "fail"}">${exists ? "就绪" : "缺失"}</span></td>
-            </tr>
-          `;
+          if (!item || !item.exists) return "";
+          const badge = changed
+            ? `<span class="u-badge" data-tone="warn">已更新</span>`
+            : chFlags?.everDeployed
+              ? `<span class="u-badge" data-tone="ok">未变更</span>`
+              : `<span class="u-badge">就绪</span>`;
+          return `<div class="u-art-chip"><div class="u-art-top"><span>${escapeHtml(label)}</span>${badge}</div><div class="u-art-name" title="${escapeHtml(item.relative_path || item.name || "")}">${escapeHtml(item.name || item.relative_path || "—")}</div><div class="u-sub mono">${escapeHtml(fmtBytes(item.size))}${item.mtime ? ` · ${escapeHtml(fmtTime(item.mtime))}` : ""}</div></div>`;
         })
         .filter(Boolean)
-        .join("") || `<tr><td colspan="5" class="u-sub">未在该目录自动发现 .bit/.ltx/.elf/.bin 产物</td></tr>`
-    : `<tr><td colspan="5" class="u-sub">尚未载入部署包；输入目录路径或点击上方沙箱包即可载入（无需强制 SHA-256 锁定，支持同名热替换）。</td></tr>`;
+        .join("") || `<div class="u-sub">未在该目录自动发现 .bit/.ltx/.elf/.bin 产物</div>`}</div>`
+    : `<div class="u-sub">拖入硬件包文件夹（或点击上方常用包 / 浏览添加），一个文件夹即代表一套板卡版本。</div>`;
 
-  const tgtInfo = ui.bundle?.target || {};
   const ts = ui.bundle?.test_status || null;
   const tsVerdict = String(ts?.verdict || "").toUpperCase();
-  const tsTone =
-    tsVerdict === "PASS" ? "ok" : tsVerdict === "PARTIAL" || tsVerdict === "WARN" ? "warn" : tsVerdict === "FAIL" ? "fail" : "";
-  const ignoredCount = Number(ui.bundle?.ignored_count || 0);
-  const ignoredTip = Array.isArray(ui.bundle?.ignored_files) && ui.bundle.ignored_files.length
-    ? `已忽略无关文件：${ui.bundle.ignored_files.join(", ")}`
-    : "目录内无关文件已自动忽略";
+  const tsTone = tsVerdict === "PASS" ? "ok" : tsVerdict === "PARTIAL" || tsVerdict === "WARN" ? "warn" : tsVerdict === "FAIL" ? "fail" : "";
+  const tgtInfo = ui.bundle?.target || {};
   const bundleMeta = ui.bundle
-    ? `
-      <div class="u-row-tight">
-        <span class="u-badge" data-tone="accent">${escapeHtml(ui.bundle.schema || "otter.board_bundle.v1")}</span>
+    ? `<div class="u-row-tight">
         ${ui.bundle.device ? `<span class="u-badge mono">${escapeHtml(ui.bundle.device)}</span>` : ""}
-        <span class="u-badge">SoC: ${escapeHtml(tgtInfo.soc_family || "microblaze")}</span>
         <span class="u-badge">目标核: ${escapeHtml(tgtInfo.processor_filter || "MicroBlaze*")}</span>
-        ${tgtInfo.app_load_addr ? `<span class="u-badge mono">加载地址: ${escapeHtml(tgtInfo.app_load_addr)}</span>` : ""}
-        <span class="u-badge" data-tone="${ui.bundle.console?.jtag_uart ? "ok" : ""}">JTAG UART: ${ui.bundle.console?.jtag_uart ? "支持" : "可选"}</span>
         ${ts?.verdict ? `<span class="u-badge" data-tone="${tsTone}" title="${escapeHtml(ts.summary || "")}">测试: ${escapeHtml(ts.verdict)}</span>` : ""}
-        ${ignoredCount > 0 ? `<span class="u-badge" title="${escapeHtml(ignoredTip)}">已忽略 ${ignoredCount} 个无关文件</span>` : ""}
-        ${ui.bundle.hash_errors?.length ? `<span class="u-badge" data-tone="fail">可选校验失败 ${ui.bundle.hash_errors.length} 项</span>` : ""}
-      </div>
-    `
+        ${Number(ui.bundle?.ignored_count || 0) > 0 ? `<span class="u-badge">已忽略 ${Number(ui.bundle.ignored_count)} 项</span>` : ""}
+      </div>`
     : "";
 
   const notesObj = ui.bundle?.notes || null;
   const notesParts = [];
   if (ts?.summary || ts?.tested_at || ts?.board) {
-    const metaBits = [ts.board, ts.tested_at, ts.summary].filter(Boolean).join(" · ");
-    notesParts.push(`<div class="u-muted">${escapeHtml(metaBits)}</div>`);
+    notesParts.push(`<div class="u-muted">${escapeHtml([ts.board, ts.tested_at, ts.summary].filter(Boolean).join(" · "))}</div>`);
   }
   if (notesObj?.text) {
-    notesParts.push(
-      `<pre class="u-notes-body">${escapeHtml(notesObj.text)}</pre>${notesObj.truncated ? `<div class="u-sub">说明文件超过 16 KiB，仅展示前部内容（${escapeHtml(notesObj.name || "README.md")}）。</div>` : ""}`
-    );
+    notesParts.push(`<pre class="u-notes-body">${escapeHtml(notesObj.text)}</pre>`);
   }
   const notesHtml = notesParts.length
-    ? `
-      <details class="u-notes-details"${ui.notesExpanded ? " open" : ""}>
-        <summary class="u-notes-summary">出包说明与测试记录${notesObj?.name ? ` · ${escapeHtml(notesObj.name)}` : ""}</summary>
-        ${notesParts.join("")}
-      </details>
-    `
+    ? `<details class="u-notes-details"${ui.notesExpanded ? " open" : ""}><summary class="u-notes-summary">出包说明与测试记录${notesObj?.name ? ` · ${escapeHtml(notesObj.name)}` : ""}</summary>${notesParts.join("")}</details>`
     : "";
 
   const cmds = Array.isArray(ui.bundle?.commands) ? ui.bundle.commands : [];
@@ -7241,54 +8117,148 @@ function renderBoardPane() {
         .join("")}</div>`
     : "";
 
+  const smart = computeSmartDeploy(ui.bundle, isField);
   const busy = Boolean(ui.bundleBusy);
-  const deployBtns = isField
-    ? `
-      <button type="button" class="btn primary" data-u-act="sync-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_program_run" ? "同步部署中…" : "同步并烧录运行"}</button>
-      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_reload_app" ? "同步热替换中…" : "同步并重载程序"}</button>
-      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>同步并烧录 FPGA</button>
-      <button type="button" class="btn" data-u-act="sync-deploy" data-mode="" ${busy ? "disabled" : ""}>${ui.bundleBusy === "sync_only" ? "同步中…" : "仅增量同步"}</button>
-      <button type="button" class="btn" data-u-act="open-hw-probes">硬件探针 (VIO/ILA)</button>
-    `
-    : `
-      <button type="button" class="btn primary" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>${ui.bundleBusy === "program_run" ? "烧录运行中…" : "烧录并运行"}</button>
-      <button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>仅烧录 FPGA (.bit)</button>
-      <button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>仅重载程序</button>
-      <button type="button" class="btn" data-u-act="open-hw-probes">硬件探针 (VIO/ILA)</button>
-    `;
+  const disDeploy = busy || locked;
+  const prefix = isField ? "sync-deploy" : "local-deploy";
+  const splitMenu = ui.deployMenuOpen
+    ? `<div class="u-split-menu">
+        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_run" data-autoscan="1" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}全量烧录并运行 (BIT + ELF)</button>
+        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_fpga" data-autoscan="1" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}烧录并挂载探针 (BIT + LTX)</button>
+        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_fpga" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}仅烧录 FPGA (.bit)</button>
+        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="reload_app" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}仅重载程序 (.elf/.bin)</button>
+        ${isField ? `<button type="button" class="u-split-item" data-u-act="sync-deploy" data-mode="" ${disDeploy ? "disabled" : ""}>仅增量同步到边端</button>` : ""}
+      </div>`
+    : "";
 
   const sr = ui.bundleSyncResult;
   const syncCard = sr
-    ? `
-      <div class="u-sync-summary">
-        <div><strong>最近增量同步：</strong>更新 ${(sr.synced_files || []).length} 个文件，跳过未变更 ${(sr.skipped_files || []).length} 个 · 原始 ${escapeHtml(fmtBytes(sr.raw_bytes || 0))} → 压缩 ${escapeHtml(fmtBytes(sr.compressed_bytes || 0))} · 耗时 ${escapeHtml(String(sr.elapsed_sec ?? 0))}s</div>
-        <div class="u-sub mono">远端沙箱：${escapeHtml(sr.remote_bundle_dir || "—")}</div>
-        ${sr.synced_files?.length ? `<div class="u-sub mono">已同步：${escapeHtml(sr.synced_files.join(", "))}</div>` : ""}
-      </div>
-    `
+    ? `<div class="u-sync-summary"><div><strong>最近增量同步：</strong>更新 ${(sr.synced_files || []).length} 个文件，跳过 ${(sr.skipped_files || []).length} 个 · ${escapeHtml(fmtBytes(sr.raw_bytes || 0))} → ${escapeHtml(fmtBytes(sr.compressed_bytes || 0))} · ${escapeHtml(String(sr.elapsed_sec ?? 0))}s</div></div>`
     : "";
 
   const startLocalBtn =
     !online && active.id === "local"
-      ? `<button type="button" class="btn primary" data-u-act="ensure-local">启动本机 Vitis 后端</button>`
+      ? `<button type="button" class="btn primary" data-u-act="ensure-local">启动本机后端</button>`
       : "";
 
+  // VIO & ILA Workbench Card (prominent!)
+  const hp = ui.hwProbes;
+  const latestCap = ui.vitisState?.latest_capture || null;
+  const hwAlive = Boolean(hp.hwManagerAlive || ui.vitisState?.hw_manager_alive);
+  const vioCards = hp.vios.length
+    ? `<div class="u-vio-grid">${hp.vios
+        .map((v) => {
+          const probes = Array.isArray(v.probes) ? v.probes : [];
+          return `<div class="u-vio-card"><div class="u-row-tight"><strong>${escapeHtml(v.name || "VIO")}</strong></div>${probes
+            .map((p) => {
+              const isOut = String(p.direction || "").toUpperCase() === "OUTPUT";
+              const w = Number(p.width ?? 1);
+              const dKey = `${v.name}::${p.name}`;
+              const rawVal = String(p.value ?? "0");
+              if (isOut && w === 1) {
+                const isOn = rawVal === "1" || rawVal.toLowerCase() === "1'b1" || rawVal.toLowerCase() === "0x1";
+                return `<div class="u-vio-row"><span class="u-vio-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name.split("/").pop())}</span><button type="button" class="u-toggle" data-on="${isOn ? "true" : "false"}" data-u-act="vio-toggle" data-vio="${escapeHtml(v.name)}" data-probe="${escapeHtml(p.name)}" data-next="${isOn ? "0" : "1"}" ${hp.busy || locked ? "disabled" : ""} aria-label="${escapeHtml(p.name)}"></button></div>`;
+              }
+              if (isOut) {
+                const draft = hp.vioDrafts[dKey] ?? rawVal;
+                return `<div class="u-vio-row"><span class="u-vio-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name.split("/").pop())} (${w}b)</span><div class="u-row-tight"><input class="text-field mono u-w-88" data-vio-key="${escapeHtml(dKey)}" data-vio="${escapeHtml(v.name)}" data-probe="${escapeHtml(p.name)}" type="text" value="${escapeHtml(String(draft))}" /><button type="button" class="btn" data-u-act="vio-write" data-vio="${escapeHtml(v.name)}" data-probe="${escapeHtml(p.name)}" data-key="${escapeHtml(dKey)}" ${hp.busy || locked ? "disabled" : ""}>写</button></div></div>`;
+              }
+              return `<div class="u-vio-row"><span class="u-vio-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name.split("/").pop())}</span><span class="u-badge mono">${escapeHtml(rawVal || "—")}</span></div>`;
+            })
+            .join("")}</div>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  const activeIlaObj = hp.ilas.find((il) => il.name === hp.selectedIla) || hp.ilas[0] || null;
+  const ilaOpts = hp.ilas
+    .map((il) => `<option value="${escapeHtml(il.name)}" ${il.name === (activeIlaObj?.name || "") ? "selected" : ""}>${escapeHtml(il.name)}${il.depth ? ` (${il.depth}点)` : ""}</option>`)
+    .join("");
+  const probeList = Array.isArray(activeIlaObj?.probes) ? activeIlaObj.probes : [];
+  const probeOpts = probeList
+    .map((p) => `<option value="${escapeHtml(p.name)}" ${p.name === hp.trigProbe ? "selected" : ""}>${escapeHtml(p.name.split("/").pop())} (${p.width || 1}b)</option>`)
+    .join("");
+  const wf = hp.waveform;
+  const curDelta =
+    hp.cursorA !== null && hp.cursorB !== null
+      ? `Δ = ${hp.cursorB - hp.cursorA >= 0 ? "+" : ""}${hp.cursorB - hp.cursorA} 拍`
+      : "Shift+点击设 B";
+  const ilaWaveArea = wf && wf.total_samples > 0
+    ? `
+      <div class="u-ila-toolbar">
+        <div class="u-row-tight">
+          <input id="u-wave-filter" class="text-field u-w-140" type="search" value="${escapeHtml(hp.waveFilter)}" placeholder="筛选信号名…" />
+          <button type="button" class="btn" data-u-act="wave-zoom" data-dir="in">放大 +</button>
+          <button type="button" class="btn" data-u-act="wave-zoom" data-dir="out">缩小 -</button>
+          <button type="button" class="btn" data-u-act="wave-fit">全部</button>
+          <button type="button" class="btn" data-u-act="wave-trig">跳到触发 ★</button>
+        </div>
+        <div class="u-ila-cursors">
+          <span>${escapeHtml(hp.captureResult?.ila_name || "")} · ${wf.total_samples} 点</span>
+          <span>A: ${hp.cursorA ?? "—"}</span>
+          <span>B: ${hp.cursorB ?? "—"}</span>
+          <span>${escapeHtml(curDelta)}</span>
+        </div>
+      </div>
+      <div class="u-ila-shell"><canvas id="u-ila-canvas" class="u-ila-canvas"></canvas></div>
+    `
+    : `<div class="u-ila-shell"><div class="u-ila-empty">点击「触发抓波」或直接将 .csv / .vcd 波形文件拖入窗口即可在 Canvas 中交互查看（滚轮缩放 · 拖拽平移 · A/B 双游标 · 点击进制 pill 切换 HEX/DEC/INT/BIN/模拟曲线）</div></div>`;
+
+  const hwProbesCard = `
+    <section id="u-hw-probes-card" class="u-card">
+      <div class="u-card-head">
+        <div class="u-row-tight">
+          <span class="u-card-title">ILA 波形与 VIO 看板</span>
+          <span class="u-badge" data-tone="${hwAlive ? "ok" : ""}">${hwAlive ? "vivado_lab 常驻就绪" : "按需常驻启动"}</span>
+          ${latestCap ? `<button type="button" class="u-pill u-agent-wave-pill" data-u-act="hp-latest-cap" title="${escapeHtml(latestCap.file_path || "")}">✨ 加载 ${escapeHtml(latestCap.client || "智能体")} 最新抓波</button>` : ""}
+        </div>
+        <div class="u-row-tight">
+          <button type="button" class="btn" data-u-act="hp-scan" ${hp.busy || locked ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
+          <button type="button" class="btn" data-u-act="hp-vio-read" ${hp.busy || locked ? "disabled" : ""}>刷新 VIO</button>
+          <label class="u-check"><input id="u-vio-auto" type="checkbox" ${hp.vioAutoPoll ? "checked" : ""} /><span>自动刷新</span></label>
+          ${hwAlive ? `<button type="button" class="btn" data-u-act="hp-close" ${hp.busy ? "disabled" : ""}>释放</button>` : ""}
+        </div>
+      </div>
+      ${hp.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(hp.error)}</div>` : ""}
+      ${vioCards}
+      <div class="u-row">
+        <div class="u-field u-w-180">
+          <label class="u-label" for="u-ila-select">ILA 核</label>
+          <select id="u-ila-select" class="u-select" aria-label="选择 ILA 核">${ilaOpts || '<option value="">(自动首个 ILA)</option>'}</select>
+        </div>
+        <div class="u-field u-w-180">
+          <label class="u-label" for="u-ila-probe-sel">触发探针</label>
+          ${probeOpts ? `<select id="u-ila-probe-sel" class="u-select" aria-label="选择触发探针"><option value="">(不指定 / 立即抓)</option>${probeOpts}</select>` : `<input id="u-ila-probe" class="text-field mono" type="text" value="${escapeHtml(hp.trigProbe)}" placeholder="先扫描或手填探针名" />`}
+        </div>
+        <div class="u-field u-w-140">
+          <label class="u-label" for="u-ila-op">触发条件</label>
+          <select id="u-ila-op" class="u-select" aria-label="触发条件">
+            <option value="immediate" ${hp.trigOp === "immediate" ? "selected" : ""}>立即触发</option>
+            <option value="rising" ${hp.trigOp === "rising" ? "selected" : ""}>上升沿 ↑</option>
+            <option value="falling" ${hp.trigOp === "falling" ? "selected" : ""}>下降沿 ↓</option>
+            <option value="both" ${hp.trigOp === "both" ? "selected" : ""}>任意边沿 ↕</option>
+            <option value="eq" ${hp.trigOp === "eq" ? "selected" : ""}>等于 ==</option>
+            <option value="neq" ${hp.trigOp === "neq" ? "selected" : ""}>不等于 !=</option>
+          </select>
+        </div>
+        ${hp.trigOp === "eq" || hp.trigOp === "neq" ? `<div class="u-field u-w-88"><label class="u-label" for="u-ila-val">比较值</label><input id="u-ila-val" class="text-field mono" type="text" value="${escapeHtml(hp.trigValue)}" placeholder="1" /></div>` : ""}
+        <button type="button" class="btn primary u-check-offset" data-u-act="hp-ila-cap" ${hp.busy || locked ? "disabled" : ""}>${hp.busy === "ila_capture" ? "抓取中…" : "触发抓波"}</button>
+      </div>
+      ${ilaWaveArea}
+    </section>
+  `;
+
+  // Collapsed Advanced Low-Level Diagnostics (hidden from daily surface)
   const vd = ui.vitisDbg;
   const targetPickRows = vd.targetsList.length
-    ? `<div class="u-sub">点击任意目标行即可填入上方「目标核」：</div><div class="u-table-wrap"><table class="u-table"><thead><tr><th>ID</th><th>目标名称</th><th>状态</th><th>类型</th></tr></thead><tbody>${vd.targetsList
+    ? `<div class="u-sub">点击任意目标行即可填入「目标核」：</div><div class="u-table-wrap"><table class="u-table"><thead><tr><th>ID</th><th>目标名称</th><th>状态</th><th>类型</th></tr></thead><tbody>${vd.targetsList
         .map((t) => {
           const tObj = typeof t === "object" && t ? t : null;
           const tName = tObj ? tObj.name || tObj.target || JSON.stringify(tObj) : String(t);
           const tFilter = tObj ? tObj.suggested_filter || tObj.base_name || tName : tName;
           const tId = tObj ? tObj.target_id ?? tObj.id ?? "—" : "—";
           const tState = tObj ? tObj.state || "—" : "—";
-          const tKind = tObj
-            ? tObj.is_processor
-              ? "处理器"
-              : tObj.is_init_target
-                ? "初始化核"
-                : "其他"
-            : "其他";
+          const tKind = tObj ? (tObj.is_processor ? "处理器" : tObj.is_init_target ? "初始化核" : "其他") : "其他";
           return `<tr class="u-target-pick" data-u-act="pick-jtag-target" data-filter="${escapeHtml(tFilter)}"><td class="mono-cell">${escapeHtml(String(tId))}</td><td class="mono-cell">${escapeHtml(tName)}</td><td>${escapeHtml(String(tState))}</td><td>${escapeHtml(tKind)}</td></tr>`;
         })
         .join("")}</tbody></table></div>`
@@ -7298,19 +8268,19 @@ function renderBoardPane() {
 
   const vitisDbgCard = `
     <details id="u-vitis-dbg-det" class="u-debug-details"${ui.vitisDbgOpen ? " open" : ""}>
-      <summary class="u-debug-summary">Vitis 调试（JTAG 链路 · CPU 控制 · 内存与寄存器读写）</summary>
+      <summary class="u-debug-summary">底层诊断工具（高级 · 手动排查 JTAG / CPU / 寄存器时展开）</summary>
       ${vd.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(vd.error)}</div>` : ""}
       <div class="u-row">
-        <button type="button" class="btn primary u-check-offset" data-u-act="jtag-probe" ${vd.busy ? "disabled" : ""} title="连接 hw_server 并列出 JTAG 链路上的所有处理器和器件">${vd.busy === "probe" ? "扫描中…" : "扫描 JTAG 链路"}</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-probe" ${vd.busy || locked ? "disabled" : ""}>${vd.busy === "probe" ? "扫描中…" : "扫描 JTAG 链路"}</button>
         <div class="u-field u-w-220">
-          <label class="u-label" for="u-dbg-filter">目标核（通配或点下方表）</label>
+          <label class="u-label" for="u-dbg-filter">目标核</label>
           <input id="u-dbg-filter" class="text-field mono" type="text" value="${escapeHtml(vd.processorFilter)}" placeholder="如 MicroBlaze*" />
         </div>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="stop" ${vd.busy ? "disabled" : ""} title="暂停当前目标处理器运行 (XSDB stop)">暂停核</button>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="resume" ${vd.busy ? "disabled" : ""} title="恢复当前目标处理器继续运行 (XSDB con)">继续运行</button>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="reset_proc" ${vd.busy ? "disabled" : ""} title="仅复位当前目标处理器核，不复位整板 (XSDB rst -processor)">复位核</button>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="state" ${vd.busy ? "disabled" : ""} title="查看目标核运行状态与当前 PC 指针 (XSDB state / rrd pc)">核状态 / PC</button>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="registers" ${vd.busy ? "disabled" : ""} title="读取当前目标核通用寄存器与控制寄存器 (XSDB rrd)">CPU 寄存器</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="stop" ${vd.busy || locked ? "disabled" : ""}>暂停核</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="resume" ${vd.busy || locked ? "disabled" : ""}>继续运行</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="reset_proc" ${vd.busy || locked ? "disabled" : ""}>复位核</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="state" ${vd.busy || locked ? "disabled" : ""}>核状态 / PC</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-ctrl" data-op="registers" ${vd.busy || locked ? "disabled" : ""}>CPU 寄存器</button>
       </div>
       ${targetPickRows}
       ${vd.ctrlOutput ? `<pre class="u-debug-out">${escapeHtml(vd.ctrlOutput)}</pre>` : ""}
@@ -7321,111 +8291,33 @@ function renderBoardPane() {
         </div>
         <div class="u-field u-w-88">
           <label class="u-label" for="u-mem-count">读取字数 (32位)</label>
-          <input id="u-mem-count" class="text-field mono" type="text" value="${escapeHtml(vd.memCount)}" placeholder="4" title="连续读取的 32-bit 字数（4 字 = 16 字节，最大 256）" />
+          <input id="u-mem-count" class="text-field mono" type="text" value="${escapeHtml(vd.memCount)}" placeholder="4" />
         </div>
         <div class="u-field u-w-120">
-          <label class="u-label" for="u-mem-val">写入值 (仅写入用)</label>
-          <input id="u-mem-val" class="text-field mono" type="text" value="${escapeHtml(vd.memValue)}" placeholder="如 0x00000001" />
+          <label class="u-label" for="u-mem-val">写入值</label>
+          <input id="u-mem-val" class="text-field mono" type="text" value="${escapeHtml(vd.memValue)}" placeholder="如 0x1" />
         </div>
-        <label class="u-check u-check-offset" title="通过 Zynq APU/PSU DAP 总线直接读内存，不暂停 CPU；MicroBlaze 软核通常不支持">
-          <input id="u-mem-ni" type="checkbox" ${vd.memNonIntrusive ? "checked" : ""} />
-          <span>不中断运行读取 (DAP)</span>
-        </label>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="read" ${vd.busy ? "disabled" : ""} title="按 32 位字读取内存/外设寄存器 (XSDB mrd)">读取内存</button>
-        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="write" ${vd.busy ? "disabled" : ""} title="写入单个 32 位字到起始地址 (XSDB mwr)">写入内存</button>
+        <label class="u-check u-check-offset"><input id="u-mem-ni" type="checkbox" ${vd.memNonIntrusive ? "checked" : ""} /><span>DAP 非侵入读</span></label>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="read" ${vd.busy || locked ? "disabled" : ""}>读取内存</button>
+        <button type="button" class="btn u-check-offset" data-u-act="jtag-mem" data-op="write" ${vd.busy || locked ? "disabled" : ""}>写入内存</button>
       </div>
-      <div class="u-sub">按 32 位字（4 字节/字）读写片上内存或 AXI 外设寄存器；例如起始地址填 0x40000000、字数填 4，即连续读取 16 字节。</div>
+      <div class="u-field">
+        <label class="u-label" for="u-ltx-override">手动覆盖 .ltx 探针路径（留空自动取当前硬件包）</label>
+        <input id="u-ltx-override" class="text-field mono" type="text" value="${escapeHtml(hp.ltxOverride)}" placeholder="可选覆盖 .ltx 绝对路径" />
+      </div>
       ${vd.memOutput ? `<pre class="u-debug-out">${escapeHtml(vd.memOutput)}</pre>` : ""}
     </details>
   `;
 
-  const hp = ui.hwProbes;
-  const vioRows = hp.vios.length
-    ? hp.vios
-        .map((v) => {
-          const probes = Array.isArray(v.probes) ? v.probes : [];
-          return `
-            <div class="u-ws-item">
-              <div class="u-row-tight"><strong>${escapeHtml(v.name || "VIO")}</strong></div>
-              <div class="u-table-wrap"><table class="u-table"><thead><tr><th>探针</th><th>方向</th><th>位宽</th><th>当前值 / 写入</th></tr></thead><tbody>
-              ${probes
-                .map((p) => {
-                  const isOut = String(p.direction || "").toUpperCase() === "OUTPUT";
-                  const dKey = `${v.name}::${p.name}`;
-                  const draft = hp.vioDrafts[dKey] ?? p.value ?? "0";
-                  return `<tr><td class="mono-cell">${escapeHtml(p.name)}</td><td>${escapeHtml(p.direction)}</td><td>${escapeHtml(String(p.width ?? 1))}</td><td>${
-                    isOut
-                      ? `<div class="u-row-tight"><input class="text-field mono u-w-120" data-vio-key="${escapeHtml(dKey)}" type="text" value="${escapeHtml(String(draft))}" /><button type="button" class="btn" data-u-act="vio-write" data-vio="${escapeHtml(v.name)}" data-probe="${escapeHtml(p.name)}" data-key="${escapeHtml(dKey)}" ${hp.busy ? "disabled" : ""}>写入</button></div>`
-                      : `<span class="mono">${escapeHtml(String(p.value ?? "—"))}</span>`
-                  }</td></tr>`;
-                })
-                .join("")}
-              </tbody></table></div>
-            </div>`;
-        })
-        .join("")
-    : "";
-
-  const ilaOpts = hp.ilas
-    .map((il) => `<option value="${escapeHtml(il.name)}" ${il.name === hp.selectedIla ? "selected" : ""}>${escapeHtml(il.name)}</option>`)
-    .join("");
-  const cap = hp.captureResult;
-  const capHtml = cap?.summary
-    ? `
-      <div class="u-muted">已抓取 <strong>${escapeHtml(cap.ila_name || "")}</strong> · 共 ${escapeHtml(String(cap.summary.total_samples ?? 0))} 点 · 触发点 ${escapeHtml(String(cap.summary.trigger_sample ?? "—"))} · 边端 CSV：<span class="mono">${escapeHtml(cap.csv_path || "")}</span></div>
-      <div class="u-table-wrap"><table class="u-table"><thead><tr><th>采样点</th>${(cap.summary.columns || []).slice(0, 8).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead><tbody>
-        ${(cap.summary.rows || [])
-          .slice(0, 32)
-          .map(
-            (r) =>
-              `<tr class="${r.trigger ? "u-trig-row" : ""}"><td class="mono-cell">${escapeHtml(String(r.sample))}${r.trigger ? " ★" : ""}</td>${(cap.summary.columns || []).slice(0, 8).map((c) => `<td class="mono-cell">${escapeHtml(String(r.values?.[c] ?? ""))}</td>`).join("")}</tr>`
-          )
-          .join("")}
-      </tbody></table></div>`
-    : "";
-
-  const hwProbesCard = `
-    <details id="u-hw-probes-det" class="u-debug-details"${ui.hwProbesOpen ? " open" : ""}>
-      <summary class="u-debug-summary">Vivado 硬件探针（VIO / ILA · 边端本地 vivado_lab）</summary>
-      ${hp.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(hp.error)}</div>` : ""}
-      <div class="u-row">
-        <div class="u-field u-grow">
-          <label class="u-label" for="u-ltx-override">探针文件 .ltx（留空自动取当前部署包）</label>
-          <input id="u-ltx-override" class="text-field mono" type="text" value="${escapeHtml(hp.ltxOverride)}" placeholder="可选覆盖 .ltx 绝对路径" />
-        </div>
-        <button type="button" class="btn primary u-check-offset" data-u-act="hp-scan" ${hp.busy ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
-        <button type="button" class="btn u-check-offset" data-u-act="hp-vio-read" ${hp.busy ? "disabled" : ""}>刷新 VIO</button>
-      </div>
-      ${hp.devices.length ? `<div class="u-sub">器件：${escapeHtml(hp.devices.join(", "))}</div>` : ""}
-      ${vioRows}
-      <div class="u-row">
-        <div class="u-field u-w-220">
-          <label class="u-label" for="u-ila-select">目标 ILA 核</label>
-          <select id="u-ila-select" class="u-select" aria-label="目标 ILA 核">${ilaOpts || '<option value="">(自动首个 ILA)</option>'}</select>
-        </div>
-        <div class="u-field u-w-220">
-          <label class="u-label" for="u-ila-probe">触发探针名（留空即立即抓）</label>
-          <input id="u-ila-probe" class="text-field mono" type="text" value="${escapeHtml(hp.trigProbe)}" placeholder="如 dbg_valid" />
-        </div>
-        <div class="u-field u-w-88">
-          <label class="u-label" for="u-ila-val">触发比较值 (Hex)</label>
-          <input id="u-ila-val" class="text-field mono" type="text" value="${escapeHtml(hp.trigValue)}" placeholder="1" />
-        </div>
-        <label class="u-check u-check-offset"><input id="u-ila-imm" type="checkbox" ${hp.immediate ? "checked" : ""} /><span>立即触发（不等待条件）</span></label>
-        <button type="button" class="btn primary u-check-offset" data-u-act="hp-ila-cap" ${hp.busy ? "disabled" : ""}>${hp.busy === "ila_capture" ? "抓取中…" : "抓取波形"}</button>
-      </div>
-      ${capHtml}
-    </details>
-  `;
-
   const boardHtml = `
+    ${lockBanner}
     <section class="u-card">
       <div class="u-card-head">
-        <span class="u-card-title">部署目标与 hw_server</span>
+        <span class="u-card-title">目标与硬件包</span>
         <div class="u-row-tight">
           <span class="u-dot" data-online="${online ? "true" : "false"}"></span>
           <span class="u-badge" data-tone="${online ? "ok" : "fail"}">${online ? "在线" : "离线"}</span>
-          ${health.field_mode ? '<span class="u-badge" data-tone="accent">Vivado Lab / Field Agent</span>' : ""}
+          ${health.field_mode ? '<span class="u-badge" data-tone="accent">边端</span>' : ""}
           ${startLocalBtn}
           <button type="button" class="btn" data-u-act="refresh-targets">探测</button>
         </div>
@@ -7438,51 +8330,40 @@ function renderBoardPane() {
       </div>
       ${addFormHtml}
 
-      <div class="u-row">
-        <div class="u-field u-w-150">
-          <label class="u-label" for="u-hw-host">hw_server 地址</label>
-          <input id="u-hw-host" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwHost)}" />
+      <details id="u-conn-det" class="u-conn-details"${ui.connDetailsOpen ? " open" : ""}>
+        <summary class="u-conn-summary">连接参数：${escapeHtml(ui.boardHwHost)}:${escapeHtml(ui.boardHwPort)} · ${escapeHtml(ui.boardSessionId)}${ui.boardAutoResume ? " · 下载后自动运行" : ""}</summary>
+        <div class="u-row u-conn-body">
+          <div class="u-field u-w-150"><label class="u-label" for="u-hw-host">hw_server 地址</label><input id="u-hw-host" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwHost)}" /></div>
+          <div class="u-field u-w-88"><label class="u-label" for="u-hw-port">端口</label><input id="u-hw-port" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwPort)}" /></div>
+          <div class="u-field u-w-150"><label class="u-label" for="u-hw-sid">Session ID</label><input id="u-hw-sid" class="text-field mono" type="text" value="${escapeHtml(ui.boardSessionId)}" /></div>
+          <label class="u-check u-check-offset"><input id="u-auto-resume" type="checkbox" ${ui.boardAutoResume ? "checked" : ""} /><span>下载后自动运行</span></label>
         </div>
-        <div class="u-field u-w-88">
-          <label class="u-label" for="u-hw-port">端口</label>
-          <input id="u-hw-port" class="text-field mono" type="text" value="${escapeHtml(ui.boardHwPort)}" />
-        </div>
-        <div class="u-field u-w-150">
-          <label class="u-label" for="u-hw-sid">Session ID</label>
-          <input id="u-hw-sid" class="text-field mono" type="text" value="${escapeHtml(ui.boardSessionId)}" />
-        </div>
-        <label class="u-check u-check-offset">
-          <input id="u-auto-resume" type="checkbox" ${ui.boardAutoResume ? "checked" : ""} />
-          <span>下载后自动运行</span>
-        </label>
-      </div>
-    </section>
+      </details>
 
-    <section class="u-card">
-      <div class="u-card-head">
-        <span class="u-card-title">部署包（otter.board_bundle.v1 · 单目录热替换）</span>
-        <button type="button" class="btn" data-u-act="refresh-bundles">刷新沙箱包</button>
+      <div id="u-drop-zone" class="u-drop-zone" data-active="${ui.bundleDropActive ? "true" : "false"}">
+        将硬件包文件夹、<code>.bit</code> / <code>.elf</code> / <code>.ltx</code> 或 <code>.csv</code> / <code>.vcd</code> 波形拖到此处
       </div>
-      <div class="u-field">
-        <label class="u-label" for="u-bundle-dir">${isField ? "本机部署包目录（增量同步至边端）" : "部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}</label>
-        <div class="u-row">
-          <input id="u-bundle-dir" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.bundleDirInput)}" placeholder="${isField ? "主力机本地源目录，如 E:\\proj\\board_bundle（不随远端沙箱包覆盖）" : "输入部署包目录（含 .bit / .ltx / .elf 或 APP.bin，manifest 可选）"}" />
-          <button type="button" class="btn" data-u-act="browse-bundle-dir" ${ui.browsingDir ? "disabled" : ""}>${ui.browsingDir ? "打开中…" : "浏览…"}</button>
-          <button type="button" class="btn primary" data-u-act="inspect-bundle" ${ui.bundleLoading ? "disabled" : ""}>${ui.bundleLoading ? "载入中…" : isField ? "载入远端路径" : "载入目录"}</button>
-        </div>
+
+      <div class="u-row">
+        <input id="u-bundle-dir" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.bundleDirInput)}" placeholder="输入或拖入硬件包目录（一个文件夹一套 .bit/.ltx/.elf）" />
+        <button type="button" class="btn" data-u-act="browse-bundle-dir" ${ui.browsingDir ? "disabled" : ""}>${ui.browsingDir ? "打开中…" : "+ 浏览添加"}</button>
+        <button type="button" class="btn" data-u-act="inspect-bundle" ${ui.bundleLoading ? "disabled" : ""}>${ui.bundleLoading ? "载入中…" : "载入"}</button>
+        ${isField ? `<button type="button" class="btn" data-u-act="refresh-bundles">沙箱</button>` : ""}
       </div>
-      ${sandboxPills ? `<div class="u-pill-list">${sandboxPills}</div>` : ui.bundleSandboxRoot ? `<div class="u-sub mono">沙箱目录：${escapeHtml(ui.bundleSandboxRoot)}（暂无已同步包）</div>` : ""}
+      ${pinnedPills ? `<div class="u-pill-list">${pinnedPills}</div>` : ""}
+      ${sandboxPills ? `<div class="u-pill-list"><span class="u-sub">远端沙箱：</span>${sandboxPills}</div>` : ""}
       ${ui.bundleError ? `<div class="u-banner" data-tone="fail">${escapeHtml(ui.bundleError)}</div>` : ""}
       ${bundleMeta}
-      <div class="u-table-wrap">
-        <table class="u-table">
-          <thead><tr><th>类型</th><th>包内路径</th><th>大小</th><th>修改时间</th><th>状态</th></tr></thead>
-          <tbody>${artRows}</tbody>
-        </table>
-      </div>
+      ${artChips}
       ${notesHtml}
-      <div class="u-row">${deployBtns}</div>
-      ${isField && ui.bundle?.bundle_dir ? `<div class="u-row-tight"><span class="u-sub">远端已载入包直烧：</span><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_run" ${busy ? "disabled" : ""}>烧录并运行</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="reload_app" ${busy ? "disabled" : ""}>仅重载程序</button><button type="button" class="btn" data-u-act="local-deploy" data-mode="program_fpga" ${busy ? "disabled" : ""}>仅烧录 FPGA</button></div>` : ""}
+      <div class="u-row">
+        <div class="u-split-wrap">
+          <button type="button" class="btn primary u-split-main" data-u-act="${prefix}" data-mode="${escapeHtml(smart.mode)}" data-autoscan="${smart.autoScan ? "1" : "0"}" ${disDeploy ? "disabled" : ""} title="${escapeHtml(locked ? "智能体正在使用板卡，请先点击顶部「接管板卡」" : smart.hint)}">${busy ? "执行中…" : escapeHtml(smart.label)}</button>
+          <button type="button" class="btn primary u-split-caret" data-u-act="toggle-deploy-menu" ${disDeploy ? "disabled" : ""} aria-label="更多下载组合">▾</button>
+          ${splitMenu}
+        </div>
+        <span class="u-sub">${escapeHtml(smart.hint)}</span>
+      </div>
       ${syncCard}
     </section>
 
@@ -7493,24 +8374,26 @@ function renderBoardPane() {
           <span class="u-badge" data-tone="${ui.jtagTerm.connected ? "ok" : ""}">${ui.jtagTerm.connected ? `已连接 · socket ${escapeHtml(String(ui.jtagTerm.port ?? "—"))}` : "未连接"}</span>
         </div>
         <div class="u-row-tight">
-          ${ui.jtagTerm.connected ? `<button type="button" class="btn" data-u-act="jtag-close">断开</button>` : `<button type="button" class="btn primary" data-u-act="jtag-open" ${ui.jtagTerm.busy ? "disabled" : ""}>连接终端</button>`}
+          ${ui.jtagTerm.connected ? `<button type="button" class="btn" data-u-act="jtag-close">断开</button>` : `<button type="button" class="btn primary" data-u-act="jtag-open" ${ui.jtagTerm.busy || locked ? "disabled" : ""}>连接终端</button>`}
           <button type="button" class="btn" data-u-act="jtag-clear">清空</button>
           <button type="button" class="btn" data-u-act="jtag-export">导出日志</button>
         </div>
       </div>
       ${ui.jtagTerm.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(ui.jtagTerm.error)}</div>` : ""}
       ${quickCmdBar}
-      <pre id="jtag-term-out" class="u-term"></pre>
+      <pre id="jtag-term-out" class="u-term u-term-lg"></pre>
       <div class="u-term-input-row">
         <input id="jtag-term-input" class="text-field mono u-grow" type="text" value="${escapeHtml(ui.jtagTerm.draft)}" placeholder="输入命令后按 Enter 发送至 JTAG UART / MDM 终端…" />
         <button type="button" class="btn primary" data-u-act="jtag-send">发送</button>
       </div>
     </section>
-    ${vitisDbgCard}
     ${hwProbesCard}
+    ${vitisDbgCard}
   `;
   setPaneHtmlIfChanged(host, boardHtml);
   updateJtagTermDom();
+  bindIlaCanvasEvents();
+  drawIlaCanvas();
 }
 
 function bindUnifiedEvents() {
@@ -7529,10 +8412,16 @@ function bindUnifiedEvents() {
     else if (act === "refresh-targets") {
       void loadUnifiedTargets({ silent: false }).then(() => loadVitisState({ silent: true }));
     } else if (act === "goto-board") setUnifiedMode("board");
-    else if (act === "open-hw-probes") {
-      ui.hwProbesOpen = true;
+    else if (act === "toggle-takeover") {
+      ui.boardTakeover = !ui.boardTakeover;
       renderBoardPane();
-      byId("u-hw-probes-det")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } else if (act === "toggle-deploy-menu") {
+      ui.deployMenuOpen = !ui.deployMenuOpen;
+      renderBoardPane();
+    } else if (act === "unpin-bundle") {
+      void unpinBundleDir(el.dataset.dir || "");
+    } else if (act === "open-hw-probes") {
+      byId("u-hw-probes-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } else if (act === "vitis-build" || act === "vitis-clean") {
       void handleVitisBuildOrClean(
         act === "vitis-clean" ? "clean" : "build",
@@ -7555,8 +8444,8 @@ function bindUnifiedEvents() {
     else if (act === "inspect-bundle") void handleInspectBundle(byId("u-bundle-dir")?.value || ui.bundleDirInput, { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
     else if (act === "pick-bundle") void handleInspectBundle(el.dataset.dir || "", { updateInput: getActiveUnifiedTarget().mode !== "field_edge" });
     else if (act === "refresh-bundles") void handleRefreshSandboxBundles();
-    else if (act === "local-deploy") void handleLocalBundleDeploy(el.dataset.mode || "program_run");
-    else if (act === "sync-deploy") void handleFieldSyncBundle(el.dataset.mode || "");
+    else if (act === "local-deploy") void handleLocalBundleDeploy(el.dataset.mode || "program_run", { autoScan: el.dataset.autoscan === "1" });
+    else if (act === "sync-deploy") void handleFieldSyncBundle(el.dataset.mode || "", { autoScan: el.dataset.autoscan === "1" });
     else if (act === "jtag-open") void handleJtagOpen();
     else if (act === "jtag-close") void handleJtagClose();
     else if (act === "jtag-send") void handleJtagSend();
@@ -7569,7 +8458,15 @@ function bindUnifiedEvents() {
     else if (act === "jtag-mem") void handleJtagMemory(el.dataset.op || "read");
     else if (act === "hp-scan") void handleHwProbes("scan");
     else if (act === "hp-vio-read") void handleHwProbes("vio_read");
-    else if (act === "vio-write") {
+    else if (act === "hp-close") void handleHwProbes("close");
+    else if (act === "hp-latest-cap") void handleHwProbes("latest_capture");
+    else if (act === "vio-toggle") {
+      void handleHwProbes("vio_write", {
+        vio_name: el.dataset.vio || "",
+        probe_name: el.dataset.probe || "",
+        value: el.dataset.next || "0",
+      });
+    } else if (act === "vio-write") {
       const k = el.dataset.key || "";
       const v = ui.hwProbes.vioDrafts[k] ?? "0";
       void handleHwProbes("vio_write", {
@@ -7578,13 +8475,38 @@ function bindUnifiedEvents() {
         value: String(v),
       });
     } else if (act === "hp-ila-cap") {
+      const isImm = ui.hwProbes.trigOp === "immediate" || !ui.hwProbes.trigProbe;
       void handleHwProbes("ila_capture", {
         ila_name: ui.hwProbes.selectedIla || "",
         probe_name: ui.hwProbes.trigProbe || "",
         value: ui.hwProbes.trigValue || "",
-        immediate: Boolean(ui.hwProbes.immediate),
+        trigger_op: ui.hwProbes.trigOp || "immediate",
+        immediate: isImm,
         timeout_sec: Math.max(3, Math.min(Number(ui.hwProbes.timeoutSec || 15) || 15, 30)),
       });
+    } else if (act === "wave-zoom" && ui.hwProbes.waveform) {
+      const n = ui.hwProbes.waveform.total_samples;
+      const vs = Number(ui.hwProbes.viewStart) || 0;
+      const ve = Number(ui.hwProbes.viewEnd) || n - 1;
+      const center = (vs + ve) / 2;
+      const factor = el.dataset.dir === "in" ? 0.65 : 1.5;
+      const nextSpan = Math.max(8, Math.min(n, (ve - vs) * factor));
+      ui.hwProbes.viewStart = Math.max(0, Math.min(n - nextSpan, center - nextSpan / 2));
+      ui.hwProbes.viewEnd = Math.min(n - 1, ui.hwProbes.viewStart + nextSpan);
+      drawIlaCanvas();
+    } else if (act === "wave-fit" && ui.hwProbes.waveform) {
+      ui.hwProbes.viewStart = 0;
+      ui.hwProbes.viewEnd = Math.max(1, ui.hwProbes.waveform.total_samples - 1);
+      drawIlaCanvas();
+    } else if (act === "wave-trig" && ui.hwProbes.waveform) {
+      const wf = ui.hwProbes.waveform;
+      const n = wf.total_samples;
+      const t = wf.trigger_sample ?? Math.floor(n / 2);
+      const half = Math.max(16, Math.min(64, Math.floor((ui.hwProbes.viewEnd - ui.hwProbes.viewStart) / 2) || 40));
+      ui.hwProbes.viewStart = Math.max(0, t - half);
+      ui.hwProbes.viewEnd = Math.min(n - 1, ui.hwProbes.viewStart + half * 2);
+      ui.hwProbes.cursorA = t;
+      renderBoardPane();
     }
     else if (act === "jtag-clear") {
       ui.jtagTerm.text = "";
@@ -7595,13 +8517,44 @@ function bindUnifiedEvents() {
   byId("vitis-workspace-pane")?.addEventListener("click", handlePaneClick);
   const boardPane = byId("board-workspace-pane");
   boardPane?.addEventListener("click", handlePaneClick);
+  boardPane?.addEventListener("dragover", (ev) => {
+    if (ev.target?.closest("#u-drop-zone") || ev.target?.closest("#u-hw-probes-card")) {
+      ev.preventDefault();
+      const dz = byId("u-drop-zone");
+      if (dz) dz.dataset.active = "true";
+    }
+  });
+  boardPane?.addEventListener("dragleave", () => {
+    const dz = byId("u-drop-zone");
+    if (dz) dz.dataset.active = "false";
+  });
+  boardPane?.addEventListener("drop", (ev) => {
+    const dz = byId("u-drop-zone");
+    if (dz) dz.dataset.active = "false";
+    const files = Array.from(ev.dataTransfer?.files || []);
+    if (files.length && files[0].path) {
+      ev.preventDefault();
+      void handleNativeDropPaths([files[0].path]);
+    }
+  });
   boardPane?.addEventListener("change", (ev) => {
     const id = ev.target?.id;
     if (id === "u-target-select") void handleSelectUnifiedTarget(ev.target.value);
     else if (id === "u-auto-resume") ui.boardAutoResume = Boolean(ev.target.checked);
     else if (id === "u-mem-ni") ui.vitisDbg.memNonIntrusive = Boolean(ev.target.checked);
-    else if (id === "u-ila-select") ui.hwProbes.selectedIla = ev.target.value;
-    else if (id === "u-ila-imm") ui.hwProbes.immediate = Boolean(ev.target.checked);
+    else if (id === "u-ila-select") {
+      ui.hwProbes.selectedIla = ev.target.value;
+      renderBoardPane();
+    } else if (id === "u-ila-probe-sel") ui.hwProbes.trigProbe = ev.target.value;
+    else if (id === "u-ila-op") {
+      ui.hwProbes.trigOp = ev.target.value;
+      ui.hwProbes.immediate = ev.target.value === "immediate";
+      renderBoardPane();
+    } else if (id === "u-vio-auto") {
+      ui.hwProbes.vioAutoPoll = Boolean(ev.target.checked);
+      if (ui.hwProbes.vioAutoPoll) startVioAutoPoll();
+      else stopVioAutoPoll();
+    }
   });
   boardPane?.addEventListener("input", (ev) => {
     const id = ev.target?.id;
@@ -7625,6 +8578,10 @@ function bindUnifiedEvents() {
     else if (id === "u-ltx-override") ui.hwProbes.ltxOverride = ev.target.value;
     else if (id === "u-ila-probe") ui.hwProbes.trigProbe = ev.target.value;
     else if (id === "u-ila-val") ui.hwProbes.trigValue = ev.target.value;
+    else if (id === "u-wave-filter") {
+      ui.hwProbes.waveFilter = ev.target.value;
+      drawIlaCanvas();
+    }
   });
   boardPane?.addEventListener("keydown", (ev) => {
     if (ev.key !== "Enter") return;
@@ -7635,7 +8592,29 @@ function bindUnifiedEvents() {
     } else if (id === "jtag-term-input") {
       ev.preventDefault();
       void handleJtagSend();
+    } else if (ev.target?.dataset?.vioKey) {
+      ev.preventDefault();
+      void handleHwProbes("vio_write", {
+        vio_name: ev.target.dataset.vio || "",
+        probe_name: ev.target.dataset.probe || "",
+        value: String(ev.target.value || "0"),
+      });
     }
+  });
+
+  byId("process-guardian-backdrop")?.addEventListener("click", closeProcessGuardian);
+  byId("process-guardian-drawer")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-pg-act]");
+    if (!btn) return;
+    const act = btn.dataset.pgAct;
+    if (act === "close") closeProcessGuardian();
+    else if (act === "refresh") {
+      void Promise.all([
+        refreshState({ silent: true }),
+        loadVitisState({ silent: true, render: false }),
+      ]).then(() => renderProcessGuardian());
+    } else if (act === "kill-all") void handleUnifiedKillAllOrphans();
+    else if (act === "kill-one") void handleGuardianKillSingle(btn.dataset.src || "vivado", btn.dataset.pid || 0);
   });
 }
 
@@ -7670,8 +8649,7 @@ function bindEvents() {
   byId("btn-sb-vitis")?.addEventListener("click", () => setUnifiedMode("vitis"));
   bindUnifiedEvents();
   byId("btn-sb-orphans")?.addEventListener("click", () => {
-    ui.activeTab = "sessions";
-    renderAll();
+    openProcessGuardian();
   });
   byId("btn-auto-notify")?.addEventListener("click", toggleAutoNotify);
   byId("btn-auto-refresh").addEventListener("click", () => {

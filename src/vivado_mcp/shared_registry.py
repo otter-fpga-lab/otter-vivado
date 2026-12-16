@@ -157,7 +157,7 @@ def _ancestor_process_names(max_depth: int = 16) -> list[str]:
 
 
 @functools.lru_cache(maxsize=1)
-def detect_client_source() -> str:
+def _detect_client_source_auto() -> str:
     """识别当前 MCP 进程宿主客户端来源（每进程缓存一次）。"""
     env_upper = {k.upper(): v for k, v in os.environ.items() if v}
     keys = list(env_upper.keys())
@@ -206,6 +206,8 @@ def detect_client_source() -> str:
         for k in ("CURSOR_TRACE_ID", "CURSOR_AGENT", "CURSOR_EXTENSION_HOST_ROLE")
     ):
         return "Cursor"
+    if any(k.startswith("DSH_") for k in keys):
+        return "DSH"
     if any(
         k in env_upper
         for k in (
@@ -232,6 +234,8 @@ def detect_client_source() -> str:
             return "Claude"
         if stem == "cursor" or stem.startswith("cursor-"):
             return "Cursor"
+        if stem == "dsh" or stem.startswith("dsh-"):
+            return "DSH"
         if (
             stem == "antigravity"
             or stem == "agy"
@@ -258,6 +262,17 @@ def detect_client_source() -> str:
             return "VS Code"
 
     return "CLI"
+
+
+def detect_client_source() -> str:
+    """识别当前 MCP 进程宿主客户端来源（支持 OTTER_CLIENT 显式覆盖）。"""
+    env_override = os.environ.get("OTTER_CLIENT", "").strip()
+    if env_override:
+        return env_override[:40]
+    return _detect_client_source_auto()
+
+
+detect_client_source.cache_clear = _detect_client_source_auto.cache_clear  # type: ignore[attr-defined]
 
 
 def _safe_sid(session_id: str) -> str:

@@ -1020,7 +1020,16 @@ async def test_console_action_kill_process_cleanup_and_remote_report_guard(monke
         state_res = await mcp.call_tool("vivado_console_state", {}, context=ctx)
         assert not state_res.is_error
         sc = state_res.structured_content
-        assert sc["client"] in {"Codex", "Antigravity", "Claude", "Cursor", "CLI"}
+        assert sc["client"] in {
+            "Codex",
+            "Antigravity",
+            "Claude",
+            "Cursor",
+            "WorkBuddy",
+            "CodeBuddy",
+            "DSH",
+            "CLI",
+        }
         assert "system" in sc and sc["system"]["ram_total_gb"] > 0
         assert len(sc["remote_runs"]) == 2
         assert sc["local_web"]["preferred_port"] > 0

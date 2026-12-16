@@ -533,3 +533,135 @@ def test_com_folder_dialog_creates_and_releases_cleanly(tmp_path: Path):
     finally:
         if uninit:
             ole32.CoUninitialize()
+
+
+def test_eda_leases_and_shared_capture_in_vivado(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+
+    from vivado_mcp import eda_leases
+
+    monkeypatch.setenv(eda_leases.ENV_LEASES_DIR, str(tmp_path / "eda"))
+    my_pid = os.getpid()
+    eda_leases.upsert_lease(
+        lease_id="ila-test",
+        kind="ila",
+        target="127.0.0.1:3121",
+        client="DSH",
+        owner_pid=my_pid,
+        worker_pids=[my_pid],
+        label="u_ila_0",
+        event={"op": "export", "detail": "capture.vcd"},
+    )
+    active = eda_leases.list_active_leases()
+    assert len(active) == 1 and active[0]["client"] == "DSH"
+    vcd = tmp_path / "capture.vcd"
+    vcd.write_text("$enddefinitions $end\n", encoding="utf-8")
+    eda_leases.record_shared_capture(
+        client="Codex",
+        target="127.0.0.1:3121",
+        ila_name="u_ila_0",
+        file_path=str(vcd),
+    )
+    latest = eda_leases.read_latest_capture()
+    assert latest is not None and latest["client"] == "Codex"
+    eda_leases.release_lease("ila-test")
+    assert eda_leases.list_active_leases() == []
+
+
+def test_system_telemetry_dsh_vendor_path_and_hw_server_protection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vivado_mcp import system_telemetry as st
+
+    assert st.infer_client_from_ancestors(
+        100, {100: 50, 50: 1}, {100: "vivado.exe", 50: "dsh.exe", 1: "explorer.exe"}
+    ) == ("DSH", 50)
+    assert st._is_vendor_vivado_exe_path(r"C:\Xilinx\Vivado\2024.2\bin\clangd.exe")
+    assert st._is_vendor_vivado_exe_path(r"D:\AMD\Vivado_Lab\2024.2\tps\win64\java.exe")
+    assert not st._is_vendor_vivado_exe_path(
+        r"E:\User_Library\Otter\otter-vivado\.venv\Scripts\pythonw.exe"
+    )
+    assert not st._is_vendor_vivado_exe_path(r"C:\Program Files\nodejs\node.exe")
+
+    fake_raw = [
+        {
+            "pid": 3001,
+            "parent_pid": 1,
+            "name": "vivado_lab.exe",
+            "rss_mb": 900.0,
+            "uptime_sec": 10.0,
+            "command_hint": "vivado_lab.exe -mode tcl",
+            "killable": True,
+        },
+        {
+            "pid": 3002,
+            "parent_pid": 1,
+            "name": "hw_server.exe",
+            "rss_mb": 45.0,
+            "uptime_sec": 100.0,
+            "command_hint": "hw_server.exe",
+            "killable": True,
+        },
+    ]
+    monkeypatch.setattr(st, "_raw_eda_process_list", lambda: ({3001: 1, 3002: 1}, fake_raw))
+    monkeypatch.setattr(st, "_pids_with_visible_windows", lambda: set())
+    scanned = st.scan_eda_processes({})
+    by_pid = {p["pid"]: p for p in scanned}
+    assert by_pid[3001]["tier"] == "orphan"
+    assert by_pid[3002]["tier"] == "managed"
+    assert by_pid[3002]["is_orphan"] is False
+    assert by_pid[3002]["killable"] is False
+
+
+def test_pinned_bundles_and_drop_resolver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    store = tmp_path / "pinned_bundles.json"
+    monkeypatch.setattr(unified_bridge, "default_pinned_bundles_path", lambda: store)
+
+    bdir = tmp_path / "hw_pkg_a"
+    bdir.mkdir()
+    bit = bdir / "top.bit"
+    bit.write_bytes(b"BIT")
+    vcd = tmp_path / "wave.vcd"
+    vcd.write_text("$enddefinitions $end\n", encoding="utf-8")
+
+    pinned = unified_bridge.pin_bundle_dir(str(bdir))
+    assert len(pinned) == 1 and pinned[0]["label"] == "hw_pkg_a"
+    assert pinned[0]["exists"] is True
+
+    drop_dir = unified_bridge.resolve_dropped_path(str(bdir))
+    assert drop_dir["kind"] == "bundle_dir" and drop_dir["bundle_dir"] == str(bdir.resolve())
+
+    drop_bit = unified_bridge.resolve_dropped_path(str(bit))
+    assert drop_bit["kind"] == "bundle_dir" and drop_bit["bundle_dir"] == str(bdir.resolve())
+
+    drop_vcd = unified_bridge.resolve_dropped_path(str(vcd))
+    assert drop_vcd["kind"] == "waveform" and drop_vcd["path"] == str(vcd.resolve())
+
+    unpinned = unified_bridge.unpin_bundle_dir(str(bdir))
+    assert unpinned == []
+
+
+def test_rebuilt_console_html_contains_all_four_pillars():
+    import re
+
+    html_path = (
+        Path(__file__).resolve().parents[1] / "src" / "vivado_mcp" / "web" / "console.html"
+    )
+    html = html_path.read_text(encoding="utf-8")
+    size_bytes = len(html.encode("utf-8"))
+    assert size_bytes < 500 * 1024
+    assert not re.search(r"\sstyle\s*=", html, flags=re.IGNORECASE)
+    for token in (
+        "process-guardian-drawer",
+        "u-lock-banner",
+        "u-drop-zone",
+        "u-split-caret",
+        "u-ila-canvas",
+        "u-toggle",
+        "底层诊断工具（高级",
+        "接管板卡",
+        "一键清空全部残留 + 释放锁",
+    ):
+        assert token in html, f"missing expected UI marker: {token}"

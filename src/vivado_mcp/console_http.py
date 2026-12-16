@@ -31,8 +31,12 @@ from vivado_mcp.unified_bridge import (
     ensure_local_vitis_console,
     get_target,
     list_deployment_targets,
+    list_pinned_bundles,
+    pin_bundle_dir,
     proxy_vitis_request,
+    resolve_dropped_path,
     set_active_target,
+    unpin_bundle_dir,
     upsert_deployment_target,
 )
 
@@ -798,6 +802,9 @@ class ConsoleHttpServer:
                             },
                         )
                         return
+                    if req_path == "/api/unified/bundles":
+                        self._json(200, {"bundles": list_pinned_bundles()})
+                        return
                     if req_path == "/api/unified/targets":
                         listing = list_deployment_targets()
                         active_t = get_target(listing["active_id"])
@@ -994,6 +1001,107 @@ class ConsoleHttpServer:
                             self._json(409, {"error": str(exc)})
                         except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
                             self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/bundles":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            body = json.loads(self.rfile.read(length).decode("utf-8"))
+                            op = str(body.get("op") or "").strip().lower()
+                            if op == "pin":
+                                bundles = pin_bundle_dir(
+                                    str(body.get("bundle_dir") or ""),
+                                    label=str(body.get("label") or ""),
+                                )
+                                self._json(200, {"ok": True, "bundles": bundles})
+                            elif op == "unpin":
+                                bundles = unpin_bundle_dir(str(body.get("bundle_dir") or ""))
+                                self._json(200, {"ok": True, "bundles": bundles})
+                            elif op == "resolve_drop":
+                                resolved = resolve_dropped_path(str(body.get("path") or ""))
+                                if resolved.get("kind") == "bundle_dir":
+                                    bundles = pin_bundle_dir(resolved["bundle_dir"])
+                                    resolved["bundles"] = bundles
+                                self._json(200, {"ok": True, **resolved})
+                            else:
+                                raise ValueError(f"不支持的 op：{op!r}")
+                        except (
+                            ValueError,
+                            FileNotFoundError,
+                            UnicodeError,
+                            json.JSONDecodeError,
+                        ) as exc:
+                            self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/kill-all-orphans":
+                        try:
+                            _, viv_res = parent._run_coro(
+                                lambda: execute_console_action(
+                                    app_ctx, action="kill_all_orphans"
+                                ),
+                                timeout=45.0,
+                            )
+                            viv_killed = int(
+                                len(viv_res.get("killed") or [])
+                                if isinstance(viv_res, dict)
+                                else 0
+                            )
+                            reclaimed = float(
+                                viv_res.get("reclaimed_mb") or 0.0
+                                if isinstance(viv_res, dict)
+                                else 0.0
+                            )
+                            vit_killed = 0
+                            locks_cleaned = 0
+                            try:
+                                local_tgt = get_target("local")
+                                raw_v = json.dumps(
+                                    {"action": "kill_all_orphans", "payload": {}}
+                                ).encode("utf-8")
+                                st_v, out_v, _ = proxy_vitis_request(
+                                    local_tgt, "POST", "/api/action", body=raw_v, timeout=30.0
+                                )
+                                if st_v == 200:
+                                    parsed_v = json.loads(out_v.decode("utf-8"))
+                                    if isinstance(parsed_v, dict):
+                                        vit_killed = int(parsed_v.get("killed_count") or 0)
+                                        locks_cleaned = int(parsed_v.get("locks_cleaned") or 0)
+                                        reclaimed += float(parsed_v.get("reclaimed_mb") or 0.0)
+                            except Exception:
+                                pass
+                            total_k = viv_killed + vit_killed
+                            if total_k == 0 and locks_cleaned == 0:
+                                msg = "当前没有需要清理的残留 EDA 进程"
+                            else:
+                                parts = []
+                                if total_k:
+                                    parts.append(
+                                        f"已清理 {total_k} 个残留进程"
+                                        f"（Vivado {viv_killed} / Vitis {vit_killed}，"
+                                        f"释放约 {reclaimed:.0f} MB）"
+                                    )
+                                if locks_cleaned:
+                                    parts.append(f"释放 {locks_cleaned} 个失效锁")
+                                msg = " · ".join(parts)
+                            self._json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "vivado_killed": viv_killed,
+                                    "vitis_killed": vit_killed,
+                                    "locks_cleaned": locks_cleaned,
+                                    "reclaimed_mb": round(reclaimed, 1),
+                                    "message": msg,
+                                },
+                            )
+                        except Exception as exc:
+                            self._json(500, {"error": str(exc)})
                         return
                     if req_path == "/api/unified/targets":
                         lengths = self.headers.get_all("Content-Length", [])

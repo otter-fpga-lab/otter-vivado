@@ -21,12 +21,70 @@ from typing import Any
 ALLOWED_KILL_PROCESSES: frozenset[str] = frozenset(
     {
         "vivado.exe",
+        "vivado_lab.exe",
+        "rdi_vivado.exe",
+        "vcse_server.exe",
+        "srcscanner.exe",
+        "xsimk.exe",
+        "docnav.exe",
         "hw_server.exe",
         "cs_server.exe",
         "xsim.exe",
         "xelab.exe",
         "xvlog.exe",
         "xvhdl.exe",
+    }
+)
+_PATH_VERIFIED_AUX_NAMES: frozenset[str] = frozenset(
+    {"java.exe", "javaw.exe", "clangd.exe", "node.exe"}
+)
+_HARD_EXCLUDED_PATH_TOKENS = (
+    "otter-vivado",
+    "otter-vitis",
+    "otter-rtl",
+    "/.venv/",
+    "/venv/",
+    "site-packages",
+    "vitis_mcp",
+    "vivado_mcp",
+)
+_VENDOR_EDA_PATH_TOKENS = (
+    "/xilinx/",
+    "/amd/",
+    "/vivado/20",
+    "/vivado_lab/20",
+    "/vitis/20",
+    "/fmsh/",
+    "/procise/",
+)
+_GENERIC_SHELL_STEMS = frozenset(
+    {
+        "cmd",
+        "powershell",
+        "pwsh",
+        "conhost",
+        "explorer",
+        "python",
+        "pythonw",
+        "node",
+        "bash",
+        "sh",
+        "zsh",
+        "wsl",
+        "svchost",
+        "services",
+        "wininit",
+        "winlogon",
+        "runtimebroker",
+        "windowsterminal",
+        "wt",
+        "openconsole",
+        "sihost",
+        "taskhostw",
+        "dwm",
+        "csrss",
+        "system",
+        "idle",
     }
 )
 
@@ -472,7 +530,45 @@ def _match_ai_client_cmdline(cmd: str) -> str:
         return "Antigravity"
     if "/cursor/resources/app" in cmd_norm or "cursor.app/contents/resources/app" in cmd_norm:
         return "Cursor"
+    if "/.dsh/" in cmd_norm or "/dsh/" in cmd_norm or "dsh.exe" in cmd_norm:
+        return "DSH"
     return ""
+
+
+def _is_vendor_vivado_exe_path(exe_path: str) -> bool:
+    norm = str(exe_path or "").strip().lower().replace("\\", "/")
+    if not norm:
+        return False
+    if any(tok in norm for tok in _HARD_EXCLUDED_PATH_TOKENS):
+        return False
+    return any(tok in norm for tok in _VENDOR_EDA_PATH_TOKENS)
+
+
+def _pids_with_visible_windows() -> set[int]:
+    if sys.platform != "win32":
+        return set()
+    user32 = ctypes.windll.user32
+    found: set[int] = set()
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if pid_val.value:
+                found.add(int(pid_val.value))
+        except Exception:
+            pass
+        return True
+
+    cb = enum_proc(_cb)
+    with contextlib.suppress(Exception):
+        user32.EnumWindows(cb, 0)
+    return found
 
 
 def infer_client_from_ancestors(
@@ -512,6 +608,8 @@ def infer_client_from_ancestors(
             return "Claude", anc_pid
         if stem == "cursor" or stem.startswith("cursor-"):
             return "Cursor", anc_pid
+        if stem == "dsh" or stem.startswith("dsh-"):
+            return "DSH", anc_pid
         if (
             stem == "antigravity"
             or stem == "agy"
@@ -667,6 +765,14 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
                 parent_map[pid] = ppid
                 proc_names[pid] = exe_name.lower()
                 tracked, killable = _is_eda_target(exe_name.lower())
+                if (
+                    not tracked
+                    and exe_name.lower() in _PATH_VERIFIED_AUX_NAMES
+                    and pid > 4
+                ):
+                    exe_p = _query_process_exe_path(pid)
+                    if _is_vendor_vivado_exe_path(exe_p):
+                        tracked, killable = True, True
                 if tracked and pid > 4:
                     candidates.append((pid, ppid, exe_name, killable))
                 ok = k32.Process32NextW(snap, ctypes.byref(entry))
@@ -675,6 +781,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
 
         for pid, ppid, exe_name, killable in candidates:
             rss_mb, uptime_sec, cmd_hint, raw_cmd = _query_win32_proc_details(pid)
+            exe_path = _query_process_exe_path(pid)
             inferred_client, inferred_client_pid = infer_client_from_ancestors(
                 pid, parent_map, proc_names, cmdline_loader=_cached_cmdline
             )
@@ -687,6 +794,7 @@ def _raw_eda_process_list() -> tuple[dict[int, int], list[dict[str, Any]]]:
                     "rss_mb": rss_mb,
                     "uptime_sec": uptime_sec,
                     "command_hint": cmd_hint,
+                    "exe_path": exe_path,
                     "killable": killable,
                     "inferred_client": inferred_client,
                     "inferred_client_pid": inferred_client_pid,
@@ -785,8 +893,35 @@ def scan_eda_processes(
     raw_vivado_pids = {
         int(p["pid"])
         for p in raw_procs
-        if str(p.get("name") or "").lower() in {"vivado.exe", "vivado"}
+        if str(p.get("name") or "").lower() in {"vivado.exe", "vivado", "vivado_lab.exe"}
     }
+    visible_pids = _pids_with_visible_windows()
+    try:
+        from vivado_mcp.eda_leases import list_active_leases
+
+        active_leases = list_active_leases(prune_dead=False)
+    except Exception:
+        active_leases = []
+    lease_pids: set[int] = set()
+    lease_client_by_pid: dict[int, str] = {}
+    for ls in active_leases:
+        l_client = str(ls.get("client") or "")
+        opid = ls.get("owner_pid")
+        if isinstance(opid, int) and opid > 0:
+            lease_pids.add(opid)
+            if l_client:
+                lease_client_by_pid[opid] = l_client
+        for wp in ls.get("worker_pids") or []:
+            if isinstance(wp, int) and wp > 0:
+                lease_pids.add(wp)
+                if l_client:
+                    lease_client_by_pid[wp] = l_client
+
+    has_active_eda_user = bool(active_leases) or any(
+        str(p.get("name") or "").lower()
+        in {"vivado.exe", "vivado", "vivado_lab.exe", "vitis-ide.exe", "xsdb.exe", "rdi_xsdb.exe"}
+        for p in raw_procs
+    )
 
     def _has_vivado_ancestor(target_pid: int) -> bool:
         cur = parent_map.get(target_pid, 0)
@@ -922,6 +1057,42 @@ def scan_eda_processes(
                 if not associated_label and project_hint:
                     associated_label = project_hint
 
+        if name_low in {"hw_server.exe", "hw_server"} and has_active_eda_user:
+            is_orphan = False
+            owner_client = owner_client or "Hardware Server"
+            killable_final = False
+        else:
+            killable_final = bool(proc.get("killable", False))
+
+        has_window = pid in visible_pids
+        in_lease = (pid in lease_pids) or any(
+            int(ap) in lease_pids
+            for ap in (pid, int(proc.get("parent_pid") or 0))
+            if ap > 0
+        )
+        if in_lease and not owner_client:
+            owner_client = lease_client_by_pid.get(pid) or lease_client_by_pid.get(
+                int(proc.get("parent_pid") or 0), "外部"
+            )
+            is_orphan = False
+
+        if owner_client == "GUI" or owner_client == "Vivado GUI" or has_window:
+            tier = "gui"
+            if has_window and is_orphan:
+                is_orphan = False
+        elif not is_orphan and (
+            in_lease
+            or external_active
+            or is_child_vivado
+            or bool(owner_client)
+            or (name_low in {"hw_server.exe", "hw_server"} and has_active_eda_user)
+        ):
+            tier = "managed"
+        elif is_orphan:
+            tier = "orphan"
+        else:
+            tier = "managed"
+
         results.append(
             {
                 "pid": pid,
@@ -930,6 +1101,9 @@ def scan_eda_processes(
                 "rss_mb": round(float(proc.get("rss_mb") or 0.0), 1),
                 "uptime_sec": round(float(proc.get("uptime_sec") or 0.0), 1),
                 "command_hint": cmd_hint,
+                "exe_path": str(proc.get("exe_path") or ""),
+                "has_window": has_window,
+                "tier": tier,
                 "owner_client": owner_client,
                 "owner_pid": owner_pid,
                 "is_orphan": is_orphan,
@@ -941,7 +1115,7 @@ def scan_eda_processes(
                 "xpr_path": xpr_path,
                 "vivado_version": vivado_version,
                 "associated_label": associated_label,
-                "killable": bool(proc.get("killable", False)),
+                "killable": killable_final,
             }
         )
 
@@ -1287,7 +1461,12 @@ def kill_eda_process(pid: int) -> dict[str, Any]:
             exe_name = _resolve_live_exe_name(pid)
 
         try:
+            if pid in _pids_with_visible_windows():
+                raise ValueError(f"PID {pid} 拥有可见 GUI 窗口，已拒绝终止。")
             _, killable = _is_eda_target(exe_name)
+            if not killable and exe_name in _PATH_VERIFIED_AUX_NAMES:
+                exe_path = _query_process_exe_path(pid)
+                killable = _is_vendor_vivado_exe_path(exe_path)
             if not killable:
                 raise ValueError(
                     f"安全策略拒绝终止非白名单 EDA 进程: {exe_name} (PID {pid})"

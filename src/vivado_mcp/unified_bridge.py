@@ -768,3 +768,131 @@ def ensure_local_vitis_console(port: int = 18766, *, wait_sec: float = 8.0) -> d
                 return {"ok": True, "started": True, "url": target["url"]}
             time.sleep(0.25)
         return {"ok": False, "error": f"已尝试拉起 otter-vitis，但 {target['url']} 暂未就绪。"}
+
+
+_PINNED_BUNDLES_LOCK = threading.Lock()
+_WAVEFORM_EXTS = frozenset({".csv", ".vcd"})
+
+
+def default_pinned_bundles_path() -> Path:
+    return user_cache_root() / "pinned_bundles.json"
+
+
+def _load_pinned_bundles_raw(store_path: Path | None = None) -> list[dict[str, Any]]:
+    path = store_path or default_pinned_bundles_path()
+    with _PINNED_BUNDLES_LOCK:
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            raw_dir = str(item.get("bundle_dir") or "").strip()
+            if not raw_dir:
+                continue
+            key = os.path.normcase(raw_dir)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "bundle_dir": raw_dir,
+                    "label": str(item.get("label") or Path(raw_dir).name)[:64],
+                    "pinned_at": float(item.get("pinned_at") or 0.0),
+                }
+            )
+        return out
+
+
+def _save_pinned_bundles_raw(entries: list[dict[str, Any]], store_path: Path | None = None) -> None:
+    path = store_path or default_pinned_bundles_path()
+    with _PINNED_BUNDLES_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(entries[:30], ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+def list_pinned_bundles(store_path: Path | None = None) -> list[dict[str, Any]]:
+    entries = _load_pinned_bundles_raw(store_path)
+    out: list[dict[str, Any]] = []
+    for item in entries:
+        p = Path(item["bundle_dir"])
+        out.append({**item, "exists": p.is_dir()})
+    return out
+
+
+def pin_bundle_dir(
+    bundle_dir: str, label: str = "", *, store_path: Path | None = None
+) -> list[dict[str, Any]]:
+    cleaned = str(bundle_dir or "").strip().strip('"')
+    if not cleaned:
+        raise ValueError("硬件包目录不能为空。")
+    resolved = str(Path(cleaned).expanduser().resolve())
+    p = Path(resolved)
+    if not p.is_dir():
+        raise FileNotFoundError(f"未找到硬件包目录：{resolved}")
+    entries = _load_pinned_bundles_raw(store_path)
+    key = os.path.normcase(resolved)
+    entries = [e for e in entries if os.path.normcase(e["bundle_dir"]) != key]
+    entries.insert(
+        0,
+        {
+            "bundle_dir": resolved,
+            "label": str(label or p.name).strip()[:64] or p.name,
+            "pinned_at": time.time(),
+        },
+    )
+    _save_pinned_bundles_raw(entries, store_path)
+    return list_pinned_bundles(store_path)
+
+
+def unpin_bundle_dir(bundle_dir: str, *, store_path: Path | None = None) -> list[dict[str, Any]]:
+    cleaned = str(bundle_dir or "").strip().strip('"')
+    if not cleaned:
+        return list_pinned_bundles(store_path)
+    key = os.path.normcase(str(Path(cleaned).expanduser()))
+    raw_key = os.path.normcase(cleaned)
+    entries = _load_pinned_bundles_raw(store_path)
+    kept = [
+        e
+        for e in entries
+        if os.path.normcase(e["bundle_dir"]) not in {key, raw_key}
+    ]
+    _save_pinned_bundles_raw(kept, store_path)
+    return list_pinned_bundles(store_path)
+
+
+def resolve_dropped_path(raw_path: str) -> dict[str, Any]:
+    """Classify a native drag-and-dropped path as a hardware bundle folder or waveform file."""
+    cleaned = str(raw_path or "").strip().strip('"')
+    if not cleaned:
+        raise ValueError("拖入路径为空。")
+    p = Path(cleaned).expanduser().resolve()
+    if p.is_dir():
+        return {"kind": "bundle_dir", "bundle_dir": str(p), "name": p.name}
+    if p.is_file():
+        ext = p.suffix.casefold()
+        if ext in _WAVEFORM_EXTS:
+            return {"kind": "waveform", "path": str(p), "name": p.name}
+        if ext in _AUTO_ARTIFACT_EXTS or p.name.casefold() == "board_bundle.json":
+            return {"kind": "bundle_dir", "bundle_dir": str(p.parent), "name": p.parent.name}
+        raise ValueError(
+            f"暂不支持拖入该文件类型：{p.name}"
+            "（请拖入硬件包文件夹或 .bit/.elf/.ltx/.csv/.vcd）"
+        )
+    raise FileNotFoundError(f"未找到路径：{p}")
