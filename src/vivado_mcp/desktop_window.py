@@ -553,6 +553,29 @@ class DesktopWindowApi:
             return dict(json.loads(raw))
         return {"cancelled": True, "path": ""}
 
+    def pick_file(
+        self,
+        initial_path: str = "",
+        title: str = "选择文件",
+        filter_kind: str = "",
+    ) -> dict[str, Any]:
+        """Open a fast modal Win32 COM file picker parented directly to this window."""
+        from vivado_mcp.unified_bridge import browse_local_file
+
+        def _do() -> str:
+            res = browse_local_file(
+                str(initial_path or ""),
+                title=str(title or "选择文件"),
+                filter_kind=str(filter_kind or ""),
+                owner_hwnd=self._hwnd(),
+            )
+            return json.dumps(res, ensure_ascii=False)
+
+        raw = self._invoke_ui(_do)
+        if isinstance(raw, str):
+            return dict(json.loads(raw))
+        return {"cancelled": True, "path": ""}
+
 
 def _claim_single_instance(
     profile_name: str,

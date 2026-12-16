@@ -30,6 +30,8 @@ def _base_dir() -> Path:
     override = os.environ.get(ENV_LEASES_DIR, "").strip()
     if override:
         return Path(override).expanduser()
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return Path(tempfile.gettempdir()) / f"otter-eda-pytest-{os.getpid()}"
     if sys.platform == "win32":
         root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     else:

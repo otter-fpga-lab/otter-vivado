@@ -508,10 +508,34 @@ def _per_monitor_dpi_v2() -> Iterator[None]:
                 pass
 
 
-def _create_com_folder_dialog(
-    ole32: Any, shell32: Any, initial_dir: str, title: str
+_FILE_FILTER_PRESETS: dict[str, list[tuple[str, str]]] = {
+    "bit": [("FPGA 比特流 (*.bit)", "*.bit"), ("所有文件 (*.*)", "*.*")],
+    "ltx": [("硬件探针 (*.ltx)", "*.ltx"), ("所有文件 (*.*)", "*.*")],
+    "app": [
+        ("固件程序 (*.elf;*.bin)", "*.elf;*.bin"),
+        ("ELF 程序 (*.elf)", "*.elf"),
+        ("裸镜像 (*.bin)", "*.bin"),
+        ("所有文件 (*.*)", "*.*"),
+    ],
+    "wave": [("ILA 波形 (*.vcd;*.csv)", "*.vcd;*.csv"), ("所有文件 (*.*)", "*.*")],
+}
+
+
+def _file_filters_for_kind(filter_kind: str) -> list[tuple[str, str]]:
+    key = str(filter_kind or "").strip().lower()
+    return list(_FILE_FILTER_PRESETS.get(key) or [("所有文件 (*.*)", "*.*")])
+
+
+def _create_com_dialog(
+    ole32: Any,
+    shell32: Any,
+    initial_dir: str,
+    title: str,
+    *,
+    pick_folders: bool = True,
+    file_filters: list[tuple[str, str]] | None = None,
 ) -> tuple[Any, Any]:
-    """Create and configure a Win32 COM IFileOpenDialog for folder picking."""
+    """Create and configure a Win32 COM IFileOpenDialog for folder or file picking."""
     from ctypes import wintypes
 
     class _GUID(ctypes.Structure):
@@ -520,6 +544,12 @@ def _create_com_folder_dialog(
             ("Data2", wintypes.WORD),
             ("Data3", wintypes.WORD),
             ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _COMDLG_FILTERSPEC(ctypes.Structure):
+        _fields_ = [
+            ("pszName", wintypes.LPCWSTR),
+            ("pszSpec", wintypes.LPCWSTR),
         ]
 
     def _vfn(ptr: Any, idx: int, restype: Any, *argtypes: Any) -> Any:
@@ -560,10 +590,26 @@ def _create_com_folder_dialog(
         raise OSError(f"CoCreateInstance(FileOpenDialog) failed: 0x{hr & 0xFFFFFFFF:08x}")
     opts = wintypes.DWORD(0)
     if _vfn(dlg, 10, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(dlg, ctypes.byref(opts)) == 0:
-        # FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR
-        new_opts = opts.value | 0x20 | 0x40 | 0x800 | 0x8
+        if pick_folders:
+            # FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR
+            new_opts = opts.value | 0x20 | 0x40 | 0x800 | 0x8
+        else:
+            # FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_FILEMUSTEXIST|FOS_NOCHANGEDIR
+            new_opts = opts.value | 0x40 | 0x800 | 0x1000 | 0x8
         _vfn(dlg, 9, ctypes.c_long, wintypes.DWORD)(dlg, new_opts)
-    _vfn(dlg, 17, ctypes.c_long, wintypes.LPCWSTR)(dlg, str(title or "选择部署包目录"))
+    if not pick_folders and file_filters:
+        specs = (_COMDLG_FILTERSPEC * len(file_filters))(
+            *[_COMDLG_FILTERSPEC(str(name), str(pattern)) for name, pattern in file_filters]
+        )
+        # Keep specs alive for the duration of SetFileTypes call; Windows copies the strings.
+        hr_ft = _vfn(
+            dlg, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(_COMDLG_FILTERSPEC)
+        )(dlg, len(file_filters), specs)
+        if hr_ft != 0:
+            _vfn(dlg, 2, ctypes.c_ulong)(dlg)
+            raise OSError(f"IFileDialog.SetFileTypes failed: 0x{hr_ft & 0xFFFFFFFF:08x}")
+    default_title = "选择部署包目录" if pick_folders else "选择文件"
+    _vfn(dlg, 17, ctypes.c_long, wintypes.LPCWSTR)(dlg, str(title or default_title))
     init_dir = _resolve_dialog_initial_dir(initial_dir)
     if init_dir:
         shell32.SHCreateItemFromParsingName.argtypes = [
@@ -585,8 +631,20 @@ def _create_com_folder_dialog(
     return dlg, _vfn
 
 
+def _create_com_folder_dialog(
+    ole32: Any, shell32: Any, initial_dir: str, title: str
+) -> tuple[Any, Any]:
+    """Create and configure a Win32 COM IFileOpenDialog for folder picking."""
+    return _create_com_dialog(ole32, shell32, initial_dir, title, pick_folders=True)
+
+
 def _win32_pick_folder_sta(
-    initial_dir: str, title: str, *, owner_hwnd: int = 0
+    initial_dir: str,
+    title: str,
+    *,
+    owner_hwnd: int = 0,
+    pick_folders: bool = True,
+    file_filters: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     from ctypes import wintypes
 
@@ -605,7 +663,14 @@ def _win32_pick_folder_sta(
     vfn = None
     try:
         with _per_monitor_dpi_v2():
-            dlg, vfn = _create_com_folder_dialog(ole32, shell32, initial_dir, title)
+            dlg, vfn = _create_com_dialog(
+                ole32,
+                shell32,
+                initial_dir,
+                title,
+                pick_folders=pick_folders,
+                file_filters=file_filters,
+            )
             user32.GetForegroundWindow.restype = wintypes.HWND
             hwnd = int(owner_hwnd or user32.GetForegroundWindow() or 0)
             hr_show = vfn(dlg, 3, ctypes.c_long, wintypes.HWND)(dlg, hwnd)
@@ -640,17 +705,32 @@ def _win32_pick_folder_sta(
 
 
 def _win32_pick_folder(
-    initial_dir: str, title: str, *, owner_hwnd: int = 0
+    initial_dir: str,
+    title: str,
+    *,
+    owner_hwnd: int = 0,
+    pick_folders: bool = True,
+    file_filters: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     try:
-        return _win32_pick_folder_sta(initial_dir, title, owner_hwnd=owner_hwnd)
+        return _win32_pick_folder_sta(
+            initial_dir,
+            title,
+            owner_hwnd=owner_hwnd,
+            pick_folders=pick_folders,
+            file_filters=file_filters,
+        )
     except BlockingIOError:
         box: dict[str, Any] = {}
 
         def _worker() -> None:
             try:
                 box["res"] = _win32_pick_folder_sta(
-                    initial_dir, title, owner_hwnd=owner_hwnd
+                    initial_dir,
+                    title,
+                    owner_hwnd=owner_hwnd,
+                    pick_folders=pick_folders,
+                    file_filters=file_filters,
                 )
             except Exception as exc:
                 box["err"] = exc
@@ -699,6 +779,64 @@ def browse_local_directory(
                     title=str(title or "选择部署包目录 (board_bundle)"),
                     initialdir=init_dir,
                     mustexist=True,
+                )
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+        if not selected:
+            return {"cancelled": True, "path": ""}
+        return {"cancelled": False, "path": str(Path(selected).expanduser().resolve())}
+    finally:
+        _BROWSE_LOCK.release()
+
+
+def browse_local_file(
+    initial_path: str = "",
+    *,
+    title: str = "选择文件",
+    filter_kind: str = "",
+    owner_hwnd: int = 0,
+) -> dict[str, Any]:
+    """Open native OS file picker (fast Win32 COM IFileOpenDialog, Tk fallback)."""
+    if not _BROWSE_LOCK.acquire(blocking=False):
+        raise RuntimeError("文件选择对话框已打开，请先完成或取消当前选择。")
+    filters = _file_filters_for_kind(filter_kind)
+    try:
+        if sys.platform == "win32":
+            try:
+                return _win32_pick_folder(
+                    initial_path,
+                    title,
+                    owner_hwnd=owner_hwnd,
+                    pick_folders=False,
+                    file_filters=filters,
+                )
+            except Exception:
+                pass
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except Exception as exc:
+            raise RuntimeError(f"当前 Python 环境不可用本机文件对话框：{exc}") from exc
+
+        init_dir = _resolve_dialog_initial_dir(initial_path)
+        tk_types = [(name, pattern.replace(";", " ")) for name, pattern in filters]
+        with _per_monitor_dpi_v2():
+            root = tk.Tk()
+            try:
+                root.withdraw()
+                try:
+                    root.attributes("-topmost", True)
+                except Exception:
+                    pass
+                root.update_idletasks()
+                selected = filedialog.askopenfilename(
+                    parent=root,
+                    title=str(title or "选择文件"),
+                    initialdir=init_dir,
+                    filetypes=tk_types,
                 )
             finally:
                 try:

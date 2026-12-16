@@ -848,7 +848,7 @@ def test_browser_console_http_themes_and_responsive_layout(tmp_path):
                 )
 
                 page.goto(url)
-                playwright.expect(page.locator("#sb-transport")).to_have_text("Local Web")
+                playwright.expect(page.locator("#sb-local-addr")).to_contain_text("127.0.0.1:")
                 assert page.locator("#hero-ctx-btn").count() == 0
                 assert page.locator("#hero-ask-btn").count() == 0
 

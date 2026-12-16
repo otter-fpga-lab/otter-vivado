@@ -530,6 +530,17 @@ def test_com_folder_dialog_creates_and_releases_cleanly(tmp_path: Path):
         )
         assert dlg.value
         vfn(dlg, 2, ctypes.c_ulong)(dlg)
+
+        fdlg, fvfn = unified_bridge._create_com_dialog(
+            ole32,
+            shell32,
+            str(tmp_path),
+            "Test File Picker",
+            pick_folders=False,
+            file_filters=unified_bridge._file_filters_for_kind("bit"),
+        )
+        assert fdlg.value
+        fvfn(fdlg, 2, ctypes.c_ulong)(fdlg)
     finally:
         if uninit:
             ole32.CoUninitialize()
@@ -539,8 +550,15 @@ def test_eda_leases_and_shared_capture_in_vivado(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import os
+    import tempfile
 
     from vivado_mcp import eda_leases
+
+    monkeypatch.delenv(eda_leases.ENV_LEASES_DIR, raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_eda.py::case")
+    isolated = eda_leases._base_dir().resolve()
+    assert isolated.is_relative_to(Path(tempfile.gettempdir()).resolve())
+    assert isolated.name == f"otter-eda-pytest-{os.getpid()}"
 
     monkeypatch.setenv(eda_leases.ENV_LEASES_DIR, str(tmp_path / "eda"))
     my_pid = os.getpid()
@@ -657,11 +675,15 @@ def test_rebuilt_console_html_contains_all_four_pillars():
         "process-guardian-drawer",
         "u-lock-banner",
         "u-drop-zone",
-        "u-split-caret",
+        "u-deploy-mode",
+        "u-file-override-box",
         "u-ila-canvas",
         "u-toggle",
         "底层诊断工具（高级",
         "接管板卡",
         "一键清空全部残留 + 释放锁",
+        "载入上次抓波",
     ):
         assert token in html, f"missing expected UI marker: {token}"
+    for forbidden in ("u-split-menu", "btn-sb-vitis", "独立常驻 Web"):
+        assert forbidden not in html, f"unexpected legacy UI marker: {forbidden}"

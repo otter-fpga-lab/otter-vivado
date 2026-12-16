@@ -275,7 +275,10 @@ const ui = {
   pinnedBundles: [],
   pinnedBundlesLoaded: false,
   bundleDropActive: false,
-  deployMenuOpen: false,
+  deployModeChoice: "auto",
+  fileOverrideOpen: false,
+  browsingFileKind: "",
+  fileOverrides: { bit: "", ltx: "", app: "" },
   connDetailsOpen: false,
   boardTakeover: false,
   lastDeployed: (() => {
@@ -1784,7 +1787,7 @@ function getLocalWebInfo() {
   const standalone = Boolean(lw?.standalone || ui.state?.backend_status?.standalone);
   const sb = byId("sb-transport");
   if (sb && ui.transportMode === "http") {
-    sb.textContent = standalone ? "独立常驻 Web" : "Local Web";
+    sb.textContent = "本机服务";
   }
   return {
     running,
@@ -1881,6 +1884,7 @@ function collectLocalServices() {
 }
 
 function renderLocalWebStatus() {
+  const tr = byId("sb-transport");
   const wrap = byId("sb-local-wrap");
   const copyBtn = byId("btn-sb-copy-url");
   const addrEl = byId("sb-local-addr");
@@ -1891,11 +1895,13 @@ function renderLocalWebStatus() {
 
   const info = getLocalWebInfo();
   if (!info.running || !info.hostPort) {
+    if (tr) tr.hidden = false;
     wrap.hidden = true;
     openBtn.hidden = true;
     return;
   }
 
+  if (tr) tr.hidden = ui.transportMode === "http";
   wrap.hidden = false;
   addrEl.textContent = info.hostPort;
   if (sharedEl) {
@@ -6574,25 +6580,88 @@ function getArtifactChangedFlags(bundle) {
 
 function computeSmartDeploy(bundle, isField) {
   const arts = bundle?.artifacts || {};
-  const hasBit = Boolean(arts.bitstream?.exists);
-  const hasLtx = Boolean(arts.probes?.exists);
-  const hasSw = Boolean(arts.elf?.exists || arts.app_bin?.exists);
+  const ov = !isField ? ui.fileOverrides || {} : {};
+  const hasBit = Boolean(ov.bit || arts.bitstream?.exists);
+  const hasLtx = Boolean(ov.ltx || arts.probes?.exists);
+  const hasSw = Boolean(ov.app || arts.elf?.exists || arts.app_bin?.exists);
   const prefix = isField ? "同步并" : "";
-  if (!bundle || (!hasBit && !hasSw)) {
+  if (!hasBit && !hasSw) {
     return { mode: "program_run", label: `${prefix}烧录并运行`, hint: "载入含 .bit / .elf / .ltx 的硬件包后自动推荐", autoScan: false };
   }
   const ch = getArtifactChangedFlags(bundle);
-  const swChanged = ch.elfChanged || ch.binChanged;
-  if (hasSw && (!hasBit || (ch.everDeployed && !ch.bitChanged && swChanged))) {
-    return { mode: "reload_app", label: `${prefix}热更新程序 (仅 ELF)`, hint: "检测到 .bit 未变化，仅重载软件", autoScan: false };
+  const swChanged = Boolean(ov.app) || ch.elfChanged || ch.binChanged;
+  if (hasSw && (!hasBit || (ch.everDeployed && !ch.bitChanged && !ov.bit && swChanged))) {
+    return { mode: "reload_app", label: `${prefix}热更新程序 (仅 ELF)`, hint: ov.app ? "已指定外部程序文件，仅重载软件" : "检测到 .bit 未变化，仅重载软件", autoScan: false };
   }
   if (hasBit && hasSw) {
-    return { mode: "program_run", label: `${prefix}烧录运行 (BIT + ELF)`, hint: ch.bitChanged ? "检测到 .bit 已更新" : "完整下载比特流与程序", autoScan: hasLtx };
+    return { mode: "program_run", label: `${prefix}烧录运行 (BIT + ELF)`, hint: ch.bitChanged || ov.bit ? "将按最新 .bit 与程序下载" : "完整下载比特流与程序", autoScan: hasLtx };
   }
   if (hasBit && hasLtx) {
     return { mode: "program_fpga", label: `${prefix}烧录并挂载探针 (BIT + LTX)`, hint: "下载完成后自动扫描 ILA/VIO", autoScan: true };
   }
   return { mode: "program_fpga", label: `${prefix}烧录 FPGA (.bit)`, hint: "仅下载比特流", autoScan: false };
+}
+
+function resolveEffectiveDeploy(bundle, isField) {
+  const rawChoice = String(ui.deployModeChoice || "auto");
+  const choice = rawChoice === "sync_only" && !isField ? "auto" : rawChoice;
+  const prefix = isField ? "同步并" : "";
+  const arts = bundle?.artifacts || {};
+  const ov = !isField ? ui.fileOverrides || {} : {};
+  const hasLtx = Boolean(ov.ltx || arts.probes?.exists);
+  if (choice === "auto") {
+    return { choice: "auto", ...computeSmartDeploy(bundle, isField) };
+  }
+  if (choice === "program_run") {
+    return {
+      choice,
+      mode: "program_run",
+      autoScan: hasLtx,
+      label: `${prefix}烧录并运行 (BIT + ELF)`,
+      hint: "按所选模式下载比特流与程序",
+    };
+  }
+  if (choice === "program_ltx") {
+    return {
+      choice,
+      mode: "program_fpga",
+      autoScan: true,
+      label: `${prefix}烧录并挂载探针 (BIT + LTX)`,
+      hint: "下载 .bit 后自动挂载 .ltx 扫描 ILA/VIO",
+    };
+  }
+  if (choice === "program_fpga") {
+    return {
+      choice,
+      mode: "program_fpga",
+      autoScan: false,
+      label: `${prefix}仅烧录 FPGA (.bit)`,
+      hint: "只下载比特流，不动软件与探针",
+    };
+  }
+  if (choice === "reload_app") {
+    return {
+      choice,
+      mode: "reload_app",
+      autoScan: false,
+      label: `${prefix}仅重载程序 (.elf/.bin)`,
+      hint: "保留 FPGA，仅重置核并下载程序",
+    };
+  }
+  return {
+    choice: "sync_only",
+    mode: "",
+    autoScan: false,
+    label: "仅增量同步到边端",
+    hint: "只将变更文件压缩同步到边端沙箱",
+  };
+}
+
+function getDeployRequiredFileFields(choice) {
+  if (choice === "program_fpga") return ["bit"];
+  if (choice === "program_ltx") return ["bit", "ltx"];
+  if (choice === "reload_app") return ["app"];
+  return ["bit", "app", "ltx"];
 }
 
 function getActiveBoardHolders() {
@@ -6780,6 +6849,7 @@ async function handleInspectBundle(dirPath, { updateInput = true, autoPin = true
   try {
     const res = await callVitisAction("inspect_bundle", { bundle_dir: targetDir });
     ui.bundle = res?.bundle || null;
+    ui.fileOverrides = { bit: "", ltx: "", app: "" };
     ui.bundleLoading = false;
     if (autoPin && ui.bundle?.bundle_dir && getActiveUnifiedTarget().mode !== "field_edge") {
       void pinBundleDir(ui.bundle.bundle_dir).then(() => renderBoardPane());
@@ -6836,6 +6906,50 @@ async function handleBrowseBundleDir() {
   }
 }
 
+async function handleBrowseOverrideFile(kind) {
+  if (ui.browsingFileKind) return;
+  const metaMap = {
+    bit: { title: "选择 FPGA 比特流 (.bit)", filter: "bit" },
+    ltx: { title: "选择硬件探针 (.ltx)", filter: "ltx" },
+    app: { title: "选择固件程序 (.elf / .bin)", filter: "app" },
+  };
+  const meta = metaMap[kind];
+  if (!meta) return;
+  ui.browsingFileKind = kind;
+  renderBoardPane();
+  try {
+    const initialPath = String(
+      ui.fileOverrides[kind] || ui.bundle?.bundle_dir || ui.bundleDirInput || ""
+    ).trim();
+    const apiObj = window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+    let res = null;
+    if (apiObj && typeof apiObj.pick_file === "function") {
+      res = await apiObj.pick_file(initialPath, meta.title, meta.filter);
+    } else {
+      res = await unifiedFetchJson("/api/unified/browse-file", {
+        method: "POST",
+        body: JSON.stringify({
+          initial_path: initialPath,
+          title: meta.title,
+          filter_kind: meta.filter,
+        }),
+      });
+    }
+    if (res && !res.cancelled && res.path) {
+      ui.fileOverrides[kind] = String(res.path);
+      if (kind === "ltx") {
+        ui.hwProbes.ltxOverride = String(res.path);
+      }
+      showToast(`已选择 ${meta.filter.toUpperCase()} 文件：${basename(res.path)}`, "info");
+    }
+  } catch (err) {
+    showToast(`打开文件选择框失败: ${err?.message || String(err)}`, "error");
+  } finally {
+    ui.browsingFileKind = "";
+    renderBoardPane();
+  }
+}
+
 async function handleJtagQuickCmd(cmdText) {
   const cmd = String(cmdText || "").trim();
   if (!cmd) return;
@@ -6872,13 +6986,27 @@ async function handleRefreshSandboxBundles() {
 
 async function handleLocalBundleDeploy(deployMode, { autoScan = false } = {}) {
   const dirPath = String(ui.bundle?.bundle_dir || ui.bundleDirInput || "").trim();
-  if (!dirPath) {
-    showToast("请先载入一个硬件包目录", "error");
+  const ov = ui.fileOverrides || {};
+  const bitOv = String(ov.bit || "").trim();
+  const ltxOv = String(ov.ltx || "").trim();
+  const appOv = String(ov.app || "").trim();
+  const hasAnyOverride = Boolean(bitOv || appOv);
+  if (!dirPath && !hasAnyOverride) {
+    showToast("请先载入硬件包目录，或在「改文件」中指定 .bit / .elf / .bin", "error");
     return;
+  }
+  if (!dirPath) {
+    if (deployMode === "program_fpga" && !bitOv) {
+      showToast("仅烧录 FPGA 需要先选择 .bit 文件", "error");
+      return;
+    }
+    if (deployMode === "reload_app" && !appOv) {
+      showToast("仅重载程序需要先选择 .elf 或 .bin 文件", "error");
+      return;
+    }
   }
   ui.bundleBusy = deployMode;
   ui.bundleError = "";
-  ui.deployMenuOpen = false;
   renderUnifiedActivePane();
   try {
     const payload = {
@@ -6889,13 +7017,22 @@ async function handleLocalBundleDeploy(deployMode, { autoScan = false } = {}) {
       session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
       auto_resume: Boolean(ui.boardAutoResume),
     };
+    if (bitOv) payload.bit_path = bitOv;
+    if (ltxOv) {
+      payload.ltx_path = ltxOv;
+      ui.hwProbes.ltxOverride = ltxOv;
+    }
+    if (appOv) {
+      if (appOv.toLowerCase().endsWith(".bin")) payload.app_bin_path = appOv;
+      else payload.elf_path = appOv;
+    }
     const res = await callVitisAction("bundle_deploy", payload);
     if (res?.bundle) ui.bundle = res.bundle;
     if (res?.state) ui.vitisState = res.state;
-    recordBundleDeployed(ui.bundle, deployMode);
+    if (dirPath) recordBundleDeployed(ui.bundle, deployMode);
     const steps = Array.isArray(res?.steps) ? res.steps.join(" → ") : deployMode;
     showToast(`部署完成：${steps}`, "success");
-    if (autoScan && ui.bundle?.artifacts?.probes?.exists) {
+    if (autoScan && (ltxOv || ui.bundle?.artifacts?.probes?.exists)) {
       void handleHwProbes("scan");
     }
   } catch (err) {
@@ -6916,7 +7053,6 @@ async function handleFieldSyncBundle(deployMode = "", { autoScan = false } = {})
   const active = getActiveUnifiedTarget();
   ui.bundleBusy = deployMode ? `sync_${deployMode}` : "sync_only";
   ui.bundleError = "";
-  ui.deployMenuOpen = false;
   renderUnifiedActivePane();
   try {
     const body = {
@@ -8117,18 +8253,40 @@ function renderBoardPane() {
         .join("")}</div>`
     : "";
 
-  const smart = computeSmartDeploy(ui.bundle, isField);
+  const eff = resolveEffectiveDeploy(ui.bundle, isField);
   const busy = Boolean(ui.bundleBusy);
   const disDeploy = busy || locked;
-  const prefix = isField ? "sync-deploy" : "local-deploy";
-  const splitMenu = ui.deployMenuOpen
-    ? `<div class="u-split-menu">
-        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_run" data-autoscan="1" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}全量烧录并运行 (BIT + ELF)</button>
-        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_fpga" data-autoscan="1" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}烧录并挂载探针 (BIT + LTX)</button>
-        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="program_fpga" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}仅烧录 FPGA (.bit)</button>
-        <button type="button" class="u-split-item" data-u-act="${prefix}" data-mode="reload_app" ${disDeploy ? "disabled" : ""}>${isField ? "同步并" : ""}仅重载程序 (.elf/.bin)</button>
-        ${isField ? `<button type="button" class="u-split-item" data-u-act="sync-deploy" data-mode="" ${disDeploy ? "disabled" : ""}>仅增量同步到边端</button>` : ""}
-      </div>`
+  const reqFields = getDeployRequiredFileFields(eff.choice);
+  const fieldMissingInBundle = (k) => {
+    if (k === "bit") return !arts.bitstream?.exists;
+    if (k === "ltx") return !arts.probes?.exists;
+    if (k === "app") return !(arts.elf?.exists || arts.app_bin?.exists);
+    return false;
+  };
+  const autoShowFiles =
+    !isField &&
+    eff.choice !== "auto" &&
+    (!ui.bundle || reqFields.some((k) => fieldMissingInBundle(k) && !ui.fileOverrides[k]));
+  const fileBoxVisible = !isField && (ui.fileOverrideOpen || autoShowFiles);
+  const ovDefs = {
+    bit: { label: ".bit 比特流", def: arts.bitstream?.name || "" },
+    ltx: { label: ".ltx 探针", def: arts.probes?.name || "" },
+    app: { label: ".elf / .bin 程序", def: arts.elf?.name || arts.app_bin?.name || "" },
+  };
+  const fileOverrideHtml = fileBoxVisible
+    ? `<div class="u-file-override-box">${reqFields
+        .map((k) => {
+          const meta = ovDefs[k];
+          const val = String(ui.fileOverrides[k] || "");
+          const ph = meta.def ? `包内默认：${meta.def}` : `选择或输入 ${meta.label} 路径`;
+          return `<div class="u-file-override-row">
+            <label class="u-file-override-lbl" for="u-ov-${k}">${escapeHtml(meta.label)}</label>
+            <input id="u-ov-${k}" class="text-field mono u-grow" type="text" value="${escapeHtml(val)}" placeholder="${escapeHtml(ph)}" />
+            <button type="button" class="btn" data-u-act="browse-override-file" data-kind="${k}" ${ui.browsingFileKind ? "disabled" : ""}>${ui.browsingFileKind === k ? "打开中…" : "浏览…"}</button>
+            ${val ? `<button type="button" class="btn" data-u-act="clear-override-file" data-kind="${k}" title="恢复使用包内默认">×</button>` : ""}
+          </div>`;
+        })
+        .join("")}</div>`
     : "";
 
   const sr = ui.bundleSyncResult;
@@ -8210,7 +8368,7 @@ function renderBoardPane() {
         <div class="u-row-tight">
           <span class="u-card-title">ILA 波形与 VIO 看板</span>
           <span class="u-badge" data-tone="${hwAlive ? "ok" : ""}">${hwAlive ? "vivado_lab 常驻就绪" : "按需常驻启动"}</span>
-          ${latestCap ? `<button type="button" class="u-pill u-agent-wave-pill" data-u-act="hp-latest-cap" title="${escapeHtml(latestCap.file_path || "")}">✨ 加载 ${escapeHtml(latestCap.client || "智能体")} 最新抓波</button>` : ""}
+          ${latestCap ? `<button type="button" class="u-pill u-agent-wave-pill" data-u-act="hp-latest-cap" title="来源：${escapeHtml(latestCap.client || "本机")} · ${escapeHtml(latestCap.file_path || "")}">载入上次抓波 · ${escapeHtml(latestCap.ila_name || basename(latestCap.file_path || "") || "波形")}</button>` : ""}
         </div>
         <div class="u-row-tight">
           <button type="button" class="btn" data-u-act="hp-scan" ${hp.busy || locked ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
@@ -8357,13 +8515,19 @@ function renderBoardPane() {
       ${artChips}
       ${notesHtml}
       <div class="u-row">
-        <div class="u-split-wrap">
-          <button type="button" class="btn primary u-split-main" data-u-act="${prefix}" data-mode="${escapeHtml(smart.mode)}" data-autoscan="${smart.autoScan ? "1" : "0"}" ${disDeploy ? "disabled" : ""} title="${escapeHtml(locked ? "智能体正在使用板卡，请先点击顶部「接管板卡」" : smart.hint)}">${busy ? "执行中…" : escapeHtml(smart.label)}</button>
-          <button type="button" class="btn primary u-split-caret" data-u-act="toggle-deploy-menu" ${disDeploy ? "disabled" : ""} aria-label="更多下载组合">▾</button>
-          ${splitMenu}
-        </div>
-        <span class="u-sub">${escapeHtml(smart.hint)}</span>
+        <select id="u-deploy-mode" class="u-select u-deploy-select" aria-label="选择下载组合">
+          <option value="auto" ${eff.choice === "auto" ? "selected" : ""}>自动模式</option>
+          <option value="program_run" ${eff.choice === "program_run" ? "selected" : ""}>全量烧录并运行 (.bit + .elf)</option>
+          <option value="program_ltx" ${eff.choice === "program_ltx" ? "selected" : ""}>烧录并挂载探针 (.bit + .ltx)</option>
+          <option value="program_fpga" ${eff.choice === "program_fpga" ? "selected" : ""}>仅烧录 FPGA (.bit)</option>
+          <option value="reload_app" ${eff.choice === "reload_app" ? "selected" : ""}>仅重载程序 (.elf / .bin)</option>
+          ${isField ? `<option value="sync_only" ${eff.choice === "sync_only" ? "selected" : ""}>仅增量同步到边端</option>` : ""}
+        </select>
+        <button type="button" class="btn primary" data-u-act="run-deploy" ${disDeploy ? "disabled" : ""} title="${escapeHtml(locked ? "智能体正在使用板卡，请先点击顶部「接管板卡」" : eff.hint)}">${busy ? "执行中…" : escapeHtml(eff.label)}</button>
+        ${!isField ? `<button type="button" class="btn" data-u-act="toggle-file-overrides">${fileBoxVisible ? "收起文件" : "改文件"}</button>` : ""}
+        <span class="u-sub">${escapeHtml(eff.hint)}</span>
       </div>
+      ${fileOverrideHtml}
       ${syncCard}
     </section>
 
@@ -8415,9 +8579,23 @@ function bindUnifiedEvents() {
     else if (act === "toggle-takeover") {
       ui.boardTakeover = !ui.boardTakeover;
       renderBoardPane();
-    } else if (act === "toggle-deploy-menu") {
-      ui.deployMenuOpen = !ui.deployMenuOpen;
+    } else if (act === "run-deploy") {
+      const isF = getActiveUnifiedTarget().mode === "field_edge";
+      const effNow = resolveEffectiveDeploy(ui.bundle, isF);
+      if (isF) void handleFieldSyncBundle(effNow.mode, { autoScan: effNow.autoScan });
+      else void handleLocalBundleDeploy(effNow.mode, { autoScan: effNow.autoScan });
+    } else if (act === "toggle-file-overrides") {
+      ui.fileOverrideOpen = !ui.fileOverrideOpen;
       renderBoardPane();
+    } else if (act === "browse-override-file") {
+      void handleBrowseOverrideFile(el.dataset.kind || "");
+    } else if (act === "clear-override-file") {
+      const k = el.dataset.kind || "";
+      if (k && Object.prototype.hasOwnProperty.call(ui.fileOverrides, k)) {
+        ui.fileOverrides[k] = "";
+        if (k === "ltx") ui.hwProbes.ltxOverride = "";
+        renderBoardPane();
+      }
     } else if (act === "unpin-bundle") {
       void unpinBundleDir(el.dataset.dir || "");
     } else if (act === "open-hw-probes") {
@@ -8540,6 +8718,10 @@ function bindUnifiedEvents() {
   boardPane?.addEventListener("change", (ev) => {
     const id = ev.target?.id;
     if (id === "u-target-select") void handleSelectUnifiedTarget(ev.target.value);
+    else if (id === "u-deploy-mode") {
+      ui.deployModeChoice = ev.target.value || "auto";
+      renderBoardPane();
+    }
     else if (id === "u-auto-resume") ui.boardAutoResume = Boolean(ev.target.checked);
     else if (id === "u-mem-ni") ui.vitisDbg.memNonIntrusive = Boolean(ev.target.checked);
     else if (id === "u-ila-select") {
@@ -8563,6 +8745,11 @@ function bindUnifiedEvents() {
       return;
     }
     if (id === "u-bundle-dir") ui.bundleDirInput = ev.target.value;
+    else if (id === "u-ov-bit") ui.fileOverrides.bit = ev.target.value;
+    else if (id === "u-ov-ltx") {
+      ui.fileOverrides.ltx = ev.target.value;
+      ui.hwProbes.ltxOverride = ev.target.value;
+    } else if (id === "u-ov-app") ui.fileOverrides.app = ev.target.value;
     else if (id === "u-hw-host") ui.boardHwHost = ev.target.value;
     else if (id === "u-hw-port") ui.boardHwPort = ev.target.value;
     else if (id === "u-hw-sid") ui.boardSessionId = ev.target.value;
@@ -8646,7 +8833,6 @@ function bindEvents() {
   byId("btn-clear-finished")?.addEventListener("click", handleClearFinished);
   byId("btn-sb-copy-url")?.addEventListener("click", () => handleCopyLocalUrl("", { source: "status" }));
   byId("btn-sb-open-browser")?.addEventListener("click", () => handleOpenLocalUrl("", { isConsole: true }));
-  byId("btn-sb-vitis")?.addEventListener("click", () => setUnifiedMode("vitis"));
   bindUnifiedEvents();
   byId("btn-sb-orphans")?.addEventListener("click", () => {
     openProcessGuardian();
@@ -8772,7 +8958,7 @@ app.onhostcontextchanged = (ctx) => {
 function setTransportMode(mode) {
   ui.transportMode = mode;
   const sb = byId("sb-transport");
-  if (sb) sb.textContent = mode === "http" ? "Local Web" : "MCP App";
+  if (sb) sb.textContent = mode === "http" ? "本机服务" : "MCP 嵌入";
   renderLocalWebStatus();
   syncAutoNotifyControl();
 }

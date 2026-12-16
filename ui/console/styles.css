@@ -5388,59 +5388,32 @@ td.mono {
   white-space: nowrap;
 }
 
-.u-split-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: stretch;
-}
-
-.u-split-main {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
-
-.u-split-caret {
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 1px solid rgba(255, 255, 255, 0.25);
-  padding: 0 9px;
-}
-
-.u-split-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
+.u-deploy-select {
   min-width: 210px;
-  z-index: 40;
-  border-radius: 9px;
-  border: 1px solid var(--popup-border);
-  background: var(--popup-bg);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
-  padding: 4px;
+}
+
+.u-file-override-box {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+  background: var(--bg-inset);
 }
 
-.u-split-item {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--label);
-  text-align: left;
-  font-size: 12px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  cursor: pointer;
+.u-file-override-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.u-split-item:hover:not(:disabled) {
-  background: var(--control-hover);
-}
-
-.u-split-item:disabled {
-  opacity: 0.45;
-  cursor: default;
+.u-file-override-lbl {
+  width: 94px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--label-2);
 }
 
 .u-vio-grid {
