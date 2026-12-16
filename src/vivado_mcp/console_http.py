@@ -556,6 +556,7 @@ class ConsoleHttpServer:
         self._selected_job_id: str | None = None
         self._selected_inspected_path: str | None = None
         self._state_cache: tuple[float, bytes, bytes, str] | None = None
+        self._state_refreshing = False
         self._html_cache: tuple[str, str] | None = None
 
     def invalidate_state_cache(self) -> None:
@@ -841,20 +842,15 @@ class ConsoleHttpServer:
                         return
                     if req_path == "/api/state":
                         try:
-                            use_ttl = not os.environ.get("PYTEST_CURRENT_TEST")
+                            qs_s = parse_qs(urlsplit(self.path).query)
+                            want_fresh = (qs_s.get("fresh") or [""])[0] == "1"
+                            use_ttl = not os.environ.get("PYTEST_CURRENT_TEST") and not want_fresh
                             now_m = time.monotonic()
                             cached_entry: tuple[float, bytes, bytes, str] | None = None
-                            if use_ttl:
-                                with parent._lock:
-                                    if (
-                                        parent._state_cache is not None
-                                        and (now_m - parent._state_cache[0]) < 2.5
-                                    ):
-                                        cached_entry = parent._state_cache
-                            if cached_entry is not None:
-                                _, raw_bytes, gz_bytes, etag = cached_entry
-                            else:
-                                state, _, _ = parent._run_coro(
+                            should_bg = False
+
+                            def _compute_and_store_state() -> tuple[bytes, bytes, str]:
+                                state_obj, _, _ = parent._run_coro(
                                     lambda: collect_console_state(app_ctx)
                                 )
                                 with parent._lock:
@@ -862,24 +858,49 @@ class ConsoleHttpServer:
                                     sel_job = parent._selected_job_id
                                     sel_insp = parent._selected_inspected_path
                                 if seq:
-                                    state["selection_seq"] = seq
+                                    state_obj["selection_seq"] = seq
                                     if sel_job:
-                                        state["selected_job_id"] = sel_job
+                                        state_obj["selected_job_id"] = sel_job
                                     if sel_insp:
-                                        state["selected_inspected_path"] = sel_insp
-                                raw_bytes = json.dumps(
-                                    state, ensure_ascii=False, allow_nan=False
+                                        state_obj["selected_inspected_path"] = sel_insp
+                                rbytes = json.dumps(
+                                    state_obj, ensure_ascii=False, allow_nan=False
                                 ).encode("utf-8")
-                                etag = _etag_state_digest(state)
-                                gz_bytes = gzip.compress(raw_bytes, compresslevel=4)
-                                if use_ttl:
+                                et = _etag_state_digest(state_obj)
+                                gbytes = gzip.compress(rbytes, compresslevel=4)
+                                if not os.environ.get("PYTEST_CURRENT_TEST"):
                                     with parent._lock:
                                         parent._state_cache = (
                                             time.monotonic(),
-                                            raw_bytes,
-                                            gz_bytes,
-                                            etag,
+                                            rbytes,
+                                            gbytes,
+                                            et,
                                         )
+                                return rbytes, gbytes, et
+
+                            if use_ttl:
+                                with parent._lock:
+                                    if parent._state_cache is not None:
+                                        cached_entry = parent._state_cache
+                                        age = now_m - cached_entry[0]
+                                        if age >= 2.0 and not parent._state_refreshing:
+                                            parent._state_refreshing = True
+                                            should_bg = True
+                            if should_bg:
+                                def _bg_refresh() -> None:
+                                    try:
+                                        _compute_and_store_state()
+                                    except Exception:
+                                        pass
+                                    finally:
+                                        with parent._lock:
+                                            parent._state_refreshing = False
+
+                                threading.Thread(target=_bg_refresh, daemon=True).start()
+                            if cached_entry is not None:
+                                _, raw_bytes, gz_bytes, etag = cached_entry
+                            else:
+                                raw_bytes, gz_bytes, etag = _compute_and_store_state()
                             inm = (self.headers.get("If-None-Match") or "").strip()
                             if inm and inm == etag:
                                 self._respond(
@@ -929,6 +950,10 @@ class ConsoleHttpServer:
                                 "build_component",
                                 "package_boot_image",
                                 "inspect_elf_audit",
+                                "hw_probes",
+                                "jtag_probe_targets",
+                                "jtag_target_control",
+                                "jtag_memory",
                             }
                             t_out = 360.0 if act_name in long_set else 45.0
                             st_p, raw_p, ctype_p = proxy_vitis_request(

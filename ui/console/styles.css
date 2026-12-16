@@ -5063,3 +5063,62 @@ td.mono {
   content-visibility: auto;
   contain-intrinsic-size: auto 48px;
 }
+
+.u-debug-details {
+  border-radius: 10px;
+  border: 1px solid var(--group-border);
+  background: var(--group);
+  padding: 10px 14px;
+  contain: layout style;
+}
+
+.u-debug-details[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.u-debug-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--label);
+  user-select: none;
+  list-style-position: inside;
+}
+
+.u-debug-out {
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--log);
+  color: var(--label);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.u-w-120 {
+  width: 120px;
+}
+
+.u-w-220 {
+  width: 220px;
+}
+
+.u-trig-row {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.u-target-pick {
+  cursor: pointer;
+}
+
+.u-target-pick:hover {
+  background: var(--control-hover);
+}

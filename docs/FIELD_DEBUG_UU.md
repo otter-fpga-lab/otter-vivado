@@ -13,6 +13,16 @@
 | **Python 3.10+ 与 `otter-vitis`** | 轻量运行 `otter-vitis field-agent`，无需拉起 Vitis IDE 或完整工具链 |
 | **`Otter-Uart-Full.exe`**（可选） | 有物理串口线时本地直看 UART |
 
+## 能力分工矩阵（重本体在主力机，完整调试在边端）
+
+| 能力 | 主力机（完整 Vivado/Vitis） | 出差笔记本（Vivado Lab Edition ~1.5 GB） |
+|---|---|---|
+| RTL 综合 / 布局布线 / 固件编译 / AI 协作 | 全部本机执行 | 浏览器远程操控主力机 `18765` |
+| `.bit` / `.elf` / `APP.bin` 部署与热替换 | 生成并增量 gzip 同步 | 本地 `xsdb.bat` 直连 `127.0.0.1:3121` 烧录 |
+| **JTAG Console**（MDM UART / DCC） | 双向文本收发 | 本地 `jtagterminal` 桥接，仅回传纯文本 |
+| **Vitis 调试**（JTAG 扫描 / Halt / Resume / Reset / Registers / `mrd`/`mwr` / 非侵入 DAP） | 网页操作与分析 | 本地 `xsdb.bat` 实时执行 |
+| **Vivado 硬件探针**（VIO 读写 / ILA 抓取） | 查看紧凑跳变波形表格 | 本地 `vivado_lab.bat` 抓取并保存完整 CSV，仅回传 `< 48 KiB` 压缩摘要 |
+
 ## 2. 两条 UU 远程端口映射规则
 
 所有服务均严格绑定 `127.0.0.1` 回环地址，不监听局域网或公网网卡：

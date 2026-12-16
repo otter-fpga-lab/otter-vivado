@@ -268,6 +268,38 @@ const ui = {
   bundleBusy: "",
   browsingDir: false,
   notesExpanded: false,
+  vitisDbgOpen: false,
+  hwProbesOpen: false,
+  lastPersistedEtag: "",
+  persistTimer: null,
+  vitisDbg: {
+    busy: "",
+    error: "",
+    targetsRaw: "",
+    targetsList: [],
+    processorFilter: "MicroBlaze*",
+    ctrlOutput: "",
+    memAddr: "0x80000000",
+    memCount: "4",
+    memValue: "",
+    memNonIntrusive: false,
+    memOutput: "",
+  },
+  hwProbes: {
+    busy: "",
+    error: "",
+    ltxOverride: "",
+    devices: [],
+    vios: [],
+    ilas: [],
+    selectedIla: "",
+    trigProbe: "",
+    trigValue: "1",
+    immediate: true,
+    timeoutSec: "15",
+    captureResult: null,
+    vioDrafts: {},
+  },
   bundleSyncResult: null,
   boardHwHost: "127.0.0.1",
   boardHwPort: "3121",
@@ -4991,7 +5023,15 @@ function selectCardForMemberUid(cards, memberUid) {
 }
 
 function renderAll() {
-  const snap = captureViewportState();
+  const activeEl = document.activeElement;
+  const activeId = activeEl && activeEl.id ? activeEl.id : "";
+  const canSelect =
+    activeEl &&
+    typeof activeEl.selectionStart === "number" &&
+    typeof activeEl.selectionEnd === "number";
+  const selStart = canSelect ? activeEl.selectionStart : null;
+  const selEnd = canSelect ? activeEl.selectionEnd : null;
+
   const rawItems = buildItems(ui.state);
   const cards = buildWorkbenchCards(rawItems, ui.state);
 
@@ -5014,22 +5054,32 @@ function renderAll() {
   const activeItem = resolveCardItem(activeCard);
   if (!activeItem && ui.activeTab !== "sessions") {
     renderEmptyState();
-    restoreViewportState(snap);
-    return;
+  } else {
+    byId("empty-stage").hidden = true;
+    byId("detail-shell").hidden = false;
+
+    renderPaneBar(activeItem);
+    updateTabVisibility(activeItem);
+
+    if (!activeItem || ui.activeTab === "sessions") renderSessionsTab();
+    else if (ui.activeTab === "overview") renderOverview(activeItem);
+    else if (ui.activeTab === "diagnostics") renderDiagnostics(activeItem);
+    else if (ui.activeTab === "reports") renderReports(activeItem);
   }
 
-  byId("empty-stage").hidden = true;
-  byId("detail-shell").hidden = false;
-
-  renderPaneBar(activeItem);
-  updateTabVisibility(activeItem);
-
-  if (!activeItem || ui.activeTab === "sessions") renderSessionsTab();
-  else if (ui.activeTab === "overview") renderOverview(activeItem);
-  else if (ui.activeTab === "diagnostics") renderDiagnostics(activeItem);
-  else if (ui.activeTab === "reports") renderReports(activeItem);
-
-  restoreViewportState(snap);
+  if (activeId && document.activeElement?.id !== activeId) {
+    const nextEl = byId(activeId);
+    if (nextEl && typeof nextEl.focus === "function") {
+      nextEl.focus({ preventScroll: true });
+      if (selStart !== null && selEnd !== null && typeof nextEl.setSelectionRange === "function") {
+        try {
+          nextEl.setSelectionRange(selStart, selEnd);
+        } catch {
+          // ignore non-text inputs
+        }
+      }
+    }
+  }
 }
 
 function isUserEditingInput() {
@@ -5112,14 +5162,26 @@ function applyIncomingState(payload) {
     }
   }
   setConnState("ready", "已同步", fmtTime(payload.server_time));
-  if (ui.transportMode === "http") {
-    try {
-      const compact = JSON.stringify(payload);
-      if (compact.length < 320000) {
-        window.localStorage?.setItem(LAST_STATE_CACHE_KEY, compact);
+  if (ui.transportMode === "http" && ui.lastStateEtag !== ui.lastPersistedEtag) {
+    const etagSnap = ui.lastStateEtag || "";
+    const payloadSnap = payload;
+    if (ui.persistTimer) clearTimeout(ui.persistTimer);
+    const saveFn = () => {
+      ui.persistTimer = null;
+      try {
+        const compact = JSON.stringify(payloadSnap);
+        if (compact.length < 320000) {
+          window.localStorage?.setItem(LAST_STATE_CACHE_KEY, compact);
+          ui.lastPersistedEtag = etagSnap;
+        }
+      } catch {
+        // ignore storage quota errors
       }
-    } catch {
-      // ignore storage quota errors
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      ui.persistTimer = window.requestIdleCallback(saveFn, { timeout: 600 });
+    } else {
+      ui.persistTimer = setTimeout(saveFn, 120);
     }
   }
   renderAll();
@@ -6672,12 +6734,130 @@ function setUnifiedMode(mode) {
   });
 }
 
+async function handleJtagProbeTargets() {
+  ui.vitisDbg.busy = "probe";
+  ui.vitisDbg.error = "";
+  renderBoardPane();
+  try {
+    const res = await callVitisAction("jtag_probe_targets", {
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+    });
+    const rawT = res?.targets;
+    ui.vitisDbg.targetsRaw = typeof rawT === "string" ? rawT : JSON.stringify(rawT || "", null, 2);
+    ui.vitisDbg.targetsList = Array.isArray(rawT) ? rawT : [];
+    showToast("已扫描 JTAG 链路目标", "success");
+  } catch (err) {
+    ui.vitisDbg.error = err?.message || String(err);
+    showToast(`扫描 JTAG 失败: ${ui.vitisDbg.error}`, "error");
+  } finally {
+    ui.vitisDbg.busy = "";
+    renderBoardPane();
+  }
+}
+
+async function handleJtagTargetCtrl(op) {
+  ui.vitisDbg.busy = op;
+  ui.vitisDbg.error = "";
+  renderBoardPane();
+  try {
+    const res = await callVitisAction("jtag_target_control", {
+      op,
+      processor_filter: String(ui.vitisDbg.processorFilter || "").trim(),
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+    });
+    ui.vitisDbg.ctrlOutput = String(res?.output || `(已完成 ${op})`);
+    showToast(`目标控制 ${op} 完成`, "success");
+  } catch (err) {
+    ui.vitisDbg.error = err?.message || String(err);
+    showToast(`目标控制失败: ${ui.vitisDbg.error}`, "error");
+  } finally {
+    ui.vitisDbg.busy = "";
+    renderBoardPane();
+  }
+}
+
+async function handleJtagMemory(op) {
+  ui.vitisDbg.busy = `mem_${op}`;
+  ui.vitisDbg.error = "";
+  renderBoardPane();
+  try {
+    const payload = {
+      op,
+      address: String(ui.vitisDbg.memAddr || "").trim(),
+      count: Math.max(1, Math.min(Number(ui.vitisDbg.memCount || 4) || 4, 256)),
+      force: true,
+      non_intrusive: Boolean(ui.vitisDbg.memNonIntrusive),
+      processor_filter: String(ui.vitisDbg.processorFilter || "").trim(),
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      session_id: String(ui.boardSessionId || "board-console").trim() || "board-console",
+    };
+    if (op === "write") payload.value = String(ui.vitisDbg.memValue || "").trim();
+    const res = await callVitisAction("jtag_memory", payload);
+    ui.vitisDbg.memOutput = String(res?.output || `(已完成 ${op})`);
+    showToast(`内存${op === "write" ? "写入" : "读取"}完成`, "success");
+  } catch (err) {
+    ui.vitisDbg.error = err?.message || String(err);
+    showToast(`内存操作失败: ${ui.vitisDbg.error}`, "error");
+  } finally {
+    ui.vitisDbg.busy = "";
+    renderBoardPane();
+  }
+}
+
+async function handleHwProbes(op, extra = {}) {
+  ui.hwProbes.busy = op;
+  ui.hwProbes.error = "";
+  renderBoardPane();
+  try {
+    const payload = {
+      op,
+      host: String(ui.boardHwHost || "127.0.0.1").trim() || "127.0.0.1",
+      port: Number(ui.boardHwPort || 3121) || 3121,
+      ...extra,
+    };
+    const ltxOv = String(ui.hwProbes.ltxOverride || "").trim();
+    if (ltxOv) payload.ltx_path = ltxOv;
+    else if (ui.bundle?.bundle_dir) payload.bundle_dir = ui.bundle.bundle_dir;
+    const res = await callVitisAction("hw_probes", payload);
+    if (op === "ila_capture") {
+      ui.hwProbes.captureResult = res;
+      showToast(`ILA 抓取完成（${res?.summary?.total_samples || 0} 采样点）`, "success");
+    } else {
+      ui.hwProbes.devices = Array.isArray(res?.devices) ? res.devices : [];
+      ui.hwProbes.vios = Array.isArray(res?.vios) ? res.vios : [];
+      ui.hwProbes.ilas = Array.isArray(res?.ilas) ? res.ilas : [];
+      if (!ui.hwProbes.selectedIla && ui.hwProbes.ilas.length) {
+        ui.hwProbes.selectedIla = ui.hwProbes.ilas[0].name || "";
+      }
+      showToast(
+        op === "vio_write" ? "VIO 写入并回读完成" : `已扫描 ${ui.hwProbes.vios.length} 个 VIO / ${ui.hwProbes.ilas.length} 个 ILA`,
+        "success"
+      );
+    }
+  } catch (err) {
+    ui.hwProbes.error = err?.message || String(err);
+    showToast(`硬件探针操作失败: ${ui.hwProbes.error}`, "error");
+  } finally {
+    ui.hwProbes.busy = "";
+    renderBoardPane();
+  }
+}
+
 function setPaneHtmlIfChanged(host, html) {
   if (!host || host.__lastHtml === html) return false;
   const detailsEl = host.querySelector(".u-notes-details");
   if (detailsEl) {
     ui.notesExpanded = Boolean(detailsEl.open);
   }
+  const vDbgDet = host.querySelector("#u-vitis-dbg-det");
+  if (vDbgDet) ui.vitisDbgOpen = Boolean(vDbgDet.open);
+  const hwDet = host.querySelector("#u-hw-probes-det");
+  if (hwDet) ui.hwProbesOpen = Boolean(hwDet.open);
   const prevScroll = host.scrollTop;
   host.__lastHtml = html;
   host.innerHTML = html;
@@ -7061,6 +7241,119 @@ function renderBoardPane() {
       ? `<button type="button" class="btn primary" data-u-act="ensure-local">启动本机 Vitis 后端</button>`
       : "";
 
+  const vd = ui.vitisDbg;
+  const targetPickRows = vd.targetsList.length
+    ? `<div class="u-table-wrap"><table class="u-table"><thead><tr><th>ID</th><th>名称 / 链路</th><th>状态</th></tr></thead><tbody>${vd.targetsList
+        .map((t) => {
+          const tName = typeof t === "string" ? t : t.name || t.target || JSON.stringify(t);
+          const tId = typeof t === "object" && t ? t.id ?? "—" : "—";
+          const tState = typeof t === "object" && t ? t.state || "—" : "—";
+          return `<tr class="u-target-pick" data-u-act="pick-jtag-target" data-filter="${escapeHtml(tName)}"><td class="mono-cell">${escapeHtml(String(tId))}</td><td class="mono-cell">${escapeHtml(tName)}</td><td>${escapeHtml(String(tState))}</td></tr>`;
+        })
+        .join("")}</tbody></table></div>`
+    : vd.targetsRaw
+      ? `<pre class="u-debug-out">${escapeHtml(vd.targetsRaw)}</pre>`
+      : "";
+
+  const vitisDbgCard = `
+    <details id="u-vitis-dbg-det" class="u-debug-details"${ui.vitisDbgOpen ? " open" : ""}>
+      <summary class="u-debug-summary">Vitis 调试（JTAG 链路 · CPU 控制 · 寄存器读写）</summary>
+      ${vd.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(vd.error)}</div>` : ""}
+      <div class="u-row">
+        <button type="button" class="btn primary" data-u-act="jtag-probe" ${vd.busy ? "disabled" : ""}>${vd.busy === "probe" ? "扫描中…" : "扫描 JTAG 链路"}</button>
+        <div class="u-field u-w-220">
+          <input id="u-dbg-filter" class="text-field mono" type="text" value="${escapeHtml(vd.processorFilter)}" placeholder="处理器过滤，如 MicroBlaze*" />
+        </div>
+        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="stop" ${vd.busy ? "disabled" : ""}>Halt</button>
+        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="resume" ${vd.busy ? "disabled" : ""}>Resume</button>
+        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="reset_proc" ${vd.busy ? "disabled" : ""}>Reset Core</button>
+        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="state" ${vd.busy ? "disabled" : ""}>State</button>
+        <button type="button" class="btn" data-u-act="jtag-ctrl" data-op="registers" ${vd.busy ? "disabled" : ""}>Registers</button>
+      </div>
+      ${targetPickRows}
+      ${vd.ctrlOutput ? `<pre class="u-debug-out">${escapeHtml(vd.ctrlOutput)}</pre>` : ""}
+      <div class="u-row">
+        <input id="u-mem-addr" class="text-field mono u-w-150" type="text" value="${escapeHtml(vd.memAddr)}" placeholder="0x80000000" />
+        <input id="u-mem-count" class="text-field mono u-w-88" type="text" value="${escapeHtml(vd.memCount)}" placeholder="字数" />
+        <input id="u-mem-val" class="text-field mono u-w-120" type="text" value="${escapeHtml(vd.memValue)}" placeholder="写入值 0x..." />
+        <label class="u-check">
+          <input id="u-mem-ni" type="checkbox" ${vd.memNonIntrusive ? "checked" : ""} />
+          <span>非侵入 (DAP)</span>
+        </label>
+        <button type="button" class="btn" data-u-act="jtag-mem" data-op="read" ${vd.busy ? "disabled" : ""}>读取 (mrd)</button>
+        <button type="button" class="btn" data-u-act="jtag-mem" data-op="write" ${vd.busy ? "disabled" : ""}>写入 (mwr)</button>
+      </div>
+      ${vd.memOutput ? `<pre class="u-debug-out">${escapeHtml(vd.memOutput)}</pre>` : ""}
+    </details>
+  `;
+
+  const hp = ui.hwProbes;
+  const vioRows = hp.vios.length
+    ? hp.vios
+        .map((v) => {
+          const probes = Array.isArray(v.probes) ? v.probes : [];
+          return `
+            <div class="u-ws-item">
+              <div class="u-row-tight"><strong>${escapeHtml(v.name || "VIO")}</strong></div>
+              <div class="u-table-wrap"><table class="u-table"><thead><tr><th>探针</th><th>方向</th><th>位宽</th><th>当前值 / 写入</th></tr></thead><tbody>
+              ${probes
+                .map((p) => {
+                  const isOut = String(p.direction || "").toUpperCase() === "OUTPUT";
+                  const dKey = `${v.name}::${p.name}`;
+                  const draft = hp.vioDrafts[dKey] ?? p.value ?? "0";
+                  return `<tr><td class="mono-cell">${escapeHtml(p.name)}</td><td>${escapeHtml(p.direction)}</td><td>${escapeHtml(String(p.width ?? 1))}</td><td>${
+                    isOut
+                      ? `<div class="u-row-tight"><input class="text-field mono u-w-120" data-vio-key="${escapeHtml(dKey)}" type="text" value="${escapeHtml(String(draft))}" /><button type="button" class="btn" data-u-act="vio-write" data-vio="${escapeHtml(v.name)}" data-probe="${escapeHtml(p.name)}" data-key="${escapeHtml(dKey)}" ${hp.busy ? "disabled" : ""}>写入</button></div>`
+                      : `<span class="mono">${escapeHtml(String(p.value ?? "—"))}</span>`
+                  }</td></tr>`;
+                })
+                .join("")}
+              </tbody></table></div>
+            </div>`;
+        })
+        .join("")
+    : "";
+
+  const ilaOpts = hp.ilas
+    .map((il) => `<option value="${escapeHtml(il.name)}" ${il.name === hp.selectedIla ? "selected" : ""}>${escapeHtml(il.name)}</option>`)
+    .join("");
+  const cap = hp.captureResult;
+  const capHtml = cap?.summary
+    ? `
+      <div class="u-muted">已抓取 <strong>${escapeHtml(cap.ila_name || "")}</strong> · 共 ${escapeHtml(String(cap.summary.total_samples ?? 0))} 点 · 触发点 ${escapeHtml(String(cap.summary.trigger_sample ?? "—"))} · 边端 CSV：<span class="mono">${escapeHtml(cap.csv_path || "")}</span></div>
+      <div class="u-table-wrap"><table class="u-table"><thead><tr><th>Sample</th>${(cap.summary.columns || []).slice(0, 8).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead><tbody>
+        ${(cap.summary.rows || [])
+          .slice(0, 32)
+          .map(
+            (r) =>
+              `<tr class="${r.trigger ? "u-trig-row" : ""}"><td class="mono-cell">${escapeHtml(String(r.sample))}${r.trigger ? " ★" : ""}</td>${(cap.summary.columns || []).slice(0, 8).map((c) => `<td class="mono-cell">${escapeHtml(String(r.values?.[c] ?? ""))}</td>`).join("")}</tr>`
+          )
+          .join("")}
+      </tbody></table></div>`
+    : "";
+
+  const hwProbesCard = `
+    <details id="u-hw-probes-det" class="u-debug-details"${ui.hwProbesOpen ? " open" : ""}>
+      <summary class="u-debug-summary">Vivado 硬件探针（VIO / ILA · 边端本地 vivado_lab）</summary>
+      ${hp.error ? `<div class="u-banner" data-tone="fail">${escapeHtml(hp.error)}</div>` : ""}
+      <div class="u-row">
+        <input id="u-ltx-override" class="text-field mono u-grow" type="text" value="${escapeHtml(hp.ltxOverride)}" placeholder="可选覆盖 .ltx 路径（留空则自动使用当前部署包内的 .ltx）" />
+        <button type="button" class="btn primary" data-u-act="hp-scan" ${hp.busy ? "disabled" : ""}>${hp.busy === "scan" ? "扫描中…" : "扫描 ILA / VIO"}</button>
+        <button type="button" class="btn" data-u-act="hp-vio-read" ${hp.busy ? "disabled" : ""}>刷新 VIO</button>
+      </div>
+      ${hp.devices.length ? `<div class="u-sub">器件：${escapeHtml(hp.devices.join(", "))}</div>` : ""}
+      ${vioRows}
+      <div class="u-row">
+        <select id="u-ila-select" class="u-select u-w-220" aria-label="选择 ILA">${ilaOpts || '<option value="">(自动首个 ILA)</option>'}</select>
+        <input id="u-ila-probe" class="text-field mono u-w-220" type="text" value="${escapeHtml(hp.trigProbe)}" placeholder="可选触发探针名" />
+        <input id="u-ila-val" class="text-field mono u-w-88" type="text" value="${escapeHtml(hp.trigValue)}" placeholder="值" />
+        <label class="u-check"><input id="u-ila-imm" type="checkbox" ${hp.immediate ? "checked" : ""} /><span>立即触发</span></label>
+        <button type="button" class="btn primary" data-u-act="hp-ila-cap" ${hp.busy ? "disabled" : ""}>${hp.busy === "ila_capture" ? "抓取中…" : "抓取波形"}</button>
+      </div>
+      ${capHtml}
+    </details>
+  `;
+
   const boardHtml = `
     <section class="u-card">
       <div class="u-card-head">
@@ -7149,6 +7442,8 @@ function renderBoardPane() {
         <button type="button" class="btn primary" data-u-act="jtag-send">发送</button>
       </div>
     </section>
+    ${vitisDbgCard}
+    ${hwProbesCard}
   `;
   setPaneHtmlIfChanged(host, boardHtml);
   updateJtagTermDom();
@@ -7202,6 +7497,31 @@ function bindUnifiedEvents() {
     else if (act === "jtag-close") void handleJtagClose();
     else if (act === "jtag-send") void handleJtagSend();
     else if (act === "jtag-quick-cmd") void handleJtagQuickCmd(el.dataset.cmd || "");
+    else if (act === "jtag-probe") void handleJtagProbeTargets();
+    else if (act === "pick-jtag-target") {
+      ui.vitisDbg.processorFilter = el.dataset.filter || "";
+      renderBoardPane();
+    } else if (act === "jtag-ctrl") void handleJtagTargetCtrl(el.dataset.op || "state");
+    else if (act === "jtag-mem") void handleJtagMemory(el.dataset.op || "read");
+    else if (act === "hp-scan") void handleHwProbes("scan");
+    else if (act === "hp-vio-read") void handleHwProbes("vio_read");
+    else if (act === "vio-write") {
+      const k = el.dataset.key || "";
+      const v = ui.hwProbes.vioDrafts[k] ?? "0";
+      void handleHwProbes("vio_write", {
+        vio_name: el.dataset.vio || "",
+        probe_name: el.dataset.probe || "",
+        value: String(v),
+      });
+    } else if (act === "hp-ila-cap") {
+      void handleHwProbes("ila_capture", {
+        ila_name: ui.hwProbes.selectedIla || "",
+        probe_name: ui.hwProbes.trigProbe || "",
+        value: ui.hwProbes.trigValue || "",
+        immediate: Boolean(ui.hwProbes.immediate),
+        timeout_sec: Math.max(3, Math.min(Number(ui.hwProbes.timeoutSec || 15) || 15, 30)),
+      });
+    }
     else if (act === "jtag-clear") {
       ui.jtagTerm.text = "";
       updateJtagTermDom();
@@ -7215,9 +7535,16 @@ function bindUnifiedEvents() {
     const id = ev.target?.id;
     if (id === "u-target-select") void handleSelectUnifiedTarget(ev.target.value);
     else if (id === "u-auto-resume") ui.boardAutoResume = Boolean(ev.target.checked);
+    else if (id === "u-mem-ni") ui.vitisDbg.memNonIntrusive = Boolean(ev.target.checked);
+    else if (id === "u-ila-select") ui.hwProbes.selectedIla = ev.target.value;
+    else if (id === "u-ila-imm") ui.hwProbes.immediate = Boolean(ev.target.checked);
   });
   boardPane?.addEventListener("input", (ev) => {
     const id = ev.target?.id;
+    if (ev.target?.dataset?.vioKey) {
+      ui.hwProbes.vioDrafts[ev.target.dataset.vioKey] = ev.target.value;
+      return;
+    }
     if (id === "u-bundle-dir") ui.bundleDirInput = ev.target.value;
     else if (id === "u-hw-host") ui.boardHwHost = ev.target.value;
     else if (id === "u-hw-port") ui.boardHwPort = ev.target.value;
@@ -7227,6 +7554,13 @@ function bindUnifiedEvents() {
     else if (id === "u-tgt-url") ui.newTargetDraft.url = ev.target.value;
     else if (id === "u-tgt-token") ui.newTargetDraft.token = ev.target.value;
     else if (id === "jtag-term-input") ui.jtagTerm.draft = ev.target.value;
+    else if (id === "u-dbg-filter") ui.vitisDbg.processorFilter = ev.target.value;
+    else if (id === "u-mem-addr") ui.vitisDbg.memAddr = ev.target.value;
+    else if (id === "u-mem-count") ui.vitisDbg.memCount = ev.target.value;
+    else if (id === "u-mem-val") ui.vitisDbg.memValue = ev.target.value;
+    else if (id === "u-ltx-override") ui.hwProbes.ltxOverride = ev.target.value;
+    else if (id === "u-ila-probe") ui.hwProbes.trigProbe = ev.target.value;
+    else if (id === "u-ila-val") ui.hwProbes.trigValue = ev.target.value;
   });
   boardPane?.addEventListener("keydown", (ev) => {
     if (ev.key !== "Enter") return;

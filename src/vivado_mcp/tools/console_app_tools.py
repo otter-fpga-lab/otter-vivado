@@ -1220,10 +1220,27 @@ def _enrich_etas_sync(
             scanned_roots.add(pkey)
             project_contexts[pkey] = ctx_info
 
+    finished_enriched = 0
     for job in batch_jobs:
         if not isinstance(job, dict):
             continue
         job_status = str(job.get("status") or "").lower()
+        is_active_job = job_status in {"running", "queued"}
+        if not is_active_job:
+            if finished_enriched >= 14:
+                with contextlib.suppress(Exception):
+                    role, script_label = classify_batch_job_role(job)
+                    job["job_role"] = role
+                    job["script_label"] = script_label
+                with contextlib.suppress(Exception):
+                    job["tool_meta"] = infer_toolchain_meta(
+                        part=str(job.get("part") or ""),
+                        version=str(job.get("vivado_version") or ""),
+                        profile=str(job.get("profile") or ""),
+                        vivado_path=str(job.get("vivado_path") or ""),
+                    )
+                continue
+            finished_enriched += 1
         cache_key: tuple[Any, ...] | None = None
         if can_cache_enrich and job_status not in {"running", "queued"} and not job.get("external"):
             rsig = _quick_runs_sig(
