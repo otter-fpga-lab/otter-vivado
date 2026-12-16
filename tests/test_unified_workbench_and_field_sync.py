@@ -508,3 +508,28 @@ def test_per_monitor_dpi_v2_context_clean():
     else:
         with unified_bridge._per_monitor_dpi_v2():
             pass
+
+
+def test_com_folder_dialog_creates_and_releases_cleanly(tmp_path: Path):
+    import ctypes
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Win32 COM test")
+    from ctypes import wintypes
+
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    hr = ole32.CoInitializeEx(None, 0x2)
+    uninit = hr in (0, 1)
+    try:
+        dlg, vfn = unified_bridge._create_com_folder_dialog(
+            ole32, shell32, str(tmp_path), "Test Picker"
+        )
+        assert dlg.value
+        vfn(dlg, 2, ctypes.c_ulong)(dlg)
+    finally:
+        if uninit:
+            ole32.CoUninitialize()

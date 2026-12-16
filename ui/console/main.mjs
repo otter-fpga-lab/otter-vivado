@@ -255,6 +255,7 @@ const ui = {
   showAddTargetForm: false,
   newTargetDraft: { id: "", label: "", url: "127.0.0.1:18776", token: "" },
   vitisState: null,
+  vitisStateLoadedAt: 0,
   vitisLoading: false,
   vitisError: "",
   vitisBusyAction: "",
@@ -266,6 +267,7 @@ const ui = {
   bundleError: "",
   bundleBusy: "",
   browsingDir: false,
+  notesExpanded: false,
   bundleSyncResult: null,
   boardHwHost: "127.0.0.1",
   boardHwPort: "3121",
@@ -6121,12 +6123,12 @@ function normalizeLoopbackInputUrl(raw) {
   return `http://${text}`;
 }
 
-async function loadUnifiedTargets({ silent = false } = {}) {
+async function loadUnifiedTargets({ silent = false, render = true } = {}) {
   if (ui.transportMode !== "http") return;
   if (!silent) {
     ui.unifiedTargets.loading = true;
     ui.unifiedTargets.error = "";
-    renderUnifiedActivePane();
+    if (render) renderUnifiedActivePane();
   }
   try {
     const data = await unifiedFetchJson("/api/unified/targets");
@@ -6141,19 +6143,20 @@ async function loadUnifiedTargets({ silent = false } = {}) {
     ui.unifiedTargets.loading = false;
     ui.unifiedTargets.error = err?.message || String(err);
   }
-  renderUnifiedActivePane();
+  if (render) renderUnifiedActivePane();
 }
 
-async function loadVitisState({ silent = false } = {}) {
+async function loadVitisState({ silent = false, render = true } = {}) {
   if (ui.transportMode !== "http") return;
   if (!silent) {
     ui.vitisLoading = true;
     ui.vitisError = "";
-    renderUnifiedActivePane();
+    if (render) renderUnifiedActivePane();
   }
   try {
     const data = await unifiedFetchJson("/vitis-api/state");
     ui.vitisState = data;
+    ui.vitisStateLoadedAt = Date.now();
     ui.vitisLoading = false;
     ui.vitisError = "";
     if (Array.isArray(data?.bundles)) {
@@ -6173,13 +6176,14 @@ async function loadVitisState({ silent = false } = {}) {
   } catch (err) {
     ui.vitisLoading = false;
     ui.vitisState = null;
+    ui.vitisStateLoadedAt = 0;
     ui.vitisError = err?.message || String(err);
     ui.unifiedTargets.active_health = {
       ...(ui.unifiedTargets.active_health || {}),
       online: false,
     };
   }
-  renderUnifiedActivePane();
+  if (render) renderUnifiedActivePane();
 }
 
 async function callVitisAction(action, payload = {}, { targetId = "" } = {}) {
@@ -6335,17 +6339,29 @@ async function handleInspectBundle(dirPath, { updateInput = true } = {}) {
 async function handleBrowseBundleDir() {
   if (ui.browsingDir) return;
   ui.browsingDir = true;
-  renderUnifiedActivePane();
+  const btn = document.querySelector('[data-u-act="browse-bundle-dir"]');
+  const origLabel = btn ? btn.textContent : "浏览…";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "打开中…";
+  }
   try {
-    const res = await unifiedFetchJson("/api/unified/browse-dir", {
-      method: "POST",
-      body: JSON.stringify({
-        initial_dir: String(ui.bundleDirInput || "").trim(),
-        title: "选择部署包目录 (board_bundle)",
-      }),
-    });
+    const initialDir = String(ui.bundleDirInput || "").trim();
+    const dlgTitle = "选择部署包目录 (board_bundle)";
+    const apiObj = window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+    let res = null;
+    if (apiObj && typeof apiObj.pick_folder === "function") {
+      res = await apiObj.pick_folder(initialDir, dlgTitle);
+    } else {
+      res = await unifiedFetchJson("/api/unified/browse-dir", {
+        method: "POST",
+        body: JSON.stringify({ initial_dir: initialDir, title: dlgTitle }),
+      });
+    }
     if (res && !res.cancelled && res.path) {
       ui.bundleDirInput = String(res.path);
+      const inp = byId("u-bundle-dir");
+      if (inp) inp.value = ui.bundleDirInput;
       if (getActiveUnifiedTarget().mode !== "field_edge") {
         await handleInspectBundle(ui.bundleDirInput, { updateInput: true });
       } else {
@@ -6356,7 +6372,11 @@ async function handleBrowseBundleDir() {
     showToast(`打开文件夹选择框失败: ${err?.message || String(err)}`, "error");
   } finally {
     ui.browsingDir = false;
-    renderUnifiedActivePane();
+    const curBtn = document.querySelector('[data-u-act="browse-bundle-dir"]');
+    if (curBtn) {
+      curBtn.disabled = false;
+      curBtn.textContent = origLabel || "浏览…";
+    }
   }
 }
 
@@ -6616,13 +6636,35 @@ function setUnifiedMode(mode) {
     stopJtagPoll();
     return;
   }
+  const hasFreshCache = Boolean(ui.vitisState) && Date.now() - ui.vitisStateLoadedAt < 5000;
   renderUnifiedActivePane();
-  void loadUnifiedTargets({ silent: true }).then(() => loadVitisState({ silent: false }));
   if (next === "board" && ui.jtagTerm.connected) {
     scheduleJtagPoll();
   } else {
     stopJtagPoll();
   }
+  if (hasFreshCache) {
+    return;
+  }
+  void Promise.all([
+    loadUnifiedTargets({ silent: true, render: false }),
+    loadVitisState({ silent: Boolean(ui.vitisState), render: false }),
+  ]).then(() => {
+    if (ui.unifiedMode === next) renderUnifiedActivePane();
+  });
+}
+
+function setPaneHtmlIfChanged(host, html) {
+  if (!host || host.__lastHtml === html) return false;
+  const detailsEl = host.querySelector(".u-notes-details");
+  if (detailsEl) {
+    ui.notesExpanded = Boolean(detailsEl.open);
+  }
+  const prevScroll = host.scrollTop;
+  host.__lastHtml = html;
+  host.innerHTML = html;
+  host.scrollTop = prevScroll;
+  return true;
 }
 
 function renderUnifiedActivePane() {
@@ -6784,7 +6826,9 @@ function renderVitisPane() {
         .join("")
     : `<tr><td colspan="5" class="u-sub">暂无调试会话</td></tr>`;
 
-  host.innerHTML = `
+  setPaneHtmlIfChanged(
+    host,
+    `
     <section class="u-card">
       <div class="u-card-head">
         <span class="u-card-title">Vitis 固件后端</span>
@@ -6827,7 +6871,8 @@ function renderVitisPane() {
         </table>
       </div>
     </section>
-  `;
+  `
+  );
 }
 
 function renderBoardPane() {
@@ -6949,7 +6994,7 @@ function renderBoardPane() {
   }
   const notesHtml = notesParts.length
     ? `
-      <details class="u-notes-details">
+      <details class="u-notes-details"${ui.notesExpanded ? " open" : ""}>
         <summary class="u-notes-summary">出包说明与测试记录${notesObj?.name ? ` · ${escapeHtml(notesObj.name)}` : ""}</summary>
         ${notesParts.join("")}
       </details>
@@ -6998,7 +7043,7 @@ function renderBoardPane() {
       ? `<button type="button" class="btn primary" data-u-act="ensure-local">启动本机 Vitis 后端</button>`
       : "";
 
-  host.innerHTML = `
+  const boardHtml = `
     <section class="u-card">
       <div class="u-card-head">
         <span class="u-card-title">部署目标与 hw_server</span>
@@ -7087,6 +7132,7 @@ function renderBoardPane() {
       </div>
     </section>
   `;
+  setPaneHtmlIfChanged(host, boardHtml);
   updateJtagTermDom();
 }
 
@@ -7459,6 +7505,8 @@ async function initHttpMode() {
   await refreshState({ silent: Boolean(ui.state), force: true });
   if (ui.unifiedMode !== "vivado") {
     setUnifiedMode(ui.unifiedMode);
+  } else {
+    setTimeout(() => void loadUnifiedTargets({ silent: true, render: false }), 600);
   }
   syncAutoRefresh();
 }

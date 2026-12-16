@@ -532,6 +532,27 @@ class DesktopWindowApi:
         except Exception:
             return False
 
+    def pick_folder(
+        self,
+        initial_dir: str = "",
+        title: str = "选择部署包目录 (board_bundle)",
+    ) -> dict[str, Any]:
+        """Open a fast modal Win32 COM folder picker parented directly to this window."""
+        from vivado_mcp.unified_bridge import browse_local_directory
+
+        def _do() -> str:
+            res = browse_local_directory(
+                str(initial_dir or ""),
+                title=str(title or "选择部署包目录 (board_bundle)"),
+                owner_hwnd=self._hwnd(),
+            )
+            return json.dumps(res, ensure_ascii=False)
+
+        raw = self._invoke_ui(_do)
+        if isinstance(raw, str):
+            return dict(json.loads(raw))
+        return {"cancelled": True, "path": ""}
+
 
 def _claim_single_instance(
     profile_name: str,

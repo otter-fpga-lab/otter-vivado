@@ -508,15 +508,176 @@ def _per_monitor_dpi_v2() -> Iterator[None]:
                 pass
 
 
+def _create_com_folder_dialog(
+    ole32: Any, shell32: Any, initial_dir: str, title: str
+) -> tuple[Any, Any]:
+    """Create and configure a Win32 COM IFileOpenDialog for folder picking."""
+    from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def _vfn(ptr: Any, idx: int, restype: Any, *argtypes: Any) -> Any:
+        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])
+
+    clsid_fod = _GUID(
+        0xDC1C5A9C,
+        0xE88A,
+        0x4DDE,
+        (ctypes.c_ubyte * 8)(0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7),
+    )
+    iid_fod = _GUID(
+        0xD57C7288,
+        0xD4AD,
+        0x4768,
+        (ctypes.c_ubyte * 8)(0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60),
+    )
+    iid_item = _GUID(
+        0x43826D1E,
+        0xE718,
+        0x42EE,
+        (ctypes.c_ubyte * 8)(0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE),
+    )
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    dlg = ctypes.c_void_p()
+    hr = ole32.CoCreateInstance(
+        ctypes.byref(clsid_fod), None, 1, ctypes.byref(iid_fod), ctypes.byref(dlg)
+    )
+    if hr != 0 or not dlg.value:
+        raise OSError(f"CoCreateInstance(FileOpenDialog) failed: 0x{hr & 0xFFFFFFFF:08x}")
+    opts = wintypes.DWORD(0)
+    if _vfn(dlg, 10, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(dlg, ctypes.byref(opts)) == 0:
+        # FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR
+        new_opts = opts.value | 0x20 | 0x40 | 0x800 | 0x8
+        _vfn(dlg, 9, ctypes.c_long, wintypes.DWORD)(dlg, new_opts)
+    _vfn(dlg, 17, ctypes.c_long, wintypes.LPCWSTR)(dlg, str(title or "选择部署包目录"))
+    init_dir = _resolve_dialog_initial_dir(initial_dir)
+    if init_dir:
+        shell32.SHCreateItemFromParsingName.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+        folder_item = ctypes.c_void_p()
+        hr_f = shell32.SHCreateItemFromParsingName(
+            init_dir, None, ctypes.byref(iid_item), ctypes.byref(folder_item)
+        )
+        if hr_f == 0 and folder_item.value:
+            try:
+                _vfn(dlg, 12, ctypes.c_long, ctypes.c_void_p)(dlg, folder_item)
+            finally:
+                _vfn(folder_item, 2, ctypes.c_ulong)(folder_item)
+    return dlg, _vfn
+
+
+def _win32_pick_folder_sta(
+    initial_dir: str, title: str, *, owner_hwnd: int = 0
+) -> dict[str, Any]:
+    from ctypes import wintypes
+
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    user32 = ctypes.windll.user32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    if (hr_init & 0xFFFFFFFF) == 0x80010106:
+        raise BlockingIOError("RPC_E_CHANGED_MODE")
+    should_uninit = hr_init in (0, 1)
+    dlg = None
+    res_item = None
+    vfn = None
+    try:
+        with _per_monitor_dpi_v2():
+            dlg, vfn = _create_com_folder_dialog(ole32, shell32, initial_dir, title)
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            hwnd = int(owner_hwnd or user32.GetForegroundWindow() or 0)
+            hr_show = vfn(dlg, 3, ctypes.c_long, wintypes.HWND)(dlg, hwnd)
+            if (hr_show & 0xFFFFFFFF) == 0x800704C7:  # ERROR_CANCELLED
+                return {"cancelled": True, "path": ""}
+            if hr_show != 0:
+                raise OSError(f"IFileOpenDialog.Show failed: 0x{hr_show & 0xFFFFFFFF:08x}")
+            res_item = ctypes.c_void_p()
+            hr_res = vfn(dlg, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                dlg, ctypes.byref(res_item)
+            )
+            if hr_res != 0 or not res_item.value:
+                raise OSError(f"IFileOpenDialog.GetResult failed: 0x{hr_res & 0xFFFFFFFF:08x}")
+            out_name = ctypes.c_void_p()
+            hr_name = vfn(
+                res_item, 5, ctypes.c_long, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+            )(res_item, 0x80058000, ctypes.byref(out_name))
+            if hr_name != 0 or not out_name.value:
+                raise OSError(f"IShellItem.GetDisplayName failed: 0x{hr_name & 0xFFFFFFFF:08x}")
+            try:
+                selected = ctypes.wstring_at(out_name.value)
+            finally:
+                ole32.CoTaskMemFree(out_name)
+            return {"cancelled": False, "path": str(Path(selected).expanduser().resolve())}
+    finally:
+        if res_item is not None and res_item.value and vfn is not None:
+            vfn(res_item, 2, ctypes.c_ulong)(res_item)
+        if dlg is not None and dlg.value and vfn is not None:
+            vfn(dlg, 2, ctypes.c_ulong)(dlg)
+        if should_uninit:
+            ole32.CoUninitialize()
+
+
+def _win32_pick_folder(
+    initial_dir: str, title: str, *, owner_hwnd: int = 0
+) -> dict[str, Any]:
+    try:
+        return _win32_pick_folder_sta(initial_dir, title, owner_hwnd=owner_hwnd)
+    except BlockingIOError:
+        box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                box["res"] = _win32_pick_folder_sta(
+                    initial_dir, title, owner_hwnd=owner_hwnd
+                )
+            except Exception as exc:
+                box["err"] = exc
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join()
+        if "err" in box:
+            raise box["err"]
+        return box["res"]
+
+
 def browse_local_directory(
     initial_dir: str = "",
     *,
     title: str = "选择部署包目录 (board_bundle)",
+    owner_hwnd: int = 0,
 ) -> dict[str, Any]:
-    """Open native OS folder picker without spawning a shell."""
+    """Open native OS folder picker (fast Win32 COM IFileOpenDialog, Tk fallback)."""
     if not _BROWSE_LOCK.acquire(blocking=False):
         raise RuntimeError("文件夹选择对话框已打开，请先完成或取消当前选择。")
     try:
+        if sys.platform == "win32":
+            try:
+                return _win32_pick_folder(initial_dir, title, owner_hwnd=owner_hwnd)
+            except Exception:
+                pass
         try:
             import tkinter as tk
             from tkinter import filedialog
