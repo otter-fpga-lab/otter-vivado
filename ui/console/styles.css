@@ -5048,3 +5048,18 @@ td.mono {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* 布局与绘制隔离，降低列表刷新与模式切换开销 */
+.sidebar,
+.main-pane,
+.unified-pane,
+.u-card,
+.verdict-card {
+  contain: layout style;
+}
+
+.nav-card,
+.act-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}

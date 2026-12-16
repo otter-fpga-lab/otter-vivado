@@ -848,7 +848,7 @@ class ConsoleHttpServer:
                                 with parent._lock:
                                     if (
                                         parent._state_cache is not None
-                                        and (now_m - parent._state_cache[0]) < 1.2
+                                        and (now_m - parent._state_cache[0]) < 2.5
                                     ):
                                         cached_entry = parent._state_cache
                             if cached_entry is not None:

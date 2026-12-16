@@ -4214,7 +4214,7 @@ function renderDiagnostics(item) {
         .join("")}</div>`
     : `<div class="group group-pad"><p class="muted">当前过滤条件下无告警或错误条目。${d.scope ? ` (${escapeHtml(d.scope)})` : ""}</p></div>`;
 
-  el.innerHTML = `
+  const nextDiagHtml = `
     <div class="stack">
       <div class="diag-toolbar">
         <div class="seg seg-sm" role="group" aria-label="严重度筛选">
@@ -4236,6 +4236,12 @@ function renderDiagnostics(item) {
       ${rowsHtml}
     </div>
   `;
+  if (el._lastHtml === nextDiagHtml) return;
+  const diagScrollHost = el.closest(".detail-scroll") || el.parentElement;
+  const diagPrevScroll = diagScrollHost ? diagScrollHost.scrollTop : 0;
+  el.innerHTML = nextDiagHtml;
+  el._lastHtml = nextDiagHtml;
+  if (diagScrollHost) diagScrollHost.scrollTop = diagPrevScroll;
 
   for (const btn of el.querySelectorAll(".pill-btn")) {
     btn.addEventListener("click", () => {
@@ -4326,7 +4332,7 @@ function renderReports(item) {
             .join("")
         : `<div class="terminal-msg">没有匹配的行或内容为空。</div>`;
 
-  el.innerHTML = `
+  const nextRptHtml = `
     <div class="stack">
       <div>
         <div class="group-head">
@@ -4359,6 +4365,12 @@ function renderReports(item) {
       </div>
     </div>
   `;
+  if (el._lastHtml === nextRptHtml) return;
+  const rptScrollHost = el.closest(".detail-scroll") || el.parentElement;
+  const rptPrevScroll = rptScrollHost ? rptScrollHost.scrollTop : 0;
+  el.innerHTML = nextRptHtml;
+  el._lastHtml = nextRptHtml;
+  if (rptScrollHost) rptScrollHost.scrollTop = rptPrevScroll;
 
   for (const btn of el.querySelectorAll(".rpt-chip")) {
     btn.addEventListener("click", () => handleReadReport(btn.dataset.rpath, 300));
@@ -4760,7 +4772,7 @@ function renderSessionsTab() {
       </div>
     `;
 
-  el.innerHTML = `
+  const nextSessHtml = `
     <div class="stack">
       ${sysOverviewHtml}
       ${concurrencySectionHtml}
@@ -4818,6 +4830,12 @@ function renderSessionsTab() {
       </div>
     </div>
   `;
+  if (el._lastHtml === nextSessHtml) return;
+  const sessScrollHost = el.closest(".detail-scroll") || el.parentElement;
+  const sessPrevScroll = sessScrollHost ? sessScrollHost.scrollTop : 0;
+  el.innerHTML = nextSessHtml;
+  el._lastHtml = nextSessHtml;
+  if (sessScrollHost) sessScrollHost.scrollTop = sessPrevScroll;
 
   applyProgressWidths(el);
 
@@ -7506,7 +7524,13 @@ async function initHttpMode() {
   if (ui.unifiedMode !== "vivado") {
     setUnifiedMode(ui.unifiedMode);
   } else {
-    setTimeout(() => void loadUnifiedTargets({ silent: true, render: false }), 600);
+    setTimeout(() => {
+      void loadUnifiedTargets({ silent: true, render: false }).then(() => {
+        if (ui.unifiedTargets.active_health?.online && !ui.vitisState) {
+          void loadVitisState({ silent: true, render: false });
+        }
+      });
+    }, 600);
   }
   syncAutoRefresh();
 }

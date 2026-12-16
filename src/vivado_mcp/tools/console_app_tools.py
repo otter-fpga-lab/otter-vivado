@@ -828,7 +828,51 @@ def _shrink_payload(
     if _json_byte_len(payload) <= limit_bytes:
         return payload
 
-    trimmed = copy.deepcopy(payload)
+    def _clone_item_shallow(it: Any) -> Any:
+        if not isinstance(it, dict):
+            return it
+        out = dict(it)
+        if isinstance(out.get("diagnostics"), dict):
+            out["diagnostics"] = dict(out["diagnostics"])
+        if isinstance(out.get("pipeline"), dict):
+            out["pipeline"] = dict(out["pipeline"])
+        if isinstance(out.get("timing"), dict):
+            out["timing"] = dict(out["timing"])
+        return out
+
+    trimmed = dict(payload)
+    for bucket_key in ("batch_jobs", "inspected_targets", "remote_runs"):
+        if isinstance(trimmed.get(bucket_key), list):
+            trimmed[bucket_key] = [_clone_item_shallow(it) for it in trimmed[bucket_key]]
+    if isinstance(trimmed.get("project_contexts"), dict):
+        trimmed["project_contexts"] = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in trimmed["project_contexts"].items()
+        }
+    if isinstance(trimmed.get("run_monitors"), list):
+        mons: list[Any] = []
+        for mon in trimmed["run_monitors"]:
+            if not isinstance(mon, dict):
+                mons.append(mon)
+                continue
+            mc = dict(mon)
+            if isinstance(mc.get("run"), dict):
+                mc["run"] = dict(mc["run"])
+            if isinstance(mc.get("reports"), list):
+                reps: list[Any] = []
+                for rep in mc["reports"]:
+                    if isinstance(rep, dict):
+                        rc = dict(rep)
+                        if isinstance(rc.get("summary"), dict):
+                            rc["summary"] = dict(rc["summary"])
+                        reps.append(rc)
+                    else:
+                        reps.append(rep)
+                mc["reports"] = reps
+            mons.append(mc)
+        trimmed["run_monitors"] = mons
+    if isinstance(trimmed.get("system"), dict):
+        trimmed["system"] = dict(trimmed["system"])
     for bucket_key in ("batch_jobs", "inspected_targets", "remote_runs"):
         for item in trimmed.get(bucket_key) or []:
             if isinstance(item, dict):
@@ -1159,7 +1203,7 @@ def _enrich_etas_sync(
             with _STATE_CACHE_LOCK:
                 hit = _PROJECT_CTX_CACHE.get(ctx_key)
                 if hit is not None and (now_c - hit[0]) < _PROJECT_CTX_TTL_SEC:
-                    ctx_info = copy.deepcopy(hit[1])
+                    ctx_info = hit[1]
                     if ctx_info and ctx_info.get("project_root"):
                         pkey = _norm_proj_key(ctx_info["project_root"])
                         scanned_roots.add(pkey)
@@ -1209,7 +1253,7 @@ def _enrich_etas_sync(
                 cached = _ENRICH_ITEM_CACHE.get(cache_key)
             if cached is not None:
                 for k, v in cached.items():
-                    job[k] = copy.deepcopy(v)
+                    job[k] = v
                 with contextlib.suppress(Exception):
                     _remember_project_context(job.get("xpr_path"), job.get("runs_dir"))
                 continue
@@ -1288,7 +1332,7 @@ def _enrich_etas_sync(
                 cached_rr = _ENRICH_ITEM_CACHE.get(rr_cache_key)
             if cached_rr is not None:
                 for k, v in cached_rr.items():
-                    rr[k] = copy.deepcopy(v)
+                    rr[k] = v
                 with contextlib.suppress(Exception):
                     _remember_project_context(
                         rr.get("xpr_path"), rr.get("runs_dir") or rr.get("run_dir")
@@ -1410,7 +1454,7 @@ def _enrich_etas_sync(
                 cached_insp = _ENRICH_ITEM_CACHE.get(insp_cache_key)
             if cached_insp is not None:
                 for k, v in cached_insp.items():
-                    insp[k] = copy.deepcopy(v)
+                    insp[k] = v
                 with contextlib.suppress(Exception):
                     _remember_project_context(insp.get("xpr_path"), insp.get("output_dir"))
                 continue
