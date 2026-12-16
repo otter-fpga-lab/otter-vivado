@@ -683,12 +683,16 @@ def scaffold_vivado_project(
 
 def _git_short_head(start: Path) -> str:
     try:
+        extra: dict[str, Any] = {}
+        if os.name == "nt":
+            extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             ["git", "-C", str(start), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
             timeout=3.0,
             check=False,
+            **extra,
         )
         if res.returncode != 0:
             return "-"
@@ -701,6 +705,7 @@ def _git_short_head(start: Path) -> str:
             text=True,
             timeout=3.0,
             check=False,
+            **extra,
         )
         return f"`{sha}-dirty`" if (dirty.returncode == 0 and dirty.stdout.strip()) else f"`{sha}`"
     except Exception:

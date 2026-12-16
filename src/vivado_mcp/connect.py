@@ -255,11 +255,10 @@ def _create_junction(target: Path, source: Path) -> None:
             raise OSError("该路径不能安全传给 mklink；请使用开发者模式符号链接")
     # 直接使用 Windows 命令行字符串，避免 list2cmdline 将内层引号变成 \"。
     command = f'cmd.exe /d /s /c "mklink /J "{target}" "{source}""'
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        check=False,
-    )
+    run_kwargs: dict[str, object] = {"capture_output": True, "check": False}
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    result = subprocess.run(command, **run_kwargs)
     if result.returncode != 0:
         raise OSError(f"无法创建目录 junction：{target} -> {source}（rc={result.returncode}）")
 

@@ -335,3 +335,94 @@ async def test_watch_cli_remote_exit_codes(capsys: pytest.CaptureFixture[str]) -
         rc_to = await run_watch_cli_async(_args(timeout="1"))
     assert rc_to == 4
     assert json.loads(capsys.readouterr().out)["state"] == "TIMEOUT"
+
+
+def test_remote_core_passes_create_no_window_and_missing_dir_exit_44() -> None:
+    import subprocess
+    import sys
+
+    fake_cp = subprocess.CompletedProcess(["ssh"], 0, stdout=b"ok\n", stderr=b"")
+    with (
+        patch.object(rcore.sys, "platform", "win32"),
+        patch.object(rcore.subprocess, "run", return_value=fake_cp) as mock_run,
+    ):
+        rcore.run_process(["ssh", "fpga-lab"], stream=False)
+    expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if sys.platform == "win32":
+        assert mock_run.call_args.kwargs.get("creationflags") == expected_flag
+
+    profile = {"ssh_alias": "fpga-lab", "work_root": "/srv/vivado-builds"}
+    handle = rcore.BuildHandle("fpga-lab", "proj", "20261216T010203-abcdef01", "ws1")
+    captured: list[str] = []
+
+    def _fake_ssh(_prof, script, **_kw):
+        captured.append(script)
+        return "STATE=RUNNING\n"
+
+    with patch.object(rcore, "ssh_bash", side_effect=_fake_ssh):
+        res = rcore.get_build_status(profile, handle, include_size=False)
+    assert res["STATE"] == "RUNNING"
+    assert ".fpga-remote-work" in captured[0]
+    assert "Remote build directory missing" in captured[0]
+    assert "exit 44" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_schedule_active_remote_polls_caps_concurrency_backoff_and_stale(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import time
+
+    from vivado_mcp import remote_bridge
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    store = tmp_path / "remote_builds.json"
+    now = time.time()
+    builds = []
+    for idx in range(6):
+        h = f"fpga-lab/ws/proj/20261216T01020{idx}-abcdef0{idx}"
+        builds.append(
+            {
+                "handle": h,
+                "host": "fpga-lab",
+                "workspace": "ws",
+                "project": "proj",
+                "state": "QUEUED",
+                "last_polled_at": 0.0 if idx < 5 else now - 10.0,
+                "poll_failures": 0 if idx < 5 else 2,
+                "last_error": "",
+            }
+        )
+    store.write_text(json.dumps({"version": 1, "builds": builds}), encoding="utf-8")
+
+    started_handles: list[str] = []
+
+    def _fake_refresh(handle: str, **_kw):
+        started_handles.append(handle)
+        if handle.endswith("0"):
+            raise RuntimeError("Command failed with exit 44: Remote build directory missing")
+        raise RuntimeError("Transient SSH timeout")
+
+    remote_bridge._BG_POLL_INFLIGHT.clear()
+    with patch.object(remote_bridge, "refresh_remote_build", side_effect=_fake_refresh):
+        remote_bridge._schedule_active_remote_polls(
+            builds, store_path=store, min_interval_sec=5.0
+        )
+        # Only 3 tasks should be scheduled concurrently; idx=5 is in exponential backoff (20s).
+        assert len(remote_bridge._BG_POLL_INFLIGHT) == 3
+        await asyncio.sleep(0.05)
+
+    assert len(started_handles) == 3
+    assert all(not h.endswith("5") for h in started_handles)
+    saved = json.loads(store.read_text(encoding="utf-8"))["builds"]
+    by_handle = {r["handle"]: r for r in saved}
+    rec0 = by_handle[builds[0]["handle"]]
+    rec1 = by_handle[builds[1]["handle"]]
+    assert rec0["state"] == "STALE"
+    assert "已停止轮询" in rec0["last_error"]
+    assert rec1["state"] == "QUEUED"
+    assert rec1["poll_failures"] == 1
+

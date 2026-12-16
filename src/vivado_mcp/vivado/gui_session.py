@@ -622,6 +622,7 @@ class GuiSession(BaseSession):
                     ["taskkill", "/F", "/T", "/PID", str(kill_pid)],
                     capture_output=True,
                     timeout=10.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
                 # Unix: 单进程 kill(非 killpg)。vivado 是 shell 包装脚本且
@@ -895,6 +896,7 @@ class GuiSession(BaseSession):
                                 ["taskkill", "/F", "/T", "/PID", str(kill_pid)],
                                 capture_output=True,
                                 timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                             )
                         else:
                             # Unix: 单进程 kill(非 killpg,旧注释"kill 进程组"

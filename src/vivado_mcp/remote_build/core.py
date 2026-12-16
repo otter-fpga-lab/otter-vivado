@@ -134,6 +134,10 @@ class FetchResult:
     extract_dir: Path | None
 
 
+def _win_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
 def run_process(
     args: list[str],
     *,
@@ -147,6 +151,10 @@ def run_process(
         "timeout": timeout,
         "check": False,
     }
+    if not stream:
+        flags = _win_no_window_flags()
+        if flags:
+            run_kwargs["creationflags"] = flags
     if input_text is None:
         run_kwargs.update(text=True, encoding="utf-8", errors="replace")
     else:
@@ -991,6 +999,14 @@ cat >/dev/null
         f"&& exec flock -sn {shlex.quote(lock_file)} bash -c {shlex.quote(inner)}"
     )
     try:
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        flags = _win_no_window_flags()
+        if flags:
+            popen_kwargs["creationflags"] = flags
         process = subprocess.Popen(
             [
                 "ssh",
@@ -1000,9 +1016,7 @@ cat >/dev/null
                 "-c",
                 shlex.quote(script),
             ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            **popen_kwargs,
         )
     except OSError as exc:
         raise ssh_error(profile, str(exc)) from exc
@@ -1752,7 +1766,10 @@ def get_build_status(
     size_command = "du -sh \"$root\" | awk '{print $1}'" if include_size else "printf not_scanned"
     script = f"""set -eu
 root={shlex.quote(root)}
-test -f "$root/.fpga-remote-work"
+if [ ! -f "$root/.fpga-remote-work" ]; then
+    printf 'Remote build directory missing: %s\n' "$root" >&2
+    exit 44
+fi
 state=$(cat "$root/logs/state" 2>/dev/null || echo STARTING)
 pid=$(cat "$root/logs/runner.pid" 2>/dev/null || echo '')
 if [ "$state" = RUNNING ] || [ "$state" = PACKAGING ] || [ "$state" = QUEUED ]; then

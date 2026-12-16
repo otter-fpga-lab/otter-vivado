@@ -35,6 +35,8 @@ _BG_POLL_INFLIGHT: set[str] = set()
 _MAX_TRACKED_BUILDS = 50
 _ACTIVE_REMOTE_STATES = frozenset({"STARTING", "QUEUED", "RUNNING", "PACKAGING"})
 _DEFAULT_POLL_INTERVAL_SEC = 5.0
+_MAX_BG_POLL_CONCURRENCY = 3
+_MAX_POLL_BACKOFF_SEC = 300.0
 
 _RE_MARKER_STAGE = re.compile(r"^REMOTE_BUILD_([A-Z0-9_]+)(?:\s+(.*))?$")
 _RE_PHASE_LINE = re.compile(
@@ -737,6 +739,7 @@ def refresh_remote_build(
         "build_result": status_map.get("BUILD_RESULT", existing.get("build_result", "")),
         "log_tail": [{"line": idx + 1, "text": ln} for idx, ln in enumerate(tail[-tail_lines:])],
         "last_error": "",
+        "poll_failures": 0,
     }
     saved = _upsert_store_record(rec, store_path=store_path)
     return {
@@ -1073,9 +1076,13 @@ def _schedule_active_remote_polls(
         if not handle:
             continue
         last_polled = float(rec.get("last_polled_at") or 0.0)
-        if (now - last_polled) < min_interval_sec:
+        failures = max(0, int(rec.get("poll_failures") or 0))
+        eff_interval = min(_MAX_POLL_BACKOFF_SEC, min_interval_sec * (2 ** min(failures, 6)))
+        if (now - last_polled) < eff_interval:
             continue
         with _POLL_LOCK:
+            if len(_BG_POLL_INFLIGHT) >= _MAX_BG_POLL_CONCURRENCY:
+                break
             if handle in _BG_POLL_INFLIGHT:
                 continue
             _BG_POLL_INFLIGHT.add(handle)
@@ -1093,8 +1100,21 @@ def _schedule_active_remote_polls(
             except Exception as exc:
                 existing = _get_store_record(h, store_path=store_path)
                 if existing:
-                    existing["last_polled_at"] = time.time()
-                    existing["last_error"] = str(exc)[:240]
+                    now_ts = time.time()
+                    err_text = str(exc)
+                    next_fail = max(0, int(existing.get("poll_failures") or 0)) + 1
+                    existing["last_polled_at"] = now_ts
+                    existing["poll_failures"] = next_fail
+                    if (
+                        "Remote build directory missing" in err_text
+                        or "exit 44" in err_text
+                        or ("Command failed with exit 1:" in err_text and next_fail >= 3)
+                    ):
+                        existing["state"] = "STALE"
+                        existing["finished_at"] = existing.get("finished_at") or now_ts
+                        existing["last_error"] = "远端构建目录已不存在或已清理（已停止轮询）"
+                    else:
+                        existing["last_error"] = err_text[:240]
                     with contextlib.suppress(Exception):
                         _upsert_store_record(existing, store_path=store_path)
             finally:

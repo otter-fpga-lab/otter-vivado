@@ -278,15 +278,17 @@ def compile_check(
             env["PATH"] = scoop_bin + os.pathsep + env["PATH"]
 
     try:
-        r = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
+        run_kwargs = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(cmd, **run_kwargs)
     except subprocess.TimeoutExpired:
         report.return_code = -1
         report.raw_stderr = f"[超时] {tool_name} 检查 {timeout}s 内未完成"

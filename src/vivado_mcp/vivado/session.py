@@ -13,6 +13,7 @@ import asyncio
 import collections
 import logging
 import re
+import subprocess
 import sys
 import time
 
@@ -102,16 +103,21 @@ class SubprocessSession(BaseSession):
         logger.info("启动 Vivado 会话 '%s': %s", self.session_id, self.vivado_path)
 
         try:
+            spawn_kwargs = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "env": sanitize_vivado_child_env(),
+                # 显式 cwd：.Xil/ 等运行文件不落到 MCP 宿主的业务仓根。
+                "cwd": self.cwd,
+            }
+            if sys.platform == "win32":
+                spawn_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._process = await asyncio.create_subprocess_exec(
                 self.vivado_path,
                 "-mode", "tcl",
                 "-nojournal", "-nolog",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=sanitize_vivado_child_env(),
-                # 显式 cwd：.Xil/ 等运行文件不落到 MCP 宿主的业务仓根。
-                cwd=self.cwd,
+                **spawn_kwargs,
             )
         except (OSError, FileNotFoundError) as e:
             self._state = SessionState.ERROR
@@ -412,10 +418,10 @@ class SubprocessSession(BaseSession):
                 if sys.platform == "win32":
                     # bat 链是 cmd → loader → vivado.exe，kill 只杀外壳会留
                     # 孤儿；与 GuiSession B13 一致，按 pid 递归杀整棵树。
-                    import subprocess
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(self._process.pid)],
                         capture_output=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 else:
                     self._process.kill()
