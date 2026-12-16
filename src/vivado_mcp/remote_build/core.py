@@ -1230,11 +1230,29 @@ def prepare_shared_build(
         if options.reference_checkpoint
         else ""
     )
+    ws_work_str = (
+        str(PurePosixPath(profile["work_root"]) / "workspaces" / handle.workspace)
+        if handle.workspace
+        else ""
+    )
+    ws_shared_str = (
+        str(PurePosixPath(shared["linux_root"]) / shared_relative_root(handle.workspace))
+        if handle.workspace
+        else ""
+    )
     script = f"""set -eu
 root={shlex.quote(root)}
 stage={shlex.quote(str(PurePosixPath(shared["linux_root"]) / relative_stage))}
 result={shlex.quote(result_root)}
+ws_work={shlex.quote(ws_work_str)}
+ws_shared={shlex.quote(ws_shared_str)}
 mkdir -p "${{root%/*}}" "${{result%/*}}"
+for ws_dir in $ws_work $ws_shared; do
+    if [ -n "$ws_dir" ] && [ ! -f "$ws_dir/.fpga-remote-workspace" ]; then
+        mkdir -p "$ws_dir"
+        printf 'fpga-remote-workspace-v1\\n' > "$ws_dir/.fpga-remote-workspace"
+    fi
+done
 mkdir "$root" "$result"
 mkdir "$root/source" "$root/artifacts" "$root/logs"
 printf 'fpga-remote-v1\\n' > "$root/.fpga-remote-work"
@@ -1285,11 +1303,21 @@ def prepare_remote_build(
         tcl_hash = sha256_file(tcl)
         runner_hash = sha256_file(runner)
 
+        ws_work = (
+            str(PurePosixPath(profile["work_root"]) / "workspaces" / handle.workspace)
+            if handle.workspace
+            else ""
+        )
         create_script = f"""set -eu
 root={shlex.quote(root)}
+ws_work={shlex.quote(ws_work)}
 if [ -e "$root" ]; then
     echo "Remote build root already exists: $root" >&2
     exit 20
+fi
+if [ -n "$ws_work" ] && [ ! -f "$ws_work/.fpga-remote-workspace" ]; then
+    mkdir -p "$ws_work"
+    printf 'fpga-remote-workspace-v1\\n' > "$ws_work/.fpga-remote-workspace"
 fi
 mkdir -p "$root/source" "$root/work" "$root/artifacts" "$root/logs"
 printf 'fpga-remote-v1\\n' > "$root/.fpga-remote-work"
@@ -1598,7 +1626,15 @@ def submit_remote_tcl_job(
 root={shlex.quote(remote_build_root(profile, handle))}
 stage={shlex.quote(str(remote_root / relative_stage))}
 result={shlex.quote(result_root)}
+ws_work={shlex.quote(str(PurePosixPath(profile["work_root"]) / "workspaces" / eff_workspace))}
+ws_shared={shlex.quote(str(remote_root / shared_relative_root(eff_workspace)))}
 mkdir -p "${{root%/*}}" "${{result%/*}}"
+for ws_dir in "$ws_work" "$ws_shared"; do
+    if [ ! -f "$ws_dir/.fpga-remote-workspace" ]; then
+        mkdir -p "$ws_dir"
+        printf 'fpga-remote-workspace-v1\\n' > "$ws_dir/.fpga-remote-workspace"
+    fi
+done
 mkdir "$root" "$result"
 mkdir "$root/source" "$root/artifacts" "$root/logs"
 printf 'fpga-remote-v1\\n' > "$root/.fpga-remote-work"
@@ -1653,11 +1689,17 @@ printf 'RESULT_ROOT=%s\\n' "$result"
             runner_hash = sha256_file(runner)
             job_hash = sha256_file(native_job)
             args_hash = sha256_file(native_args)
+            ws_work = str(PurePosixPath(profile["work_root"]) / "workspaces" / eff_workspace)
             create_script = f"""set -eu
 root={shlex.quote(root)}
+ws_work={shlex.quote(ws_work)}
 if [ -e "$root" ]; then
     echo "Remote build root already exists: $root" >&2
     exit 20
+fi
+if [ ! -f "$ws_work/.fpga-remote-workspace" ]; then
+    mkdir -p "$ws_work"
+    printf 'fpga-remote-workspace-v1\\n' > "$ws_work/.fpga-remote-workspace"
 fi
 mkdir -p "$root/source" "$root/work" "$root/artifacts" "$root/logs"
 printf 'fpga-remote-v1\\n' > "$root/.fpga-remote-work"
@@ -1749,7 +1791,7 @@ def wait_for_build(
         state = status.get("STATE")
         if state == "SUCCEEDED":
             return status
-        if state in {"FAILED", "STALE", "PACKAGING_FAILED"}:
+        if state in {"FAILED", "STALE", "PACKAGING_FAILED", "CANCELLED"}:
             raise CliError(f"Build {handle} ended with state {state}")
         if time.monotonic() >= deadline:
             raise CliError(f"Timed out waiting for build {handle}")
@@ -2664,7 +2706,7 @@ test ! -L "$root_real/.fpga-remote-work"
 test "$(cat "$root_real/.fpga-remote-work")" = fpga-remote-v1
 state=$(cat "$root_real/logs/state" 2>/dev/null || echo UNKNOWN)
 case "$state" in
-    SUCCEEDED|FAILED|PACKAGING_FAILED|STALE|UNKNOWN) ;;
+    SUCCEEDED|FAILED|PACKAGING_FAILED|STALE|CANCELLED|UNKNOWN) ;;
     *) echo "Refusing to purge build in state $state: $root_real" >&2; exit 21 ;;
 esac
 pid=$(cat "$root_real/logs/runner.pid" 2>/dev/null || true)
@@ -2685,6 +2727,69 @@ printf 'PURGED=%s\\n' "$root_real"
 printf 'PURGED_SIZE=%s\\n' "$size"
 """
     return ssh_bash(profile, script)
+
+
+def cancel_remote_build(profile: dict[str, Any], handle: BuildHandle) -> dict[str, str]:
+    """Safely terminate an active remote Vivado build and mark its state CANCELLED."""
+    work_root = profile["work_root"]
+    root = remote_build_root(profile, handle)
+    script = f"""set -eu
+work_root={shlex.quote(work_root)}
+root={shlex.quote(root)}
+work_root_real=$(realpath -e -- "$work_root")
+root_real=$(realpath -e -- "$root")
+test "$root_real" = "$work_root_real/{build_relative_path(handle)}"
+test ! -L "$root"
+test -d "$root_real"
+test -f "$root_real/.fpga-remote-work"
+test ! -L "$root_real/.fpga-remote-work"
+test "$(cat "$root_real/.fpga-remote-work")" = fpga-remote-v1
+state=$(cat "$root_real/logs/state" 2>/dev/null || echo UNKNOWN)
+case "$state" in
+    SUCCEEDED|FAILED|PACKAGING_FAILED|CANCELLED)
+        printf 'STATE=%s\\nALREADY_TERMINAL=1\\n' "$state"
+        exit 0
+        ;;
+esac
+pid=$(cat "$root_real/logs/runner.pid" 2>/dev/null || true)
+killed=0
+case "$pid" in
+    '') ;;
+    *[!0-9]*) echo "Invalid runner PID in $root_real: $pid" >&2; exit 23 ;;
+    *)
+        if kill -0 "$pid" 2>/dev/null; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+            for _ in 1 2 3 4; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.5
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                pkill -KILL -P "$pid" 2>/dev/null || true
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+            killed=1
+        fi
+        ;;
+esac
+printf 'CANCELLED\\n' > "$root_real/logs/state"
+date -u +"%Y-%m-%dT%H:%M:%SZ" > "$root_real/logs/finished_at"
+printf 'CANCELLED\\n' > "$root_real/logs/build.result"
+printf 'STATE=CANCELLED\\nALREADY_TERMINAL=0\\nKILLED=%s\\nRUNNER_PID=%s\\n' "$killed" "$pid"
+"""
+    return parse_key_values(ssh_bash(profile, script))
+
+
+def command_cancel(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    handle = parse_handle(args.handle)
+    profile = get_profile(config, handle.host)
+    result = cancel_remote_build(profile, handle)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        for key, value in result.items():
+            print(f"{key}={value}")
+    return 0
 
 
 def command_clean(args: argparse.Namespace, config: dict[str, Any]) -> int:
@@ -3087,6 +3192,11 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("--all-workspaces", action="store_true")
     list_parser.set_defaults(handler=command_list)
 
+    cancel = subparsers.add_parser("cancel", help="Cancel an active remote build")
+    cancel.add_argument("handle")
+    cancel.add_argument("--json", action="store_true")
+    cancel.set_defaults(handler=command_cancel)
+
     clean = subparsers.add_parser("clean", help="Move a build into remote trash")
     clean.add_argument("handle")
     clean.add_argument("--yes", action="store_true")
@@ -3128,7 +3238,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"run", "run-tcl", "build", "prune"}:
             workspace = require_workspace(args.workspace)
             profile = get_profile(config, args.host)
-        elif args.command in {"fetch", "purge", "clean"}:
+        elif args.command in {"fetch", "purge", "clean", "cancel"}:
             handle = parse_handle(args.handle)
             workspace = handle.workspace
             profile = get_profile(config, handle.host)

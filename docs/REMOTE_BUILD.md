@@ -1,6 +1,6 @@
 # 远程 Vivado 构建
 
-`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/run_tcl/status/fetch/logs`）、`run_batch_tcl(xpr_build={..., host: ..., tool_profile: ...})`、CLI `run-batch --flow xpr_build|--tcl --host <alias>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（工程与原生 Tcl 远端构建记录均自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把本地会话的 `run_tcl` 当作远程入口。
+`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/run_tcl/status/fetch/logs/cancel`）、`run_batch_tcl(xpr_build={..., host: ..., tool_profile: ...})`、CLI `run-batch --flow xpr_build|--tcl --host <alias>`、`vivado-mcp watch --remote <handle>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（工程与原生 Tcl 远端构建记录均自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把本地会话的 `run_tcl` 当作远程入口。
 
 `tools.vivado` 除兼容纯版本号路径（如 `"2024.2": "/tools/..."`）外，还支持同版本多变体命名 Profile 与可选子进程 `env` 注入（如 `"2022.1-fmk230t": {"root": "...", "version": "2022.1", "env": {...}}`），通过 `--tool-profile` 或 `options.tool_profile` 选择。`probe` 与提交前自动采集远端 `MemAvailable` / `SwapFree`，对 UltraScale+ 等高内存器件在 32 GiB 级主机上自动收敛 `-jobs` 并在可用内存+Swap 过低时拦截防 OOM。
 
@@ -23,9 +23,9 @@ vivado-mcp remote --config /path/to/private-hosts.json run-tcl --host example --
 
 | 入口 | 实际作用 |
 |---|---|
-| `run` / `build` | `.xpr + .srcs` 独立快照；显式 `synth/route/bitstream`，支持匹配的 routed DCP 增量参考与可选 `generics`/`verilog_defines`/`artifact_suffix` 变体覆盖；自动回收 `.bit/.ltx/.mmi/.xsa` 与 `control_sets.rpt`/`high_fanout_nets.rpt` |
+| `run` / `build` | `.xpr + .srcs` 独立快照；显式 `synth/route/bitstream`，支持匹配的 routed DCP 增量参考与可选 `generics`/`verilog_defines`/`artifact_suffix` 变体覆盖；自动回收 `.bit/.ltx/.mmi/.xsa` 与 `control_sets.rpt`/`high_fanout_nets.rpt`/`power.rpt` |
 | `run-tcl` | 按清单复制输入闭包并执行原生 Tcl，不转换为 project mode；见 [原生任务](REMOTE_TCL.md) |
-| `status/logs/list` | 查询同一 handle 的排队、进程状态和日志；没有原生百分比就不推算总进度 |
+| `status/logs/list/cancel` | 查询同一 handle 的排队、进程状态和日志；`cancel` 安全终止运行中进程树并置 `CANCELLED`；可配合 `vivado-mcp watch --remote <handle>` 等终态 |
 | `fetch` / `report` | 共享结果或 SCP 包交付；只读报告按实际命令、Design State 和实例范围解析 |
 | `clean/purge/prune/workspace-clean` | 既有范围检查、活动任务保护与清理语义；`workspace-clean` 默认预览，`--yes` 才删除 |
 

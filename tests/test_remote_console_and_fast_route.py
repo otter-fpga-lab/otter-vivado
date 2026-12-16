@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -339,7 +340,10 @@ def test_remote_bridge_probe_submit_refresh_fetch_end_to_end(tmp_path):
         launch_output="LAUNCHED",
         options=rcore.BuildOptions("bitstream"),
     )
-    with patch.object(rcore, "submit_remote_build", return_value=fake_sub):
+    with (
+        patch.object(rcore, "workspace_lease", return_value=contextlib.nullcontext()),
+        patch.object(rcore, "submit_remote_build", return_value=fake_sub),
+    ):
         sub_res = rb.submit_remote_xpr_build(
             "linux7950x",
             xpr,
@@ -401,10 +405,13 @@ def test_remote_bridge_probe_submit_refresh_fetch_end_to_end(tmp_path):
         "All user specified timing constraints are met.\n",
         encoding="utf-8",
     )
-    with patch.object(
-        rcore,
-        "fetch_remote_build",
-        return_value=rcore.FetchResult(None, "", None, out_art.parent),
+    with (
+        patch.object(rcore, "workspace_lease", return_value=contextlib.nullcontext()),
+        patch.object(
+            rcore,
+            "fetch_remote_build",
+            return_value=rcore.FetchResult(None, "", None, out_art.parent),
+        ),
     ):
         f_res = rb.fetch_remote_artifacts(
             str(fake_handle),
@@ -594,7 +601,10 @@ async def test_remote_build_mcp_run_tcl_inline_and_console_tracking(tmp_path, mo
         options=rcore.BuildOptions("script"),
     )
 
-    with patch.object(rcore, "submit_remote_tcl_job", return_value=fake_sub) as mock_tcl:
+    with (
+        patch.object(rcore, "workspace_lease", return_value=contextlib.nullcontext()),
+        patch.object(rcore, "submit_remote_tcl_job", return_value=fake_sub) as mock_tcl,
+    ):
         res = rb.submit_remote_tcl_build(
             "linux7950x",
             tcl_file=tcl_file,

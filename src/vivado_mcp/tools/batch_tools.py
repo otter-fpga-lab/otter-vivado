@@ -26,6 +26,7 @@ from vivado_mcp.concurrency import (
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
 from vivado_mcp.remote_bridge import (
+    cancel_remote_build_job,
     fetch_remote_artifacts,
     list_remote_hosts,
     list_tracked_remote_builds,
@@ -829,7 +830,7 @@ async def remote_build(
     ctx: Context = None,
 ) -> str:
     """Linux 远程 Vivado（同步 18765 控制台）。
-    action: hosts/probe/submit/run_tcl/status/fetch/logs；
+    action: hosts/probe/submit/run_tcl/status/fetch/logs/cancel；
     options: target/tool_profile/manifest/tcl_file/inputs/arguments/part/jobs/workspace/goal。"""
     try:
         opts = dict(options or {})
@@ -839,7 +840,7 @@ async def remote_build(
         workspace = opts.get("workspace")
         jobs = opts.get("jobs")
         output_dir = opts.get("output_dir")
-        tail_lines = int(opts.get("tail_lines") or 40)
+        tail_lines = int(opts.get("tail_lines") or opts.get("lines") or 40)
         goal = str(opts.get("goal") or "")
         skip_preflight = bool(opts.get("skip_preflight", False))
         tool_profile = opts.get("tool_profile")
@@ -873,6 +874,8 @@ async def remote_build(
                 )
             )
         if act == "submit":
+            if opts.get("manifest") or (project and project.strip().lower().endswith(".json")):
+                raise ValueError("检测到 manifest (.json)，请改用 action='run_tcl'")
             if not host or not host.strip() or not project or not project.strip():
                 raise ValueError("action=submit 需要 host 和 project（工程目录或 .xpr）")
             res = await asyncio.to_thread(
@@ -959,7 +962,8 @@ async def remote_build(
             if not handle or not handle.strip():
                 raise ValueError("action=fetch 需要 handle")
             res = await asyncio.to_thread(
-                fetch_remote_artifacts,
+                cancel_remote_build_job,
+    fetch_remote_artifacts,
                 handle.strip(),
                 output_dir=output_dir,
             )
@@ -973,9 +977,14 @@ async def remote_build(
                 tail_lines=max(10, min(tail_lines, 300)),
             )
             return _json_compact(res)
+        if act == "cancel":
+            if not handle or not handle.strip():
+                raise ValueError("action=cancel 需要 handle")
+            res = await asyncio.to_thread(cancel_remote_build_job, handle.strip())
+            return _json_compact(res)
         raise ValueError(
             f"不支持的 remote_build action: {action!r}"
-            "（可选 hosts/probe/submit/run_tcl/status/fetch/logs）"
+            "（可选 hosts/probe/submit/run_tcl/status/fetch/logs/cancel）"
         )
     except Exception as exc:
         return _error_json(exc)

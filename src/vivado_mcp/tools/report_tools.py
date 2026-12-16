@@ -21,6 +21,14 @@ from vivado_mcp.analysis.control_sets_parser import (
 )
 from vivado_mcp.analysis.io_parser import parse_report_io
 from vivado_mcp.analysis.ip_status_parser import format_ip_status_report, parse_ip_status
+from vivado_mcp.analysis.power_congestion_parser import (
+    format_congestion_report,
+    format_power_report,
+    is_congestion_report_text,
+    is_power_report_text,
+    parse_congestion_report,
+    parse_power_report,
+)
 from vivado_mcp.analysis.project_parser import format_project_info, parse_project_info
 from vivado_mcp.analysis.run_progress_parser import progress_percent
 from vivado_mcp.analysis.suggestion_engine import format_suggestion, suggest_next
@@ -299,6 +307,12 @@ async def get_utilization_report(
             return format_control_sets_report(parse_control_sets(raw))
         if is_high_fanout_text(raw):
             return format_high_fanout_report(parse_high_fanout_nets(raw))
+        if is_power_report_text(raw):
+            return format_power_report(
+                parse_power_report(raw), max_depth=max(1, min(int(depth), 8))
+            )
+        if is_congestion_report_text(raw):
+            return format_congestion_report(parse_congestion_report(raw))
         if hierarchical or is_hierarchical_utilization_text(raw):
             hrep = parse_hierarchical_utilization(raw)
             return format_hierarchical_utilization(

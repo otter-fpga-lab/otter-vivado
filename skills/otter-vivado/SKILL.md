@@ -16,7 +16,7 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 - **同工程写操作互斥，不同工程/只读/OOC 直接并行**：
   - **同一规范化 `.xpr` 工程目录写入**（`open_project`/`launch_runs`/`create_project`）：严禁并发写；`run_batch_tcl` 已内置跨进程原子单工程写锁，撞车时自动拦截并返回持有方 `job_id`/`watch_cmd`（可用该 `watch_cmd` 精确等它结束后再开工，无需手动 sleep 轮询）。
   - **不同工程目录 / 不同 git worktree / 独立隔离 `run_ooc_synth` / 只读 `open_checkpoint` 报表**（`report_power`、`report_qor_suggestions`、`report_high_fanout_nets` 等）：只要 `concurrency.other_proj_ok` 为 `true`（本机物理与提交内存充裕），**直接发起并行执行**，按 `concurrency.rec_jobs` 限制 `launch_runs -jobs`（只读 `.dcp` 报表用单线程即可）；`run_batch_tcl` / `run_ooc_synth` 会自动核对同工程锁与内存红线，安全时附带 `parallel_info` 直接放行。
-- **已有报表直接用插件解析，不手写一次性 Python 正则**：从落盘 `*_utilization_*.rpt` 抽层级/模块资源，或离线解析 `control_sets*.rpt`（控制集碎片/异步复位占比/归属模块）与 `high_fanout_nets*.rpt`，直接调用 `get_utilization_report(rpt_path=..., hierarchical=True, depth=4)`（自动识别报告类型）；读总览指标用 `get_build_summary(target=<.xpr/.runs>)`。
+- **已有报表直接用插件解析，不手写一次性 Python 正则**：从落盘 `*_utilization_*.rpt` 抽层级/模块资源，或离线解析 `control_sets*.rpt`、`high_fanout_nets*.rpt`、`power*.rpt`（含 Low 置信度 Vectorless 提醒与 Top 模块功耗）以及含方向拥塞表/`Place 30-487` 切片打包超限的日志，直接调用 `get_utilization_report(rpt_path=..., hierarchical=True, depth=4)`（自动识别报告类型）；读总览指标用 `get_build_summary(target=<.xpr/.runs>)`。
 
 **目录与产物（每个工程先做一次，智能体易漏）**：开工先 `get_project_layout(project=<.xpr>)` 取约定；新建持久工程（无论正式应用或调试板工程、无论是否开 GUI）优先用 `scaffold_vivado_project`（CLI `vivado-mcp init-project`），保证无头与 GUI 创建产出 100% 同构的原生 `.xpr`。
 
@@ -73,7 +73,7 @@ description: 操作 AMD Vivado 工程、本地或远程综合与实现、查看�
 
 先从工程、已有会话和文件中发现输入，再补无法发现的信息。本地执行明确工程、实际 Vivado 版本、session、run 与目标阶段；远程执行明确主机配置、workspace、工程/清单与 handle，不套本地会话字段。所有完成结论都带真实状态或产物依据。
 
-远程任务优先通过 `remote_build` MCP 工具（`hosts/probe/submit/run_tcl/status/fetch/logs`）、`run_batch_tcl(xpr_build={xpr, host, tool_profile})` 或 CLI `vivado-mcp remote` / `run-batch --host` 执行，且工程与自定义 `run_tcl` 均自动与 `18765` 桌面控制台同步（支持命名多变体 `tool_profile` + 可选 `env` 注入、无共享目录时 `run_tcl` 自动回退 SSH 打包，以及按远端 `MemAvailable/SwapFree` 与器件档位自动限流防 OOM）。先按任务区分本地离线检查与远程执行：`hosts` / `inspect` / `report --results` 纯离线不连 SSH；提交前自动运行本地秒级预检，查询远端、取回和清理沿用任务已有的主机与动作授权。上表的产品 `docs/` 从 Skill 链接的真实目标定位仓根后读取。
+远程任务优先通过 `remote_build` MCP 工具（`hosts/probe/submit/run_tcl/status/fetch/logs/cancel`）、`run_batch_tcl(xpr_build={xpr, host, tool_profile})` 或 CLI `vivado-mcp remote` / `run-batch --host` 执行，且工程与自定义 `run_tcl` 均自动与 `18765` 桌面控制台同步（返回 `watch_cmd`，可直接挂 `vivado-mcp watch --remote <handle>` 后台等终态；`logs` 兼容 `options.lines` 别名）。支持命名多变体 `tool_profile` + 可选 `env` 注入、无共享目录时 `run_tcl` 自动回退 SSH 打包，以及按远端 `MemAvailable/SwapFree` 与器件档位自动限流防 OOM。先按任务区分本地离线检查与远程执行：`hosts` / `inspect` / `report --results` 纯离线不连 SSH；提交前自动运行本地秒级预检，查询远端、取回和清理沿用任务已有的主机与动作授权。上表的产品 `docs/` 从 Skill 链接的真实目标定位仓根后读取。
 
 ## 原地接入与持续运行
 

@@ -161,6 +161,7 @@ if {[catch {
     catch {report_cdc -file [file join $artifact_dir cdc.rpt]} cdc_message
     catch {report_control_sets -verbose -file [file join $artifact_dir control_sets.rpt]} cs_message
     catch {report_high_fanout_nets -max_nets 25 -file [file join $artifact_dir high_fanout_nets.rpt]} hf_message
+    catch {report_power -file [file join $artifact_dir power.rpt]} pwr_message
     if {$build_target ne "synth"} {
         report_route_status -file [file join $artifact_dir route_status.rpt]
         write_checkpoint -force [file join $artifact_dir post_route.dcp]

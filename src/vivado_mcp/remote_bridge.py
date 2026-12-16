@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import threading
 import time
 from pathlib import Path
@@ -352,6 +353,8 @@ def _map_remote_state_to_console_status(state: str) -> str:
         return "completed"
     if st in {"FAILED", "STALE", "PACKAGING_FAILED"}:
         return "failed"
+    if st == "CANCELLED":
+        return "cancelled"
     return "unknown"
 
 
@@ -389,6 +392,7 @@ def _extract_remote_phase(last_marker: str, tail_lines: list[str], state: str) -
         "FAILED": "远端构建失败",
         "STALE": "远端进程异常中断",
         "PACKAGING_FAILED": "远端产物打包失败",
+        "CANCELLED": "远端构建已取消",
     }.get((state or "").upper(), state or "未知")
 
 
@@ -512,20 +516,21 @@ def submit_remote_xpr_build(
     elif isinstance(reference, str) and reference.strip().lower() in {"", "none", "off"}:
         eff_ref = None
 
-    submission = rcore.submit_remote_build(
-        cfg,
-        host=host,
-        project=project_dir,
-        vivado_version=vivado_version,
-        jobs=jobs,
-        target=eff_target,
-        reference=eff_ref,
-        workspace=eff_workspace,
-        tool_profile=tool_profile,
-        generics=generics,
-        verilog_defines=verilog_defines,
-        artifact_suffix=artifact_suffix,
-    )
+    with rcore.workspace_lease(profile, eff_workspace, initialize=True):
+        submission = rcore.submit_remote_build(
+            cfg,
+            host=host,
+            project=project_dir,
+            vivado_version=vivado_version,
+            jobs=jobs,
+            target=eff_target,
+            reference=eff_ref,
+            workspace=eff_workspace,
+            tool_profile=tool_profile,
+            generics=generics,
+            verilog_defines=verilog_defines,
+            artifact_suffix=artifact_suffix,
+        )
     rec = record_cli_remote_submission(
         submission,
         goal=goal or f"Linux({host}) {eff_target}" + (" [增量]" if eff_ref else ""),
@@ -543,6 +548,7 @@ def submit_remote_xpr_build(
         "jobs": submission.jobs,
         "state": rec["state"],
         "incremental_reference": auto_ref_note or rec["reference"],
+        "watch_cmd": f'"{sys.executable}" -B -m vivado_mcp watch --remote {rec["handle"]}',
     }
     if rec.get("memory_warnings"):
         out["memory_warnings"] = rec["memory_warnings"]
@@ -588,21 +594,23 @@ def submit_remote_tcl_build(
     )
     eff_workspace = re.sub(r"[^A-Za-z0-9._-]+", "-", eff_workspace).strip("-.") or "otter-tcl"
 
-    submission = rcore.submit_remote_tcl_job(
-        cfg,
-        host=host,
-        workspace=eff_workspace,
-        manifest=Path(manifest) if manifest else None,
-        tcl_file=Path(tcl_file) if tcl_file else None,
-        name=name,
-        vivado_version=vivado_version,
-        tool_profile=tool_profile,
-        inputs=list(inputs or ()),
-        arguments=[str(a) for a in (arguments or ())],
-        part=part,
-        root_dir=Path(root_dir) if root_dir else None,
-        jobs=jobs,
-    )
+    profile = rcore.get_profile(cfg, host)
+    with rcore.workspace_lease(profile, eff_workspace, initialize=True):
+        submission = rcore.submit_remote_tcl_job(
+            cfg,
+            host=host,
+            workspace=eff_workspace,
+            manifest=Path(manifest) if manifest else None,
+            tcl_file=Path(tcl_file) if tcl_file else None,
+            name=name,
+            vivado_version=vivado_version,
+            tool_profile=tool_profile,
+            inputs=list(inputs or ()),
+            arguments=[str(a) for a in (arguments or ())],
+            part=part,
+            root_dir=Path(root_dir) if root_dir else None,
+            jobs=jobs,
+        )
     rec = record_cli_remote_submission(
         submission,
         goal=goal or f"Linux Tcl({host}) {submission.info.name}",
@@ -619,6 +627,7 @@ def submit_remote_tcl_build(
         "target": "script",
         "jobs": submission.jobs,
         "state": rec["state"],
+        "watch_cmd": f'"{sys.executable}" -B -m vivado_mcp watch --remote {rec["handle"]}',
     }
     if rec.get("memory_warnings"):
         out["memory_warnings"] = rec["memory_warnings"]
@@ -803,9 +812,10 @@ def fetch_remote_artifacts(
         out_path = Path(str(output_dir).strip()).expanduser().resolve()
     else:
         out_path = user_cache_root() / "remote_results" / parsed.host
-    result = rcore.fetch_remote_build(
-        profile, parsed, output=out_path, extract=bool(extract)
-    )
+    with rcore.workspace_lease(profile, parsed.workspace, initialize=False):
+        result = rcore.fetch_remote_build(
+            profile, parsed, output=out_path, extract=bool(extract)
+        )
     fetched_root = result.extract_dir or (result.package.parent if result.package else out_path)
 
     timing: dict[str, Any] = {}
@@ -892,6 +902,46 @@ def fetch_remote_artifacts(
         "utilization": rec["utilization"],
         "artifact_count": len(artifacts),
         "artifacts": [a["name"] for a in artifacts[:12]],
+    }
+
+
+def cancel_remote_build_job(
+    handle: str,
+    *,
+    config_path: Path | str | None = None,
+    store_path: Path | None = None,
+) -> dict[str, Any]:
+    """取消活跃远端 Vivado 构建并将本地跟踪表更新为 CANCELLED。"""
+    parsed = rcore.parse_handle(handle)
+    cfg_file = Path(config_path).expanduser() if config_path else default_remote_config_path()
+    cfg = rcore.load_config(cfg_file)
+    profile = rcore.get_profile(cfg, parsed.host)
+    with rcore.workspace_lease(profile, parsed.workspace, initialize=False):
+        cancel_map = rcore.cancel_remote_build(profile, parsed)
+    existing = _get_store_record(str(parsed), store_path=store_path) or {}
+    now = time.time()
+    state = cancel_map.get("STATE", "CANCELLED")
+    rec = {
+        **existing,
+        "handle": str(parsed),
+        "host": parsed.host,
+        "workspace": parsed.workspace,
+        "project": existing.get("project") or parsed.project,
+        "state": state,
+        "current_phase": _extract_remote_phase("", [], state),
+        "finished_at": existing.get("finished_at") or now,
+        "updated_at": now,
+    }
+    saved = _upsert_store_record(rec, store_path=store_path)
+    return {
+        "ok": True,
+        "handle": saved["handle"],
+        "host": saved["host"],
+        "state": saved["state"],
+        "status": _map_remote_state_to_console_status(saved["state"]),
+        "already_terminal": cancel_map.get("ALREADY_TERMINAL") == "1",
+        "killed": cancel_map.get("KILLED") == "1",
+        "current_phase": saved["current_phase"],
     }
 
 

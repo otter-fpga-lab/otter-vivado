@@ -2,7 +2,7 @@
 
 `run-tcl` 直接执行输入闭包中的 Tcl，不生成 `.xpr`、不改写 XDC、不插入综合或实现步骤，也不要求 `.bit/.dcp`。适用于已有 Tcl／EDAM／OOC 流程。
 
-共享目录、任务工作区、主机队列、日志、结果发布与清理和 `run` 共用；已接入 MCP `remote_build(action="run_tcl")`（支持传 `manifest` 清单或直接传 `tcl_file` + `inputs`/`arguments`/`tool_profile`/`part`）与 `18765` 控制台跟踪，无共享目录时自动回退 SCP 打包校验。Codex 默认 workspace 为当前任务 ID；普通 PowerShell 需显式加 `--workspace <名称>`。
+共享目录、任务工作区、主机队列、日志、结果发布与清理和 `run` 共用；已接入 MCP `remote_build(action="run_tcl"|"cancel")`（支持传 `manifest` 清单或直接传 `tcl_file` + `inputs`/`arguments`/`tool_profile`/`part`，自动初始化 `.fpga-remote-workspace` 锁标记并返回 `watch_cmd` 供 `vivado-mcp watch --remote <handle>` 零轮询跟踪）与 `18765` 控制台跟踪，无共享目录时自动回退 SCP 打包校验。Codex 默认 workspace 为当前任务 ID；普通 PowerShell 需显式加 `--workspace <名称>`。
 
 ## 调用
 
