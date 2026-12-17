@@ -25,12 +25,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from vivado_mcp.unified_bridge import (
+    DEFAULT_BOARD_PORT,
     browse_local_directory,
     browse_local_file,
     delete_deployment_target,
     delta_sync_bundle_to_target,
     ensure_local_vitis_console,
     get_target,
+    launch_otter_board,
     list_deployment_targets,
     list_pinned_bundles,
     pin_bundle_dir,
@@ -1025,6 +1027,30 @@ class ConsoleHttpServer:
                             self._json(200, res)
                         except RuntimeError as exc:
                             self._json(409, {"error": str(exc)})
+                        except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+                            self._json(400, {"error": str(exc)})
+                        return
+                    if req_path == "/api/unified/launch-board":
+                        lengths = self.headers.get_all("Content-Length", [])
+                        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+                            self._json(400, {"error": "无效的请求长度"})
+                            return
+                        try:
+                            length = int(lengths[0])
+                            if length > _MAX_BODY:
+                                self._json(413, {"error": "请求体超过 64 KiB 限制"})
+                                return
+                            raw = self.rfile.read(length) if length > 0 else b"{}"
+                            body = json.loads(raw.decode("utf-8")) if raw else {}
+                            if not isinstance(body, dict):
+                                raise ValueError("请求体必须是 JSON 对象")
+                            port_raw = body.get("port", DEFAULT_BOARD_PORT)
+                            if isinstance(port_raw, bool) or not isinstance(port_raw, int):
+                                raise ValueError("端口必须是 1024-65535 之间的整数")
+                            if not (1024 <= port_raw <= 65535):
+                                raise ValueError("端口必须是 1024-65535 之间的整数")
+                            res = launch_otter_board(port=port_raw)
+                            self._json(200 if res.get("ok") else 503, res)
                         except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
                             self._json(400, {"error": str(exc)})
                         return

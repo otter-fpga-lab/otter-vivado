@@ -18,7 +18,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+import webbrowser
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ _BUNDLE_ARTIFACT_KEYS = ("bitstream", "probes", "elf", "app_bin", "qspi_image")
 _AUTO_ARTIFACT_EXTS = frozenset({".bit", ".pdi", ".ltx", ".elf", ".bin"})
 _DEFAULT_NOTES_CANDIDATES = ("README.md", "BUNDLE_NOTES.md", "NOTES.md")
 _DEFAULT_LOCAL_URL = "http://127.0.0.1:18766"
+DEFAULT_BOARD_PORT = 18767
 
 
 def default_targets_store_path() -> Path:
@@ -906,6 +908,137 @@ def ensure_local_vitis_console(port: int = 18766, *, wait_sec: float = 8.0) -> d
                 return {"ok": True, "started": True, "url": target["url"]}
             time.sleep(0.25)
         return {"ok": False, "error": f"已尝试拉起 otter-vitis，但 {target['url']} 暂未就绪。"}
+
+
+def _board_sibling_dir() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    return repo_root.parent / "otter-vitis"
+
+
+def _probe_board_health(port: int, *, timeout: float = 0.4) -> bool:
+    """Probe loopback ``127.0.0.1:<port>/api/health`` without any proxy."""
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        conn.request("GET", "/api/health", headers={"Host": f"127.0.0.1:{int(port)}"})
+        resp = conn.getresponse()
+        resp.read(1024)
+        return int(resp.status) == 200
+    except (OSError, ValueError, TimeoutError, http.client.HTTPException):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _open_board_url(url: str) -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    webbrowser.open(url)
+
+
+def _detached_spawn_kwargs(*, extra_flags: int = 0) -> dict[str, Any]:
+    flags = extra_flags
+    if sys.platform == "win32":
+        flags |= getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    return {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "creationflags": flags,
+    }
+
+
+def launch_otter_board(
+    port: int = DEFAULT_BOARD_PORT,
+    *,
+    spawn_fn: Callable[..., Any] | None = None,
+    open_url_fn: Callable[[str], Any] | None = None,
+    sibling_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Launch existing or sibling standalone Otter Board workbench on loopback."""
+    if isinstance(port, bool):
+        raise ValueError("端口必须是 1024-65535 之间的整数")
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("端口必须是 1024-65535 之间的整数") from exc
+    if port_num < 1024 or port_num > 65535:
+        raise ValueError("端口必须是 1024-65535 之间的整数")
+    url = f"http://127.0.0.1:{port_num}/"
+    if _probe_board_health(port_num):
+        if open_url_fn is not None:
+            open_url_fn(url)
+        else:
+            _open_board_url(url)
+        return {
+            "ok": True,
+            "already_running": True,
+            "url": url,
+            "launched": "existing",
+        }
+    sibling = sibling_dir if sibling_dir is not None else _board_sibling_dir()
+    spawn = spawn_fn or subprocess.Popen
+    exe_path = sibling / "dist" / "Otter-Board.exe"
+    if exe_path.is_file():
+        try:
+            spawn([str(exe_path), "--port", str(port_num)], **_detached_spawn_kwargs())
+        except OSError as exc:
+            return {"ok": False, "error": f"启动 Otter-Board.exe 失败：{exc}"}
+        return {
+            "ok": True,
+            "started": True,
+            "url": url,
+            "launched": "exe",
+            "path": str(exe_path),
+        }
+    venv = sibling / ".venv"
+    candidates = (
+        venv / "Scripts" / "pythonw.exe",
+        venv / "Scripts" / "python.exe",
+        venv / "bin" / "python",
+    )
+    py_path = next((p for p in candidates if p.is_file()), None)
+    if py_path is not None:
+        extra_flags = 0
+        if sys.platform == "win32" and py_path.name.lower() == "python.exe":
+            extra_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        kwargs = _detached_spawn_kwargs(extra_flags=extra_flags)
+        kwargs["env"] = env
+        try:
+            spawn(
+                [
+                    str(py_path),
+                    "-B",
+                    "-m",
+                    "vitis_mcp",
+                    "board",
+                    "--port",
+                    str(port_num),
+                ],
+                **kwargs,
+            )
+        except OSError as exc:
+            return {"ok": False, "error": f"启动 Otter Board 失败：{exc}"}
+        return {
+            "ok": True,
+            "started": True,
+            "url": url,
+            "launched": "python",
+            "path": str(py_path),
+        }
+    return {
+        "ok": False,
+        "error": "未找到同级 Otter-Board.exe 或 otter-vitis 运行环境。",
+    }
 
 
 _PINNED_BUNDLES_LOCK = threading.Lock()

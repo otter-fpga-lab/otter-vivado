@@ -661,7 +661,7 @@ def test_pinned_bundles_and_drop_resolver(tmp_path: Path, monkeypatch: pytest.Mo
     assert unpinned == []
 
 
-def test_rebuilt_console_html_contains_all_four_pillars():
+def test_rebuilt_console_html_contains_pure_monitoring_markers():
     import re
 
     html_path = (
@@ -673,17 +673,188 @@ def test_rebuilt_console_html_contains_all_four_pillars():
     assert not re.search(r"\sstyle\s*=", html, flags=re.IGNORECASE)
     for token in (
         "process-guardian-drawer",
-        "u-lock-banner",
-        "u-drop-zone",
-        "u-deploy-mode",
-        "u-file-override-box",
-        "u-ila-canvas",
-        "u-toggle",
-        "底层诊断工具（高级",
-        "接管板卡",
-        "一键清空全部残留 + 释放锁",
-        "载入上次抓波",
+        "btn-open-board",
+        "Board 调试",
+        "vitis-workspace-pane",
     ):
         assert token in html, f"missing expected UI marker: {token}"
-    for forbidden in ("u-split-menu", "btn-sb-vitis", "独立常驻 Web"):
+    for forbidden in (
+        "board-workspace-pane",
+        "u-ila-canvas",
+        "u-deploy-mode",
+        "u-file-override-box",
+        "u-split-menu",
+        "btn-sb-vitis",
+        "独立常驻 Web",
+    ):
         assert forbidden not in html, f"unexpected legacy UI marker: {forbidden}"
+
+
+def test_launch_otter_board_reuses_running_service(monkeypatch: pytest.MonkeyPatch):
+    opened: list[str] = []
+    spawned: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(unified_bridge, "_probe_board_health", lambda port, **_kw: True)
+
+    res = unified_bridge.launch_otter_board(
+        port=18767,
+        spawn_fn=lambda cmd, **kw: spawned.append((cmd, kw)),
+        open_url_fn=lambda url: opened.append(url),
+    )
+    assert res == {
+        "ok": True,
+        "already_running": True,
+        "url": "http://127.0.0.1:18767/",
+        "launched": "existing",
+    }
+    assert opened == ["http://127.0.0.1:18767/"]
+    assert spawned == []
+
+
+def test_launch_otter_board_prefers_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+
+    monkeypatch.setattr(unified_bridge, "_probe_board_health", lambda port, **_kw: False)
+    sibling = tmp_path / "otter-vitis"
+    exe = sibling / "dist" / "Otter-Board.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"EXE")
+    spawned: list[tuple[list[str], dict[str, Any]]] = []
+
+    res = unified_bridge.launch_otter_board(
+        port=19001,
+        spawn_fn=lambda cmd, **kw: spawned.append((cmd, kw)),
+        sibling_dir=sibling,
+    )
+    assert res == {
+        "ok": True,
+        "started": True,
+        "url": "http://127.0.0.1:19001/",
+        "launched": "exe",
+        "path": str(exe),
+    }
+    assert len(spawned) == 1
+    cmd, kw = spawned[0]
+    assert cmd == [str(exe), "--port", "19001"]
+    assert kw["stdin"] is subprocess.DEVNULL
+    assert kw["stdout"] is subprocess.DEVNULL
+    assert kw["stderr"] is subprocess.DEVNULL
+    assert kw["close_fds"] is True
+
+
+def test_launch_otter_board_python_fallback_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(unified_bridge, "_probe_board_health", lambda port, **_kw: False)
+
+    empty_sibling = tmp_path / "empty_vitis"
+    empty_sibling.mkdir()
+    spawned: list[tuple[list[str], dict[str, Any]]] = []
+    missing = unified_bridge.launch_otter_board(
+        port=18767,
+        spawn_fn=lambda cmd, **kw: spawned.append((cmd, kw)),
+        sibling_dir=empty_sibling,
+    )
+    assert missing == {
+        "ok": False,
+        "error": "未找到同级 Otter-Board.exe 或 otter-vitis 运行环境。",
+    }
+    assert spawned == []
+
+    sibling = tmp_path / "otter-vitis"
+    py = sibling / ".venv" / "Scripts" / "pythonw.exe"
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"PY")
+    res = unified_bridge.launch_otter_board(
+        port=19002,
+        spawn_fn=lambda cmd, **kw: spawned.append((cmd, kw)),
+        sibling_dir=sibling,
+    )
+    assert res == {
+        "ok": True,
+        "started": True,
+        "url": "http://127.0.0.1:19002/",
+        "launched": "python",
+        "path": str(py),
+    }
+    assert len(spawned) == 1
+    cmd, kw = spawned[0]
+    assert cmd == [str(py), "-B", "-m", "vitis_mcp", "board", "--port", "19002"]
+    assert kw["close_fds"] is True
+
+    with pytest.raises(ValueError):
+        unified_bridge.launch_otter_board(port=80, sibling_dir=sibling)
+    with pytest.raises(ValueError):
+        unified_bridge.launch_otter_board(port=70000, sibling_dir=sibling)
+
+
+async def test_launch_board_http_route(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from vivado_mcp import console_http as chttp
+
+    calls: list[int] = []
+
+    def _fake_launch(*, port: int = unified_bridge.DEFAULT_BOARD_PORT) -> dict[str, Any]:
+        calls.append(port)
+        return {
+            "ok": True,
+            "started": True,
+            "url": f"http://127.0.0.1:{port}/",
+            "launched": "exe",
+        }
+
+    monkeypatch.setattr(chttp, "launch_otter_board", _fake_launch)
+    app_ctx = AppContext(
+        session_manager=SessionManager(vivado_path=""),
+        batch_jobs=batch_jobs.BatchJobRegistry(jobs_dir=tmp_path / "jobs"),
+    )
+    console_srv = ConsoleHttpServer(app_ctx, loop=asyncio.get_running_loop())
+    console_url = await asyncio.to_thread(console_srv.start)
+    try:
+        st, body = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/launch-board",
+            {"port": 18999},
+        )
+        assert st == 200
+        assert body["url"] == "http://127.0.0.1:18999/"
+        assert body["launched"] == "exe"
+
+        st_def, body_def = await asyncio.to_thread(
+            _http_json, console_url, "POST", "/api/unified/launch-board", {}
+        )
+        assert st_def == 200
+        assert body_def["url"] == "http://127.0.0.1:18767/"
+        assert calls == [18999, 18767]
+
+        st_bad, body_bad = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/launch-board",
+            {"port": 80},
+        )
+        assert st_bad == 400
+        assert "error" in body_bad
+
+        monkeypatch.setattr(
+            chttp,
+            "launch_otter_board",
+            lambda *, port=unified_bridge.DEFAULT_BOARD_PORT: {
+                "ok": False,
+                "error": "未找到同级 Otter-Board.exe 或 otter-vitis 运行环境。",
+            },
+        )
+        st_fail, body_fail = await asyncio.to_thread(
+            _http_json,
+            console_url,
+            "POST",
+            "/api/unified/launch-board",
+            {},
+        )
+        assert st_fail == 503
+        assert body_fail["ok"] is False
+    finally:
+        await asyncio.to_thread(console_srv.close)
