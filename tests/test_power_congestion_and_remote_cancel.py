@@ -308,6 +308,22 @@ async def test_watch_cli_remote_exit_codes(capsys: pytest.CaptureFixture[str]) -
         "vivado_mcp.remote_bridge.refresh_remote_build",
         return_value={
             "handle": handle,
+            "state": "SUCCEEDED",
+            "status": "completed",
+            "current_phase": "远端构建完成",
+            "elapsed_sec": 8.0,
+            "fetched_dir": "",
+            "exit_code": 0,
+        },
+    ):
+        rc_auto = await run_watch_cli_async(_args(timeout="auto"))
+    assert rc_auto == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "SUCCEEDED"
+
+    with patch(
+        "vivado_mcp.remote_bridge.refresh_remote_build",
+        return_value={
+            "handle": handle,
             "state": "CANCELLED",
             "status": "cancelled",
             "current_phase": "远端构建已取消",
@@ -335,6 +351,43 @@ async def test_watch_cli_remote_exit_codes(capsys: pytest.CaptureFixture[str]) -
         rc_to = await run_watch_cli_async(_args(timeout="1"))
     assert rc_to == 4
     assert json.loads(capsys.readouterr().out)["state"] == "TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_mcp_remote_build_fetch_and_cancel_dispatch(tmp_path: Path) -> None:
+    from vivado_mcp.tools import batch_tools
+
+    handle = "fpga-lab/ws/proj/20261226T120000-abcdef01"
+    out_dir = str(tmp_path / "out")
+
+    with (
+        patch.object(
+            batch_tools,
+            "fetch_remote_artifacts",
+            return_value={"ok": True, "handle": handle, "fetched_dir": out_dir},
+        ) as mock_fetch,
+        patch.object(
+            batch_tools,
+            "cancel_remote_build_job",
+            return_value={"ok": True, "handle": handle, "state": "CANCELLED"},
+        ) as mock_cancel,
+    ):
+        fetch_json = json.loads(
+            await batch_tools.remote_build(
+                action="fetch", handle=handle, options={"output_dir": out_dir}
+            )
+        )
+        assert fetch_json["ok"] is True
+        assert fetch_json["fetched_dir"] == out_dir
+        mock_fetch.assert_called_once_with(handle, output_dir=out_dir)
+        mock_cancel.assert_not_called()
+
+        cancel_json = json.loads(
+            await batch_tools.remote_build(action="cancel", handle=handle)
+        )
+        assert cancel_json["ok"] is True
+        assert cancel_json["state"] == "CANCELLED"
+        mock_cancel.assert_called_once_with(handle)
 
 
 def test_remote_core_passes_create_no_window_and_missing_dir_exit_44() -> None:

@@ -962,8 +962,7 @@ async def remote_build(
             if not handle or not handle.strip():
                 raise ValueError("action=fetch 需要 handle")
             res = await asyncio.to_thread(
-                cancel_remote_build_job,
-    fetch_remote_artifacts,
+                fetch_remote_artifacts,
                 handle.strip(),
                 output_dir=output_dir,
             )

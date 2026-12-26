@@ -164,7 +164,7 @@ async def _watch_remote_handle(
     handle: str,
     *,
     poll_seconds: int,
-    timeout_seconds: int | None,
+    timeout_seconds: int | str | None,
     quiet: bool,
     pretty: bool,
 ) -> int:
@@ -180,7 +180,25 @@ async def _watch_remote_handle(
         return 1
 
     eff_poll = max(5, poll_seconds) if poll_seconds else 10
-    eff_timeout = timeout_seconds if timeout_seconds is not None else 7200
+    if timeout_seconds is None or str(timeout_seconds).strip().lower() == "auto":
+        eff_timeout = 7200
+    else:
+        try:
+            eff_timeout = int(timeout_seconds)
+        except (TypeError, ValueError) as exc:
+            err = {"error": f"--timeout 必须是 auto 或正整数（收到 {timeout_seconds!r}）"}
+            print(
+                f"[ERROR] {err['error']}" if pretty else json.dumps(err, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
+        if eff_timeout <= 0:
+            err = {"error": f"--timeout 必须 >= 1（收到 {eff_timeout}）"}
+            print(
+                f"[ERROR] {err['error']}" if pretty else json.dumps(err, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
     deadline = time.monotonic() + eff_timeout
     last_sig = ""
     last_emit = 0.0
