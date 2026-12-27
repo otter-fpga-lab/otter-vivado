@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -897,6 +898,7 @@ def ensure_local_vitis_console(port: int = 18766, *, wait_sec: float = 8.0) -> d
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            cwd=tempfile.gettempdir(),
             env=env,
             creationflags=creationflags,
             close_fds=True,
@@ -947,6 +949,7 @@ def _detached_spawn_kwargs(*, extra_flags: int = 0) -> dict[str, Any]:
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
     return {
+        "cwd": tempfile.gettempdir(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,

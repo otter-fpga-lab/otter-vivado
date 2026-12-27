@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -741,6 +742,7 @@ def test_launch_otter_board_prefers_exe(
     assert kw["stdout"] is subprocess.DEVNULL
     assert kw["stderr"] is subprocess.DEVNULL
     assert kw["close_fds"] is True
+    assert kw["cwd"] == tempfile.gettempdir()
 
 
 def test_launch_otter_board_python_fallback_and_missing(

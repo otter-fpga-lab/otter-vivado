@@ -687,6 +687,7 @@ def spawn_desktop_window(
         ]
 
     kwargs: dict[str, Any] = {
+        "cwd": tempfile.gettempdir(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,

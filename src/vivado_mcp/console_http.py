@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -232,6 +233,7 @@ def open_console_app_window(
         "--force-dark-mode",
     ]
     kwargs: dict[str, Any] = {
+        "cwd": tempfile.gettempdir(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -345,6 +347,7 @@ def spawn_standalone_console_hub(
     env[ENV_STANDALONE_CONSOLE] = "1"
     clear_inherited_proxy_env(env)
     kwargs: dict[str, Any] = {
+        "cwd": tempfile.gettempdir(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
