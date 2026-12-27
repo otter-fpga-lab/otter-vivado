@@ -420,8 +420,34 @@ def test_remote_bridge_probe_submit_refresh_fetch_end_to_end(tmp_path):
             store_path=store_path,
         )
     assert f_res["ok"] is True
+    assert f_res["artifacts_dir"] == str(out_art)
     assert f_res["timing"]["wns"] == pytest.approx(0.245)
     assert "top.bit" in f_res["artifacts"]
+
+    # Multi-target nested artifacts report distinct relative paths under artifacts_dir
+    for sub in ("k7_160t", "k7_325t"):
+        (out_art / sub).mkdir(parents=True, exist_ok=True)
+        (out_art / sub / "hw.bit").write_bytes(b"\x01")
+        (out_art / sub / "audit_summary.rpt").write_text("ok\n", encoding="utf-8")
+    with (
+        patch.object(rcore, "workspace_lease", return_value=contextlib.nullcontext()),
+        patch.object(
+            rcore,
+            "fetch_remote_build",
+            return_value=rcore.FetchResult(None, "", None, out_art.parent),
+        ),
+    ):
+        f_multi = rb.fetch_remote_artifacts(
+            str(fake_handle),
+            output_dir=tmp_path / "fetched",
+            config_path=cfg_path,
+            store_path=store_path,
+        )
+    assert f_multi["artifacts_dir"] == str(out_art)
+    assert "k7_160t/hw.bit" in f_multi["artifacts"]
+    assert "k7_325t/hw.bit" in f_multi["artifacts"]
+    assert "k7_160t/audit_summary.rpt" in f_multi["artifacts"]
+    assert len(f_multi["artifacts"]) == len(set(f_multi["artifacts"]))
 
 
 @pytest.mark.asyncio

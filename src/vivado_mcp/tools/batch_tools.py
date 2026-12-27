@@ -831,7 +831,7 @@ async def remote_build(
 ) -> str:
     """Linux 远程 Vivado（同步 18765 控制台）。
     action: hosts/probe/submit/run_tcl/status/fetch/logs/cancel；
-    options: target/tool_profile/manifest/tcl_file/inputs/arguments/part/jobs/workspace/goal。"""
+    options: target/tool_profile/manifest/tcl_file/inputs/arguments/part/jobs/workspace/output_dir/goal。"""
     try:
         opts = dict(options or {})
         act = (action or "hosts").strip().lower()
@@ -839,7 +839,7 @@ async def remote_build(
         reference = opts.get("reference")
         workspace = opts.get("workspace")
         jobs = opts.get("jobs")
-        output_dir = opts.get("output_dir")
+        output_dir = opts.get("output_dir") or opts.get("dest") or opts.get("destination")
         tail_lines = int(opts.get("tail_lines") or opts.get("lines") or 40)
         goal = str(opts.get("goal") or "")
         skip_preflight = bool(opts.get("skip_preflight", False))
@@ -961,11 +961,17 @@ async def remote_build(
         if act == "fetch":
             if not handle or not handle.strip():
                 raise ValueError("action=fetch 需要 handle")
+            fetch_kwargs: dict[str, Any] = {"output_dir": output_dir}
+            if "extract" in opts:
+                fetch_kwargs["extract"] = bool(opts.get("extract"))
             res = await asyncio.to_thread(
                 fetch_remote_artifacts,
                 handle.strip(),
-                output_dir=output_dir,
+                **fetch_kwargs,
             )
+            ignored = sorted(set(opts) - {"output_dir", "dest", "destination", "extract"})
+            if ignored and isinstance(res, dict):
+                res = {**res, "ignored_options": ignored}
             return _json_compact(res)
         if act == "logs":
             if not handle or not handle.strip():

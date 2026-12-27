@@ -824,9 +824,11 @@ def fetch_remote_artifacts(
     timing: dict[str, Any] = {}
     utilization: dict[str, Any] = {}
     artifacts: list[dict[str, Any]] = []
+    artifacts_root: Path | None = None
     if fetched_root and fetched_root.is_dir():
         art_dir = fetched_root / "artifacts"
         scan_dir = art_dir if art_dir.is_dir() else fetched_root
+        artifacts_root = scan_dir
         with contextlib.suppress(Exception):
             from vivado_mcp.batch_jobs import parse_directory_reports
 
@@ -866,13 +868,19 @@ def fetch_remote_artifacts(
                         "dsp": {"used": u_metrics.get("dsp"), "available": None, "pct": None},
                         "uram": {"used": u_metrics.get("uram"), "available": None, "pct": None},
                     }
+        seen_rel: set[str] = set()
         for ext in ("*.bit", "*.ltx", "*.xsa", "*.rpt", "*.dcp"):
-            for fp in sorted(fetched_root.rglob(ext)):
+            for fp in sorted(scan_dir.rglob(ext)):
                 if fp.is_file():
-                    with contextlib.suppress(OSError):
+                    with contextlib.suppress(OSError, ValueError):
+                        rel = fp.relative_to(scan_dir).as_posix()
+                        if rel in seen_rel:
+                            continue
+                        seen_rel.add(rel)
                         artifacts.append(
                             {
                                 "name": fp.name,
+                                "rel": rel,
                                 "path": str(fp),
                                 "size": fp.stat().st_size,
                                 "kind": fp.suffix.lstrip(".").lower(),
@@ -888,6 +896,7 @@ def fetch_remote_artifacts(
         "project": existing.get("project") or parsed.project,
         "state": existing.get("state") or "SUCCEEDED",
         "fetched_dir": str(fetched_root) if fetched_root else "",
+        "artifacts_dir": str(artifacts_root) if artifacts_root else "",
         "fetched_at": now,
         "updated_at": now,
         "timing": timing or existing.get("timing") or {},
@@ -900,11 +909,12 @@ def fetch_remote_artifacts(
         "handle": str(parsed),
         "host": parsed.host,
         "fetched_dir": rec["fetched_dir"],
+        "artifacts_dir": rec["artifacts_dir"],
         "package": str(result.package) if result.package else "",
         "timing": rec["timing"],
         "utilization": rec["utilization"],
         "artifact_count": len(artifacts),
-        "artifacts": [a["name"] for a in artifacts[:12]],
+        "artifacts": [a["rel"] for a in artifacts[:24]],
     }
 
 

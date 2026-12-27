@@ -382,6 +382,20 @@ async def test_mcp_remote_build_fetch_and_cancel_dispatch(tmp_path: Path) -> Non
         mock_fetch.assert_called_once_with(handle, output_dir=out_dir)
         mock_cancel.assert_not_called()
 
+        # Also accepts dest alias and reports unrecognized option keys instead of silently dropping
+        mock_fetch.reset_mock()
+        dest_dir = str(tmp_path / "dest_alias")
+        fetch_alias = json.loads(
+            await batch_tools.remote_build(
+                action="fetch",
+                handle=handle,
+                options={"dest": dest_dir, "bogus_opt": 1},
+            )
+        )
+        assert fetch_alias["ok"] is True
+        assert fetch_alias["ignored_options"] == ["bogus_opt"]
+        mock_fetch.assert_called_once_with(handle, output_dir=dest_dir)
+
         cancel_json = json.loads(
             await batch_tools.remote_build(action="cancel", handle=handle)
         )
