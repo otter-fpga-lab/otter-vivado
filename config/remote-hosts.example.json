@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "default_host": "example",
   "hosts": {
     "example": {
       "ssh_alias": "example-build-host",
@@ -9,6 +10,7 @@
       "max_parallel_builds": 1,
       "warn_free_gib": 30,
       "min_free_gib": 10,
+      "default_vivado_profile": "2024.2",
       "retention": {
         "keep_succeeded": 1,
         "keep_failed": 3,

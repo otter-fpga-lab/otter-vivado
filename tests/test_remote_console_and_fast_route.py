@@ -519,21 +519,21 @@ def test_remote_named_tool_profiles_and_env_validation(tmp_path):
     cfg = {
         "schema_version": 1,
         "hosts": {
-            "fpga-lab": {
-                "ssh_alias": "fpga-lab",
+            "build-host": {
+                "ssh_alias": "build-host",
                 "scheduler": "nohup",
-                "work_root": "/home/wwy/fpga-build",
+                "work_root": "/srv/vivado-builds",
                 "max_jobs": 8,
                 "max_parallel_builds": 1,
                 "warn_free_gib": 150,
                 "min_free_gib": 80,
                 "tools": {
                     "vivado": {
-                        "2024.2": "/tools/Xilinx/Vivado/2024.2",
+                        "2024.2": "/opt/amd/Vivado/2024.2",
                         "2022.1-fmk230t": {
-                            "root": "/home/wwy/eda/vivado-fmsh/otter/2022.1-230t",
+                            "root": "/opt/fmsh/Vivado/2022.1-230t",
                             "version": "2022.1",
-                            "env": {"FMSH_HWDT_PATH": "/home/wwy/eda/hwdt"},
+                            "env": {"FMSH_HWDT_PATH": "/opt/fmsh/hwdt"},
                         },
                     },
                     "petalinux": {},
@@ -544,13 +544,13 @@ def test_remote_named_tool_profiles_and_env_validation(tmp_path):
     p = tmp_path / "hosts.json"
     p.write_text(json.dumps(cfg), encoding="utf-8")
     loaded = rcore.load_config(p)
-    prof = rcore.get_profile(loaded, "fpga-lab")
+    prof = rcore.get_profile(loaded, "build-host")
     root, ver, env = rcore.resolve_remote_tool(
         prof, "2022.1-fmk230t", expected_version="2022.1"
     )
     assert root.endswith("2022.1-230t")
     assert ver == "2022.1"
-    assert env == {"FMSH_HWDT_PATH": "/home/wwy/eda/hwdt"}
+    assert env == {"FMSH_HWDT_PATH": "/opt/fmsh/hwdt"}
 
     with pytest.raises(rcore.CliError, match="incompatible"):
         rcore.resolve_remote_tool(prof, "2022.1-fmk230t", expected_version="2024.2")
@@ -562,7 +562,7 @@ def test_remote_named_tool_profiles_and_env_validation(tmp_path):
         "env": {"BAD;KEY": "1"},
     }
     with pytest.raises(rcore.CliError, match="env variable name"):
-        rcore.validate_host_profile("fpga-lab", bad_prof)
+        rcore.validate_host_profile("build-host", bad_prof)
 
 
 def test_remote_memory_guard_auto_cap_and_oom_block():
@@ -721,4 +721,279 @@ def test_hw_server_vendor_and_version_conflict_detection():
         hw_servers=running_fmsh,
     )
     assert c_same["conflict"] is False
+
+
+# ---- Block 3: default_host, remote run_ooc_synth & SMB auto-fallback tests ----
+
+
+def test_default_host_and_default_vivado_profile_config_validation(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "hosts.json"
+    cfg_data = {
+        "schema_version": 1,
+        "default_host": "build-host",
+        "hosts": {
+            "build-host": {
+                "ssh_alias": "build-host",
+                "scheduler": "nohup",
+                "work_root": "/srv/vivado-builds",
+                "max_jobs": 8,
+                "max_parallel_builds": 1,
+                "warn_free_gib": 30,
+                "min_free_gib": 10,
+                "default_vivado_profile": "2024.2",
+                "tools": {
+                    "vivado": {
+                        "2024.2": "/opt/amd/Vivado/2024.2",
+                        "2022.1": "/opt/fmsh/Vivado/2022.1",
+                        "2022.1-325t": "/opt/fmsh/Vivado/2022.1-325t",
+                    },
+                    "petalinux": {},
+                },
+            }
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    loaded = rcore.load_config(cfg_path)
+    assert loaded["default_host"] == "build-host"
+
+    hosts_info = rb.list_remote_hosts(config_path=cfg_path)
+    assert hosts_info["default_host"] == "build-host"
+    assert hosts_info["hosts"][0]["default_vivado_profile"] == "2024.2"
+
+    # Without OTTER_VIVADO_REMOTE_CONFIG in pytest, default_host stays isolated (None)
+    monkeypatch.delenv("OTTER_VIVADO_REMOTE_CONFIG", raising=False)
+    assert rb.get_default_remote_host() is None
+    # With OTTER_VIVADO_REMOTE_CONFIG set, default_host resolves cleanly
+    monkeypatch.setenv("OTTER_VIVADO_REMOTE_CONFIG", str(cfg_path))
+    assert rb.get_default_remote_host() == "build-host"
+
+    # Invalid default_host rejected
+    bad_cfg = tmp_path / "bad_host.json"
+    bad_cfg.write_text(json.dumps({**cfg_data, "default_host": "ghost"}), encoding="utf-8")
+    with pytest.raises(rcore.CliError, match="default_host"):
+        rcore.load_config(bad_cfg)
+
+    # Invalid default_vivado_profile rejected
+    bad_prof = json.loads(json.dumps(cfg_data))
+    bad_prof["hosts"]["build-host"]["default_vivado_profile"] = "2099.1"
+    bad_prof_path = tmp_path / "bad_prof.json"
+    bad_prof_path.write_text(json.dumps(bad_prof), encoding="utf-8")
+    with pytest.raises(rcore.CliError, match="default_vivado_profile"):
+        rcore.load_config(bad_prof_path)
+
+
+def test_shared_smb_unreachable_auto_falls_back_to_ssh_scp(tmp_path):
+    profile = {
+        "ssh_alias": "build-host",
+        "work_root": "/srv/vivado-builds",
+        "max_jobs": 8,
+        "max_parallel_builds": 1,
+        "warn_free_gib": 30,
+        "min_free_gib": 10,
+        "shared": {
+            "windows_root": "\\\\build-host\\share",
+            "linux_root": "/srv/vivado-share",
+        },
+        "tools": {"vivado": {"2024.2": "/opt/amd/Vivado/2024.2"}, "petalinux": {}},
+    }
+    with patch("vivado_mcp.remote_build.core.socket.create_connection", side_effect=OSError("down")):
+        assert rcore.is_shared_root_available(profile) is False
+
+    tcl = tmp_path / "smoke.tcl"
+    tcl.write_text("puts ok\n", encoding="utf-8")
+    cfg = {"schema_version": 1, "hosts": {"build-host": profile}}
+    with (
+        patch("vivado_mcp.remote_build.core.is_shared_root_available", return_value=False),
+        patch(
+            "vivado_mcp.remote_build.core.check_build_host",
+            return_value=(4, "/opt/amd/Vivado/2024.2", {"VIVADO_PROFILE": "2024.2"}),
+        ),
+        patch("vivado_mcp.remote_build.core.ssh_bash", return_value="SOURCE_TRANSFER=native_tcl_ssh\n") as m_ssh,
+        patch("vivado_mcp.remote_build.core.scp_upload") as m_scp,
+        patch("vivado_mcp.remote_build.core.launch_remote_build", return_value="RUNNER_PID=1\n") as m_launch,
+    ):
+        sub = rcore.submit_remote_tcl_job(cfg, host="build-host", workspace="ws1", tcl_file=tcl)
+    assert m_scp.called
+    assert m_ssh.called
+    assert sub.probe.get("TRANSFER_MODE") == "ssh_fallback"
+    # launch_remote_build receives profile without shared so run_vivado_build.sh creates .tar.gz
+    assert "shared" not in m_launch.call_args.args[0]
+
+
+def test_submit_remote_ooc_synth_stages_relative_tcl_and_filters_include_dirs(tmp_path):
+    cfg_path = tmp_path / "hosts.json"
+    cfg_data = {
+        "schema_version": 1,
+        "default_host": "build-host",
+        "hosts": {
+            "build-host": {
+                "ssh_alias": "build-host",
+                "scheduler": "nohup",
+                "work_root": "/srv/vivado-builds",
+                "max_jobs": 8,
+                "max_parallel_builds": 1,
+                "warn_free_gib": 30,
+                "min_free_gib": 10,
+                "default_vivado_profile": "2024.2",
+                "tools": {
+                    "vivado": {
+                        "2024.2": "/opt/amd/Vivado/2024.2",
+                        "2022.1": "/opt/fmsh/Vivado/2022.1",
+                        "2022.1-325t": "/opt/fmsh/Vivado/2022.1-325t",
+                    },
+                    "petalinux": {},
+                },
+            }
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    rtl_dir = tmp_path / "rtl"
+    inc_dir = tmp_path / "inc"
+    git_dir = inc_dir / ".git"
+    rtl_dir.mkdir()
+    git_dir.mkdir(parents=True)
+    top_sv = rtl_dir / "demo_cnt.sv"
+    top_sv.write_text("module demo_cnt(input logic clk, output logic q); always_ff @(posedge clk) q <= ~q; endmodule\n", encoding="utf-8")
+    (inc_dir / "defs.vh").write_text("`define W 8\n", encoding="utf-8")
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (inc_dir / "huge.vcd").write_text("ignored\n", encoding="utf-8")
+
+    captured: dict = {}
+
+    def fake_submit_tcl(host, **kwargs):
+        tcl_p = Path(kwargs["tcl_file"])
+        captured["host"] = host
+        captured["tool_profile"] = kwargs.get("tool_profile")
+        captured["tcl_text"] = tcl_p.read_text(encoding="utf-8")
+        captured["input_names"] = sorted(Path(p).name for p in kwargs.get("inputs", []))
+        return {
+            "ok": True,
+            "execution_host": host,
+            "handle": f"{host}/ooc-demo_cnt/ooc-demo_cnt/20261230T150000-12345678",
+            "host": host,
+            "workspace": "ooc-demo_cnt",
+            "project": "ooc-demo_cnt",
+            "vivado_version": "2024.2",
+            "tool_profile": kwargs.get("tool_profile") or "2024.2",
+            "target": "script",
+            "jobs": 8,
+            "state": "QUEUED",
+            "still_running": True,
+            "watch_cmd": "vivado-mcp watch --remote build-host/ooc-demo_cnt/ooc-demo_cnt/20261230T150000-12345678",
+        }
+
+    with patch.object(rb, "submit_remote_tcl_build", side_effect=fake_submit_tcl):
+        res = rb.submit_remote_ooc_synth(
+            "build-host",
+            top="demo_cnt",
+            part="xc7k325tffg676-2",
+            files=[str(top_sv)],
+            include_dirs=[str(inc_dir)],
+            defines={"FAST": 1},
+            generics={"WIDTH": 16},
+            clock_port="clk",
+            clock_period_ns=5.0,
+            config_path=cfg_path,
+            store_path=tmp_path / "store.json",
+        )
+    assert res["ok"] is True
+    assert res["target"] == "ooc_synth"
+    assert captured["tool_profile"] == "2024.2"
+    assert "defs.vh" in captured["input_names"]
+    assert "ooc_clock.xdc" in captured["input_names"]
+    assert "HEAD" not in captured["input_names"]
+    assert "huge.vcd" not in captured["input_names"]
+    assert "synth_design -top demo_cnt -part xc7k325tffg676-2 -mode out_of_context" in captured["tcl_text"]
+    assert 'FPGA_REMOTE_ARTIFACT_DIR' in captured["tcl_text"]
+
+    # FMSH part auto-matches 2022.1-325t or 2022.1
+    prof = cfg_data["hosts"]["build-host"]
+    assert rb._select_remote_ooc_profile(prof, requested_profile=None, part="fmk230t8h-ffg676-2") == "2022.1"
+    assert rb._select_remote_ooc_profile(prof, requested_profile=None, part="fm7k325t-ffg676-2") == "2022.1-325t"
+
+
+@pytest.mark.asyncio
+async def test_mcp_default_host_routing_for_ooc_and_xpr_build(tmp_path):
+    from vivado_mcp.tools.batch_tools import run_ooc_synth
+
+    top_sv = tmp_path / "top.sv"
+    top_sv.write_text("module top(input logic a, output logic b); assign b = a; endmodule\n", encoding="utf-8")
+    xpr = _write_minimal_xpr(tmp_path)
+
+    # 1. run_ooc_synth auto-routes to default_host and returns completed metrics when wait=True
+    with (
+        patch("vivado_mcp.tools.batch_tools.get_default_remote_host", return_value="build-host"),
+        patch(
+            "vivado_mcp.tools.batch_tools.submit_remote_ooc_synth",
+            return_value={
+                "ok": True,
+                "execution_host": "build-host",
+                "handle": "build-host/ooc-top/ooc-top/20261230T150100-abcdef01",
+                "state": "QUEUED",
+                "still_running": True,
+                "watch_cmd": "watch_cmd_stub",
+            },
+        ) as m_sub,
+        patch(
+            "vivado_mcp.tools.batch_tools.wait_remote_ooc_synth",
+            return_value={
+                "ok": True,
+                "status": "completed",
+                "execution_host": "build-host",
+                "handle": "build-host/ooc-top/ooc-top/20261230T150100-abcdef01",
+                "timing": {"wns": 1.25, "met": True},
+                "utilization": {"lut": {"used": 12}},
+            },
+        ) as m_wait,
+    ):
+        raw = await run_ooc_synth(top="top", part="xc7k325tffg676-2", files=[str(top_sv)], wait=True)
+    out = json.loads(raw)
+    assert out["status"] == "completed"
+    assert out["execution_host"] == "build-host"
+    assert out["timing"]["wns"] == 1.25
+    assert m_sub.called and m_wait.called
+
+    # 2. Explicit host fails cleanly (no silent local fallback)
+    with patch(
+        "vivado_mcp.tools.batch_tools.submit_remote_ooc_synth",
+        side_effect=rcore.CliError("SSH unreachable"),
+    ):
+        err_raw = await run_ooc_synth(
+            top="top", part="xc7k325tffg676-2", files=[str(top_sv)], host="build-host"
+        )
+    assert "SSH unreachable" in json.loads(err_raw).get("error", "")
+
+    # 3. run_batch_tcl(xpr_build) auto-routes when from='auto' and stays local when from='impl'
+    with (
+        patch("vivado_mcp.tools.batch_tools.get_default_remote_host", return_value="build-host"),
+        patch(
+            "vivado_mcp.tools.batch_tools.submit_remote_xpr_build",
+            return_value={
+                "ok": True,
+                "execution_host": "build-host",
+                "handle": "build-host/ws/PRJ_DEMO/20261230T150200-11223344",
+                "still_running": True,
+                "watch_cmd": "watch_cmd_xpr",
+            },
+        ) as m_xpr_rem,
+    ):
+        res_auto = json.loads(
+            await run_batch_tcl(xpr_build={"xpr": str(xpr), "from": "auto", "to_step": "synth"})
+        )
+    assert res_auto["execution_host"] == "build-host"
+    assert res_auto["still_running"] is True
+    assert "next_poll_hint" in res_auto
+    assert m_xpr_rem.called
+
+    # 4. remote_build(action='probe', host='') falls back to default_host
+    with (
+        patch("vivado_mcp.tools.batch_tools.get_default_remote_host", return_value="build-host"),
+        patch(
+            "vivado_mcp.tools.batch_tools.probe_remote_host",
+            return_value={"host": "build-host", "ok": True},
+        ) as m_probe,
+    ):
+        p_out = json.loads(await mcp_remote_build(action="probe"))
+    assert p_out["host"] == "build-host"
+    assert m_probe.call_args.args[0] == "build-host"
 

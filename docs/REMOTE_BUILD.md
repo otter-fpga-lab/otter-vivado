@@ -1,6 +1,8 @@
 # 远程 Vivado 构建
 
-`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/run_tcl/status/fetch/logs/cancel`）、`run_batch_tcl(xpr_build={..., host: ..., tool_profile: ...})`、CLI `run-batch --flow xpr_build|--tcl --host <alias>`、`vivado-mcp watch --remote <handle>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（工程与原生 Tcl 远端构建记录均自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把本地会话的 `run_tcl` 当作远程入口。
+`vivado-mcp remote` 从本机发起 Linux Vivado 批处理，沿用原 `fpga-remote` 的工程快照、原生 Tcl 任务、主机排队、状态、报告和结果交付。它使用 `vivado_mcp.remote_build`，不启动本地 GUI/TCP 会话。已通过 MCP 工具 `remote_build`（`action=hosts/probe/submit/run_tcl/status/fetch/logs/cancel`）、`run_batch_tcl(xpr_build={..., host: ..., tool_profile: ...})`、`run_ooc_synth(..., host=...)`、CLI `run-batch --flow xpr_build|--tcl --host <alias|auto|local>`、`vivado-mcp watch --remote <handle>` 以及 `127.0.0.1:18765` 桌面控制台统一接通（工程、OOC 与原生 Tcl 远端构建记录均自动同步到本地控制台，支持实时查看状态、远端日志与一键取回产物）；不把本地会话的 `run_tcl` 当作远程入口。
+
+顶层配置可选 `"default_host": "<alias>"`（与主机级 `"default_vivado_profile"`），启用后 `run_batch_tcl(xpr_build=...)`（非 `from="impl"`）、`run_ooc_synth` 与省略 `host` 的 `remote_build` 均默认优先卸载至该 Linux 主机（传 `host="local"` 强制本机；仅未显式指定 `host` 且远端离线或不兼容时自动回退本机并回报 `remote_fallback_reason`）。配置了 `shared` 但 SMB 临时不可达（如拔网线切 Wi-Fi 双模）时，会在 1.5s 端口探测后自动无感回退至纯 SSH/SCP 打包与拉取，不卡死。
 
 `tools.vivado` 除兼容纯版本号路径（如 `"2024.2": "/tools/..."`）外，还支持同版本多变体命名 Profile 与可选子进程 `env` 注入（如 `"2022.1-fmk230t": {"root": "...", "version": "2022.1", "env": {...}}`），通过 `--tool-profile` 或 `options.tool_profile` 选择。`probe` 与提交前自动采集远端 `MemAvailable` / `SwapFree`，对 UltraScale+ 等高内存器件在 32 GiB 级主机上自动收敛 `-jobs` 并在可用内存+Swap 过低时拦截防 OOM。
 

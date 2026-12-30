@@ -23,7 +23,12 @@ from pathlib import Path
 from vivado_mcp.batch_jobs import BatchJobRegistry
 from vivado_mcp.console_http import preferred_console_port
 from vivado_mcp.preflight import blocked_payload, preflight_target, run_preflight, warnings_brief
-from vivado_mcp.remote_bridge import submit_remote_tcl_build, submit_remote_xpr_build
+from vivado_mcp.remote_bridge import (
+    get_default_remote_host,
+    submit_remote_tcl_build,
+    submit_remote_xpr_build,
+)
+from vivado_mcp.remote_build.core import CliError as RemoteCliError
 from vivado_mcp.watch_cli import (
     _NON_TTY_HEARTBEAT_SEC,
     _parse_auto_or_int,
@@ -94,7 +99,10 @@ def add_run_batch_arguments(parser: argparse.ArgumentParser) -> argparse.Argumen
     )
     parser.add_argument(
         "--host",
-        help="远程 Linux 主机别名（来自 remote-hosts.local.json）；指定后预检通过即提交远端构建。",
+        help=(
+            "执行主机：远程 Linux 主机别名（来自 remote-hosts.local.json）、"
+            "auto（使用 default_host）或 local（强制本机）。"
+        ),
     )
     parser.add_argument(
         "--remote-ref",
@@ -171,43 +179,67 @@ async def run_batch_cli_async(
     heap_retry_tcl: str | None = None
     goal = getattr(args, "goal", "") or ""
     flow = getattr(args, "flow", None)
-    remote_host = (getattr(args, "host", None) or "").strip()
+    raw_host = (getattr(args, "host", None) or "").strip()
+    host_explicit = bool(raw_host and raw_host.lower() not in {"auto", "local"})
+    if raw_host.lower() == "local":
+        remote_host = ""
+    elif host_explicit:
+        remote_host = raw_host
+    elif (
+        flow
+        and not getattr(args, "print_tcl", False)
+        and not getattr(args, "vivado_path", None)
+        and str(getattr(args, "flow_from", "auto")).lower() != "impl"
+    ):
+        remote_host = get_default_remote_host() or ""
+    else:
+        remote_host = ""
     try:
         if bool(flow) == bool(tcl_file):
             raise ValueError("必须且只能指定 --tcl 或 --flow 之一")
         if remote_host:
-            if tcl_file:
-                res = submit_remote_tcl_build(
-                    remote_host,
-                    tcl_file=tcl_file,
-                    workspace=getattr(args, "workspace", None),
-                    tool_profile=getattr(args, "profile", None),
-                    arguments=tclargs,
-                    jobs=getattr(args, "jobs", None),
-                    goal=goal,
-                )
-            elif flow and getattr(args, "xpr", None):
-                rem_ref = getattr(args, "remote_ref", None)
-                if rem_ref is None and str(getattr(args, "incremental", "keep")).lower() == "auto":
-                    rem_ref = "auto"
-                res = submit_remote_xpr_build(
-                    remote_host,
-                    args.xpr,
-                    workspace=getattr(args, "workspace", None),
-                    target=getattr(args, "to_step", "write_bitstream"),
-                    reference=rem_ref,
-                    jobs=getattr(args, "jobs", None),
-                    tool_profile=getattr(args, "profile", None),
-                    goal=goal,
-                    skip_preflight=bool(getattr(args, "no_preflight", False)),
-                )
-            else:
-                raise ValueError("--host 需配合 --flow xpr_build --xpr 或 --tcl 使用")
-            if res.get("handle"):
-                port = preferred_console_port()
-                res["console_url"] = f"http://127.0.0.1:{port}/?job=remote:{res['handle']}"
-            print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
-            return 0 if res.get("ok") else 1
+            try:
+                if tcl_file:
+                    res = submit_remote_tcl_build(
+                        remote_host,
+                        tcl_file=tcl_file,
+                        workspace=getattr(args, "workspace", None),
+                        tool_profile=getattr(args, "profile", None),
+                        arguments=tclargs,
+                        jobs=getattr(args, "jobs", None),
+                        goal=goal,
+                    )
+                elif flow and getattr(args, "xpr", None):
+                    rem_ref = getattr(args, "remote_ref", None)
+                    if rem_ref is None and str(getattr(args, "incremental", "keep")).lower() == "auto":
+                        rem_ref = "auto"
+                    res = submit_remote_xpr_build(
+                        remote_host,
+                        args.xpr,
+                        workspace=getattr(args, "workspace", None),
+                        target=getattr(args, "to_step", "write_bitstream"),
+                        reference=rem_ref,
+                        jobs=getattr(args, "jobs", None),
+                        tool_profile=getattr(args, "profile", None),
+                        goal=goal,
+                        skip_preflight=bool(getattr(args, "no_preflight", False)),
+                    )
+                else:
+                    raise ValueError("--host 需配合 --flow xpr_build --xpr 或 --tcl 使用")
+                if res.get("handle"):
+                    port = preferred_console_port()
+                    res["console_url"] = f"http://127.0.0.1:{port}/?job=remote:{res['handle']}"
+                print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+                return 0 if res.get("ok") else 1
+            except (RemoteCliError, OSError) as rem_exc:
+                if host_explicit:
+                    raise
+                if not getattr(args, "quiet", False):
+                    print(
+                        f"[remote-fallback] 默认远端 {remote_host} 不可用或不兼容，"
+                        f"已自动回退本机: {rem_exc}",
+                        file=sys.stderr,
+                    )
         if flow:
             if not getattr(args, "xpr", None):
                 raise ValueError("--flow xpr_build 需要 --xpr")

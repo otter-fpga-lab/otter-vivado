@@ -13,10 +13,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -155,6 +158,23 @@ def _load_optional_config(
         return None, path, str(exc)
 
 
+def get_default_remote_host(config_path: Path | str | None = None) -> str | None:
+    """返回配置中声明的默认远端 Linux 主机名；测试环境中未显式指定配置时不读取开发者私有配置。"""
+    if (
+        config_path is None
+        and os.environ.get("PYTEST_CURRENT_TEST")
+        and not os.environ.get("OTTER_VIVADO_REMOTE_CONFIG", "").strip()
+    ):
+        return None
+    cfg, _, _ = _load_optional_config(config_path)
+    if not cfg:
+        return None
+    default_host = str(cfg.get("default_host") or "").strip()
+    if default_host and default_host in (cfg.get("hosts") or {}):
+        return default_host
+    return None
+
+
 def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
     """返回已配置的远程 Linux 主机列表与最近一次探测缓存（纯离线，不发起 SSH）。"""
     cfg, cfg_path, cfg_err = _load_optional_config(config_path)
@@ -162,6 +182,7 @@ def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
     if cfg is None:
         return {
             "configured": False,
+            "default_host": "",
             "config_path": str(cfg_path),
             "example_path": str(example_path),
             "error": cfg_err,
@@ -198,6 +219,7 @@ def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
             "work_root": prof.get("work_root", ""),
             "max_jobs": prof.get("max_jobs", 4),
             "max_parallel_builds": prof.get("max_parallel_builds", 1),
+            "default_vivado_profile": str(prof.get("default_vivado_profile") or ""),
             "vivado_versions": sorted(viv_map.keys()),
             "vivado_profiles": viv_profiles,
             "has_shared": bool(shared),
@@ -216,6 +238,7 @@ def list_remote_hosts(config_path: Path | str | None = None) -> dict[str, Any]:
 
     return {
         "configured": True,
+        "default_host": str(cfg.get("default_host") or ""),
         "config_path": str(cfg_path),
         "example_path": str(example_path),
         "error": "",
@@ -319,7 +342,7 @@ def _resolve_auto_reference(
     store_path: Path | None = None,
 ) -> str | None:
     """为 reference='auto' 查找同一主机/工作区/工程最近一次已发布 post_route.dcp 的远端构建句柄。"""
-    if not profile.get("shared"):
+    if not rcore.is_shared_root_available(profile):
         return None
     for item in _load_store(store_path).get("builds") or []:
         if not isinstance(item, dict):
@@ -540,6 +563,7 @@ def submit_remote_xpr_build(
     )
     out: dict[str, Any] = {
         "ok": True,
+        "execution_host": host,
         "handle": rec["handle"],
         "host": host,
         "workspace": rec["workspace"],
@@ -549,9 +573,12 @@ def submit_remote_xpr_build(
         "target": eff_target,
         "jobs": submission.jobs,
         "state": rec["state"],
+        "still_running": True,
         "incremental_reference": auto_ref_note or rec["reference"],
         "watch_cmd": f'"{sys.executable}" -B -m vivado_mcp watch --remote {rec["handle"]}',
     }
+    if isinstance(submission.probe, dict) and submission.probe.get("TRANSFER_MODE"):
+        out["transfer_mode"] = submission.probe["TRANSFER_MODE"]
     if rec.get("memory_warnings"):
         out["memory_warnings"] = rec["memory_warnings"]
     pf_brief = warnings_brief(preflight_res) if preflight_res else None
@@ -620,6 +647,7 @@ def submit_remote_tcl_build(
     )
     out: dict[str, Any] = {
         "ok": True,
+        "execution_host": host,
         "handle": rec["handle"],
         "host": host,
         "workspace": rec["workspace"],
@@ -629,11 +657,407 @@ def submit_remote_tcl_build(
         "target": "script",
         "jobs": submission.jobs,
         "state": rec["state"],
+        "still_running": True,
         "watch_cmd": f'"{sys.executable}" -B -m vivado_mcp watch --remote {rec["handle"]}',
     }
+    if isinstance(submission.probe, dict) and submission.probe.get("TRANSFER_MODE"):
+        out["transfer_mode"] = submission.probe["TRANSFER_MODE"]
     if rec.get("memory_warnings"):
         out["memory_warnings"] = rec["memory_warnings"]
     return out
+
+
+_OOC_INCLUDE_EXTS = frozenset(
+    {
+        ".sv",
+        ".v",
+        ".svh",
+        ".vh",
+        ".h",
+        ".vhd",
+        ".vhdl",
+        ".inc",
+        ".mem",
+        ".hex",
+        ".coe",
+        ".mif",
+        ".dat",
+        ".txt",
+        ".xci",
+        ".xdc",
+    }
+)
+_OOC_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".runs",
+        ".sim",
+        ".work",
+        ".cache",
+        ".Xil",
+        "Debug",
+        "Download",
+        "99_垃圾堆",
+        "__pycache__",
+        "node_modules",
+    }
+)
+
+
+def _select_remote_ooc_profile(
+    profile: dict[str, Any], *, requested_profile: str | None, part: str
+) -> str:
+    """为远端 OOC 综合选择匹配的 Vivado Profile（显式 > FMSH 器件匹配 > 默认 Profile > 最高版本）。"""
+    viv_map = (profile.get("tools") or {}).get("vivado") or {}
+    if not viv_map:
+        raise rcore.CliError("远端主机未配置任何 Vivado 工具路径")
+    req = (requested_profile or "").strip()
+    if req:
+        if req not in viv_map:
+            avail = ", ".join(sorted(viv_map))
+            raise rcore.CliError(
+                f"远端主机未配置 Vivado profile {req!r}（可用: {avail}）"
+            )
+        return req
+    p_low = (part or "").strip().lower()
+    if p_low.startswith("fm"):
+        if any(tok in p_low for tok in ("325", "410", "690")):
+            for cand in ("2022.1-325t", "2018.3-325t"):
+                if cand in viv_map:
+                    return cand
+        if "50t" in p_low:
+            for cand in ("2022.1-50t", "2018.3-50t"):
+                if cand in viv_map:
+                    return cand
+        for cand in ("2022.1", "2018.3"):
+            if cand in viv_map:
+                return cand
+        raise rcore.CliError(
+            f"器件 {part} 属于国产/复微系列，但远端未匹配到对应 profile；请显式指定 profile 或改用 host='local'"
+        )
+    default_key = str(profile.get("default_vivado_profile") or "").strip()
+    if default_key and default_key in viv_map:
+        return default_key
+    return sorted(viv_map.keys())[-1]
+
+
+def submit_remote_ooc_synth(
+    host: str,
+    *,
+    top: str,
+    part: str,
+    files: list[str],
+    include_dirs: list[str] | None = None,
+    defines: dict[str, Any] | list[str] | None = None,
+    generics: dict[str, Any] | list[str] | None = None,
+    clock_port: str | None = None,
+    clock_period_ns: float | None = None,
+    synth_args: list[str] | None = None,
+    profile: str | None = None,
+    workspace: str | None = None,
+    jobs: int | None = None,
+    goal: str = "",
+    config_path: Path | str | None = None,
+    store_path: Path | None = None,
+) -> dict[str, Any]:
+    """将独立 Out-of-Context 综合打包为自包含相对路径原生 Tcl 作业并提交至远端 Linux 主机。"""
+    from vivado_mcp.batch_jobs import (
+        _RE_CLOCK_PORT,
+        _RE_SYNTH_ARG_TOKEN,
+        _normalize_kv_items,
+    )
+    from vivado_mcp.vivado.tcl_utils import tcl_quote, validate_identifier
+
+    validate_identifier(top, "top")
+    validate_identifier(part, "part")
+    if not isinstance(files, list) or not files:
+        raise ValueError("files 必须是非空源文件路径列表")
+
+    resolved_files: list[Path] = []
+    for raw_file in files:
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError("files 中的路径不能为空")
+        fpath = Path(raw_file.strip()).expanduser().resolve()
+        if not fpath.is_file():
+            raise FileNotFoundError(f"设计文件不存在: {fpath}")
+        if not str(fpath).isascii():
+            raise ValueError(f"检测到非 ASCII 源文件路径，已停止生成远端 OOC 综合脚本：{fpath}")
+        ext = fpath.suffix.lower()
+        if ext not in {".sv", ".v", ".vhd", ".vhdl", ".xci", ".xdc"}:
+            raise ValueError(
+                f"不支持的文件类型: {ext or '(无扩展名)'} ({fpath})；"
+                "支持 .sv/.v/.vhd/.vhdl/.xci/.xdc"
+            )
+        resolved_files.append(fpath)
+
+    resolved_inc_dirs: list[Path] = []
+    for raw_inc in include_dirs or []:
+        if not isinstance(raw_inc, str) or not raw_inc.strip():
+            raise ValueError("include_dirs 中的路径不能为空")
+        ipath = Path(raw_inc.strip()).expanduser().resolve()
+        if not ipath.is_dir():
+            raise FileNotFoundError(f"include 目录不存在: {ipath}")
+        if not str(ipath).isascii():
+            raise ValueError(f"检测到非 ASCII include 目录，已停止生成远端 OOC 综合脚本：{ipath}")
+        resolved_inc_dirs.append(ipath)
+
+    define_items = _normalize_kv_items(defines, kind="defines", allow_empty_val=True)
+    generic_items = _normalize_kv_items(generics, kind="generics", allow_empty_val=False)
+
+    if (clock_port is None) != (clock_period_ns is None):
+        raise ValueError("clock_port 和 clock_period_ns 必须同时提供")
+    xdc_text: str | None = None
+    if clock_port is not None and clock_period_ns is not None:
+        port_clean = str(clock_port).strip()
+        if not port_clean or not _RE_CLOCK_PORT.fullmatch(port_clean):
+            raise ValueError(f"clock_port 含非法字符: {clock_port!r}")
+        period = float(clock_period_ns)
+        if not math.isfinite(period) or period <= 0:
+            raise ValueError(f"clock_period_ns 必须是大于 0 的有限数字，收到 {clock_period_ns!r}")
+        xdc_text = f"create_clock -name ooc_clk -period {period:g} [get_ports {{{port_clean}}}]\n"
+
+    extra_tokens: list[str] = []
+    for tok in synth_args or []:
+        if not isinstance(tok, str) or not tok.strip():
+            raise ValueError("synth_args 参数不能为空")
+        clean_tok = tok.strip()
+        if not _RE_SYNTH_ARG_TOKEN.fullmatch(clean_tok):
+            raise ValueError(f"synth_args 含非法字符: {tok!r}")
+        extra_tokens.append(clean_tok)
+
+    cfg_file = Path(config_path).expanduser() if config_path else default_remote_config_path()
+    cfg = rcore.load_config(cfg_file)
+    host_profile = rcore.get_profile(cfg, host)
+    selected_profile = _select_remote_ooc_profile(
+        host_profile, requested_profile=profile, part=part
+    )
+    _, selected_ver, _ = rcore.resolve_remote_tool(
+        host_profile, selected_profile, tool_name="vivado"
+    )
+
+    all_paths = [*resolved_files, *resolved_inc_dirs]
+    try:
+        common = Path(os.path.commonpath([str(p) for p in all_paths]))
+        common_root: Path | None = common if common.is_dir() else common.parent
+    except ValueError:
+        common_root = None
+
+    with tempfile.TemporaryDirectory(prefix="otter-remote-ooc-") as tmp_name:
+        stage = Path(tmp_name)
+        src_root = stage / "src"
+        src_root.mkdir(parents=True, exist_ok=True)
+        staged_inputs: list[Path] = []
+        rel_file_map: list[tuple[Path, str]] = []
+
+        def _stage_rel_for(p: Path, fallback_idx: int) -> Path:
+            if common_root is not None:
+                return Path("src") / p.relative_to(common_root)
+            return Path("src") / f"g{fallback_idx}" / p.name
+
+        for idx, fpath in enumerate(resolved_files):
+            rel_p = _stage_rel_for(fpath, idx)
+            dst = stage / rel_p
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fpath, dst)
+            staged_inputs.append(dst)
+            rel_file_map.append((fpath, rel_p.as_posix()))
+
+        staged_inc_rels: list[str] = []
+        for idx, idir in enumerate(resolved_inc_dirs):
+            inc_rel = (
+                Path("src") / idir.relative_to(common_root)
+                if common_root is not None
+                else Path("src") / f"inc{idx}"
+            )
+            dst_dir = stage / inc_rel
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            staged_inc_rels.append(inc_rel.as_posix())
+            for cur_root, dirnames, filenames in os.walk(idir):
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d not in _OOC_SKIP_DIRS and not d.endswith((".runs", ".sim", ".gen"))
+                ]
+                cur_p = Path(cur_root)
+                for fname in filenames:
+                    src_f = cur_p / fname
+                    if src_f.suffix.lower() not in _OOC_INCLUDE_EXTS:
+                        continue
+                    rel_inside = src_f.relative_to(idir)
+                    dst_f = dst_dir / rel_inside
+                    if not dst_f.exists():
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+                        staged_inputs.append(dst_f)
+
+        read_lines: list[str] = []
+        for fpath, rel_posix in rel_file_map:
+            ext = fpath.suffix.lower()
+            expr = f'[file join $work_dir "{rel_posix}"]'
+            if ext == ".sv":
+                read_lines.append(f"read_verilog -sv {expr}")
+            elif ext == ".v":
+                read_lines.append(f"read_verilog {expr}")
+            elif ext in {".vhd", ".vhdl"}:
+                read_lines.append(f"read_vhdl {expr}")
+            elif ext == ".xci":
+                read_lines.append(f"read_ip {expr}")
+            elif ext == ".xdc":
+                read_lines.append(f"read_xdc {expr}")
+
+        if xdc_text is not None:
+            xdc_file = stage / "ooc_clock.xdc"
+            xdc_file.write_text(xdc_text, encoding="utf-8", newline="\n")
+            staged_inputs.append(xdc_file)
+            read_lines.append('read_xdc [file join $work_dir "ooc_clock.xdc"]')
+
+        synth_parts = [
+            "synth_design",
+            f"-top {top}",
+            f"-part {part}",
+            "-mode out_of_context",
+        ]
+        if staged_inc_rels:
+            for r in staged_inc_rels:
+                read_lines.insert(0, f'file mkdir [file join $work_dir "{r}"]')
+            inc_exprs = " ".join(f'[file join $work_dir "{r}"]' for r in staged_inc_rels)
+            synth_parts.append(f"-include_dirs [list {inc_exprs}]")
+        for item in define_items:
+            synth_parts.append(f"-verilog_define {tcl_quote(item)}")
+        for item in generic_items:
+            synth_parts.append(f"-generic {tcl_quote(item)}")
+        synth_parts.extend(extra_tokens)
+
+        tcl_lines = [
+            "# Generated by otter-vivado run_ooc_synth (remote Linux)",
+            f"# Top: {top} | Part: {part}",
+            "set work_dir $::env(FPGA_REMOTE_WORK_DIR)",
+            "set art_dir  $::env(FPGA_REMOTE_ARTIFACT_DIR)",
+            'if {[info exists ::env(FPGA_REMOTE_JOBS)] && [string is integer -strict $::env(FPGA_REMOTE_JOBS)] && $::env(FPGA_REMOTE_JOBS) >= 1} {',
+            "    set _jobs [expr {$::env(FPGA_REMOTE_JOBS) > 8 ? 8 : $::env(FPGA_REMOTE_JOBS)}]",
+            "    catch {set_param general.maxThreads $_jobs}",
+            "}",
+            *read_lines,
+            " ".join(synth_parts),
+            'report_timing_summary -file [file join $art_dir "timing_summary.rpt"]',
+            'report_utilization -file [file join $art_dir "utilization.rpt"]',
+            'report_utilization -hierarchical -hierarchical_depth 4 -file [file join $art_dir "utilization_hier.rpt"]',
+            'puts "REMOTE_BUILD_OOC_DONE=1"',
+            "",
+        ]
+        tcl_file = stage / "ooc_synth.tcl"
+        tcl_file.write_text("\n".join(tcl_lines), encoding="utf-8", newline="\n")
+
+        eff_ws = (workspace or "").strip() or f"ooc-{top}"
+        res = submit_remote_tcl_build(
+            host,
+            tcl_file=tcl_file,
+            name=f"ooc-{top}",
+            vivado_version=selected_ver or None,
+            tool_profile=selected_profile,
+            inputs=staged_inputs,
+            part=part,
+            root_dir=stage,
+            workspace=eff_ws,
+            jobs=jobs,
+            goal=goal or f"Linux OOC({host}) {top} [{part}]",
+            config_path=cfg_file,
+            store_path=store_path,
+        )
+    # 补充 top/part 信息回写本地跟踪表，便于控制台展示
+    with contextlib.suppress(Exception):
+        existing = _get_store_record(res["handle"], store_path=store_path)
+        if existing:
+            existing["top"] = top
+            existing["part"] = part
+            _upsert_store_record(existing, store_path=store_path)
+    res["top"] = top
+    res["part"] = part
+    res["target"] = "ooc_synth"
+    return res
+
+
+def wait_remote_ooc_synth(
+    handle: str,
+    *,
+    wait_seconds: int = 45,
+    output_dir: str | Path | None = None,
+    top: str = "",
+    part: str = "",
+    host: str = "",
+    watch_cmd: str = "",
+    poll_interval: float = 2.5,
+    config_path: Path | str | None = None,
+    store_path: Path | None = None,
+) -> dict[str, Any]:
+    """在单次 MCP 等待窗内轮询远端 OOC 综合；若按时完成则自动拉回并解析时序与资源摘要。"""
+    deadline = time.monotonic() + max(1, int(wait_seconds))
+    snap: dict[str, Any] = {}
+    while True:
+        snap = refresh_remote_build(
+            handle,
+            include_logs=True,
+            tail_lines=20,
+            config_path=config_path,
+            store_path=store_path,
+        )
+        state = str(snap.get("state") or "UNKNOWN").upper()
+        if state == "SUCCEEDED":
+            fetched = fetch_remote_artifacts(
+                handle,
+                output_dir=output_dir,
+                extract=True,
+                config_path=config_path,
+                store_path=store_path,
+            )
+            return {
+                "ok": True,
+                "status": "completed",
+                "execution_host": host or snap.get("host", ""),
+                "handle": handle,
+                "top": top,
+                "part": part,
+                "state": state,
+                "elapsed_sec": snap.get("elapsed_sec"),
+                "exit_code": snap.get("exit_code", 0),
+                "timing": fetched.get("timing") or {},
+                "utilization": fetched.get("utilization") or {},
+                "fetched_dir": fetched.get("fetched_dir", ""),
+                "artifacts_dir": fetched.get("artifacts_dir", ""),
+                "artifacts": fetched.get("artifacts") or [],
+            }
+        if state in {"FAILED", "STALE", "PACKAGING_FAILED", "CANCELLED"}:
+            return {
+                "ok": False,
+                "status": "failed" if state != "CANCELLED" else "cancelled",
+                "execution_host": host or snap.get("host", ""),
+                "handle": handle,
+                "top": top,
+                "part": part,
+                "state": state,
+                "elapsed_sec": snap.get("elapsed_sec"),
+                "exit_code": snap.get("exit_code"),
+                "current_phase": snap.get("current_phase", ""),
+                "log_tail": snap.get("log_tail") or [],
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+
+    return {
+        "ok": True,
+        "status": "running",
+        "still_running": True,
+        "execution_host": host or snap.get("host", ""),
+        "handle": handle,
+        "top": top,
+        "part": part,
+        "state": snap.get("state", "RUNNING"),
+        "current_phase": snap.get("current_phase", ""),
+        "elapsed_sec": snap.get("elapsed_sec"),
+        "watch_cmd": watch_cmd or f'"{sys.executable}" -B -m vivado_mcp watch --remote {handle}',
+    }
 
 
 def read_remote_build_logs(

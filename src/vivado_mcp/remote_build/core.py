@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -215,6 +216,15 @@ def load_config(path: Path) -> dict[str, Any]:
         raise CliError("Config must contain at least one host profile")
     for name, profile in hosts.items():
         validate_host_profile(name, profile)
+    default_host = data.get("default_host")
+    if default_host is not None:
+        if not isinstance(default_host, str) or not default_host.strip():
+            raise CliError("Invalid default_host: expected a non-empty host name")
+        if default_host not in hosts:
+            available = ", ".join(sorted(hosts))
+            raise CliError(
+                f"Invalid default_host {default_host!r}: not found in hosts ({available})"
+            )
     return data
 
 
@@ -283,6 +293,14 @@ def validate_host_profile(name: str, profile: dict[str, Any]) -> None:
             raise CliError(f"Invalid {tool_name} map for host {name}")
         for version, entry in versions.items():
             parse_remote_tool_entry(version, entry, tool_name=tool_name)
+    default_viv = profile.get("default_vivado_profile")
+    if default_viv is not None:
+        viv_versions = tools.get("vivado", {})
+        if not isinstance(default_viv, str) or default_viv not in viv_versions:
+            raise CliError(
+                f"Invalid default_vivado_profile {default_viv!r} for host {name}: "
+                f"expected one of {sorted(viv_versions)}"
+            )
 
 
 def parse_remote_tool_entry(
@@ -1140,6 +1158,34 @@ def shared_result_dir(profile: dict[str, Any], handle: BuildHandle) -> Path:
     )
 
 
+def is_shared_root_available(profile: dict[str, Any], *, timeout: float = 1.5) -> bool:
+    """快速判断配置的 SMB 共享目录是否可达；对 UNC 路径先做 445 端口短超时探测防卡死。"""
+    shared = profile.get("shared")
+    if not isinstance(shared, dict):
+        return False
+    win_root = str(shared.get("windows_root") or "").strip()
+    if not win_root:
+        return False
+    if win_root.startswith("\\\\"):
+        parts = [p for p in win_root.lstrip("\\").split("\\") if p]
+        if not parts:
+            return False
+        smb_host = parts[0]
+        try:
+            with socket.create_connection((smb_host, 445), timeout=timeout):
+                pass
+        except OSError:
+            return False
+    try:
+        return Path(win_root).is_dir()
+    except OSError:
+        return False
+
+
+def _profile_without_shared(profile: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in profile.items() if k != "shared"}
+
+
 def resolve_build_options(
     profile: dict[str, Any],
     info: ProjectInfo,
@@ -1537,13 +1583,19 @@ def submit_remote_tcl_job(
             _, base_ver, _ = resolve_remote_tool(profile, eff_tp, tool_name="vivado")
             eff_ver = base_ver
         if not eff_ver:
-            viv_keys = sorted(((profile.get("tools") or {}).get("vivado") or {}).keys())
-            for candidate_key in reversed(viv_keys):
+            viv_map = (profile.get("tools") or {}).get("vivado") or {}
+            default_key = str(profile.get("default_vivado_profile") or "").strip()
+            candidate_keys = ([default_key] if default_key in viv_map else []) + list(
+                reversed(sorted(viv_map.keys()))
+            )
+            for candidate_key in candidate_keys:
                 _, cand_ver, _ = parse_remote_tool_entry(
-                    candidate_key, profile["tools"]["vivado"][candidate_key], tool_name="vivado"
+                    candidate_key, viv_map[candidate_key], tool_name="vivado"
                 )
                 if cand_ver:
                     eff_ver = cand_ver
+                    if not eff_tp and default_key and candidate_key == default_key:
+                        eff_tp = default_key
                     break
         if not eff_ver:
             raise CliError(
@@ -1564,7 +1616,9 @@ def submit_remote_tcl_job(
 
     eff_tool_profile = (tool_profile or info.tool_profile or "").strip() or None
     eff_part = (part or info.part or "").strip()
-    if profile.get("shared"):
+    use_shared = is_shared_root_available(profile)
+    shared_fallback = bool(profile.get("shared")) and not use_shared
+    if use_shared:
         windows_root = Path(profile["shared"]["windows_root"]).resolve(strict=True)
         if info.root.is_relative_to(windows_root / "fpga-remote"):
             raise CliError("Keep Tcl input bundles outside the managed fpga-remote directory")
@@ -1577,6 +1631,8 @@ def submit_remote_tcl_job(
         tool_profile=eff_tool_profile,
         part=eff_part,
     )
+    if shared_fallback:
+        probe["TRANSFER_MODE"] = "ssh_fallback"
     _, _, tool_env = resolve_remote_tool(
         profile,
         eff_tool_profile or info.vivado_version,
@@ -1587,7 +1643,7 @@ def submit_remote_tcl_job(
     handle = BuildHandle(host, info.name, build_id, eff_workspace)
     options = BuildOptions("script")
 
-    if profile.get("shared"):
+    if use_shared:
         windows_root = Path(profile["shared"]["windows_root"]).resolve(strict=True)
         relative_stage = shared_relative_root(eff_workspace) / "inbox" / info.name / build_id
         stage = windows_root.joinpath(*relative_stage.parts)
@@ -1737,7 +1793,7 @@ printf 'EXTRACTED_FILES=%s\\n' "$(find "$root/work" -type f | wc -l)"
 """  # noqa: E501 - preserve native shell/report literal layout
             transfer = ssh_bash(profile, verify_script)
         launched = launch_remote_build(
-            profile,
+            _profile_without_shared(profile) if shared_fallback else profile,
             info,
             handle,
             selected_jobs,
@@ -1921,14 +1977,17 @@ def submit_remote_build(
     profile = get_profile(config, host)
     workspace = require_workspace(workspace or os.environ.get("CODEX_THREAD_ID"))
     info = inspect_project(project)
-    if profile.get("shared"):
+    use_shared = is_shared_root_available(profile)
+    shared_fallback = bool(profile.get("shared")) and not use_shared
+    eff_profile = profile if use_shared else _profile_without_shared(profile)
+    if use_shared:
         managed_root = (Path(profile["shared"]["windows_root"]) / "fpga-remote").resolve()
         if info.root.is_relative_to(managed_root):
             raise CliError(
                 "Keep source projects outside the managed fpga-remote directory; "
                 "workspace cleanup owns that generated area"
             )
-    base_options = resolve_build_options(profile, info, host, target, reference, workspace)
+    base_options = resolve_build_options(eff_profile, info, host, target, reference, workspace)
     from vivado_mcp.xpr_build_flow import normalize_build_kv_overrides, validate_artifact_suffix
 
     try:
@@ -1959,6 +2018,8 @@ def submit_remote_build(
         tool_profile=eff_tp,
         part=info.part,
     )
+    if shared_fallback:
+        probe["TRANSFER_MODE"] = "ssh_fallback"
     _, _, tool_env = resolve_remote_tool(
         profile,
         eff_tp or selected_version,
@@ -1969,7 +2030,7 @@ def submit_remote_build(
     build_id = datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     handle = BuildHandle(host, info.name, build_id, workspace)
     verify_output, launch_output = prepare_remote_build(
-        profile, info, handle, selected_jobs, vivado_root, options, tool_env=tool_env
+        eff_profile, info, handle, selected_jobs, vivado_root, options, tool_env=tool_env
     )
     return BuildSubmission(
         info=info,
@@ -2059,7 +2120,7 @@ def fetch_remote_build(
     output: Path,
     extract: bool,
 ) -> FetchResult:
-    if profile.get("shared"):
+    if profile.get("shared") and is_shared_root_available(profile):
         result_dir = shared_result_dir(profile, handle)
         if result_dir.exists():
             complete = result_dir / "delivery.complete"

@@ -28,14 +28,18 @@ from vivado_mcp.preflight import blocked_payload, preflight_target, run_prefligh
 from vivado_mcp.remote_bridge import (
     cancel_remote_build_job,
     fetch_remote_artifacts,
+    get_default_remote_host,
     list_remote_hosts,
     list_tracked_remote_builds,
     probe_remote_host,
     read_remote_build_logs,
     refresh_remote_build,
+    submit_remote_ooc_synth,
     submit_remote_tcl_build,
     submit_remote_xpr_build,
+    wait_remote_ooc_synth,
 )
+from vivado_mcp.remote_build.core import CliError as RemoteCliError
 from vivado_mcp.server import get_app_context, mcp
 from vivado_mcp.system_telemetry import (
     collect_system_telemetry,
@@ -295,6 +299,45 @@ def _attach_parallel_info(
             summary.pop("parallel_info", None)
 
 
+def _resolve_execution_host(
+    explicit_host: str | None,
+    *,
+    has_local_vivado_path: bool = False,
+    allow_default: bool = True,
+) -> tuple[str | None, bool]:
+    """解析目标执行主机，返回 ``(remote_host_or_None, is_explicit)``。
+
+    - ``"local"``：强制本机 Windows 执行；
+    - 非空且非 ``"auto"``：显式指定 Linux 主机（不可达时报错，不静默回退）；
+    - 省略或 ``"auto"``：未显式指定本机 ``vivado_path`` 且允许默认远端时，选用 ``default_host``。
+    """
+    raw = str(explicit_host or "").strip()
+    low = raw.lower()
+    if low == "local":
+        return None, True
+    if raw and low != "auto":
+        return raw, True
+    if has_local_vivado_path or not allow_default:
+        return None, False
+    default_host = get_default_remote_host()
+    return (default_host, False) if default_host else (None, False)
+
+
+def _attach_remote_watch_hint(res: dict[str, Any], ctx: Context = None) -> dict[str, Any]:
+    handle = str(res.get("handle") or "").strip()
+    if handle:
+        curl = _console_url(ctx, f"remote:{handle}")
+        if curl:
+            res["console_url"] = curl
+        if res.get("still_running") and not res.get("next_poll_hint"):
+            res["next_poll_hint"] = (
+                "任务已提交至远端 Linux 主机（零本机负载）；请异步执行 watch_cmd 零 Token 精准唤醒，"
+                f"或调用 remote_build(action='status', handle='{handle}') 查询；完成后调用 "
+                f"remote_build(action='fetch', handle='{handle}') 拉回产物。"
+            )
+    return res
+
+
 @mcp.tool(meta={"ui": {"resourceUri": BUILD_CARD_URI}})
 async def run_batch_tcl(
     tcl_file: str | None = None,
@@ -318,43 +361,53 @@ async def run_batch_tcl(
     ctx: Context = None,
 ) -> str:
     """托管运行 ``vivado -mode batch``，返回紧凑摘要；长构建 ``wait=False`` 后挂 ``watch_cmd``。
-    免手写 Tcl：``xpr_build={xpr, from, to_step, export_xsa, incremental, route_mode, host}``。"""
+    免手写 Tcl：``xpr_build={xpr, from, to_step, export_xsa, incremental, route_mode, host}``
+    （配置 ``default_host`` 时 ``host`` 省略/``auto`` 默认优先走 Linux 主机，``host="local"`` 强制本机）。"""
     try:
         heap_retry_tcl: str | None = None
+        remote_fallback_reason = ""
         if xpr_build:
             if tcl_file or tcl_content:
                 raise ValueError("xpr_build 时不要再传 tcl_file/tcl_content")
             spec = dict(xpr_build)
             if not spec.get("xpr"):
                 raise ValueError("xpr_build 需要 xpr（.xpr 工程路径）")
-            remote_host = str(spec.get("host") or "").strip()
+            start = str(spec.get("from") or spec.get("start") or "auto")
+            start_norm = start.strip().lower()
+            remote_host, host_explicit = _resolve_execution_host(
+                spec.get("host"),
+                has_local_vivado_path=bool(vivado_path),
+                allow_default=(start_norm != "impl"),
+            )
             if remote_host:
                 rem_target = str(spec.get("target") or spec.get("to_step") or "bitstream")
                 rem_ref = spec.get("reference")
                 if rem_ref is None and str(spec.get("incremental") or "").lower() == "auto":
                     rem_ref = "auto"
-                res = await asyncio.to_thread(
-                    submit_remote_xpr_build,
-                    remote_host,
-                    spec["xpr"],
-                    workspace=spec.get("workspace"),
-                    target=rem_target,
-                    reference=rem_ref,
-                    jobs=spec.get("jobs"),
-                    vivado_version=spec.get("vivado_version"),
-                    tool_profile=spec.get("tool_profile") or profile,
-                    generics=spec.get("generics"),
-                    verilog_defines=spec.get("verilog_defines"),
-                    artifact_suffix=str(spec.get("artifact_suffix") or ""),
-                    goal=goal or "",
-                    skip_preflight=skip_preflight,
-                )
-                if res.get("handle"):
-                    curl = _console_url(ctx, f"remote:{res['handle']}")
-                    if curl:
-                        res["console_url"] = curl
-                return _json_compact(res)
-            start = str(spec.get("from") or spec.get("start") or "auto")
+                try:
+                    res = await asyncio.to_thread(
+                        submit_remote_xpr_build,
+                        remote_host,
+                        spec["xpr"],
+                        workspace=spec.get("workspace"),
+                        target=rem_target,
+                        reference=rem_ref,
+                        jobs=spec.get("jobs"),
+                        vivado_version=spec.get("vivado_version"),
+                        tool_profile=spec.get("tool_profile") or profile,
+                        generics=spec.get("generics"),
+                        verilog_defines=spec.get("verilog_defines"),
+                        artifact_suffix=str(spec.get("artifact_suffix") or ""),
+                        goal=goal or "",
+                        skip_preflight=skip_preflight,
+                    )
+                    return _json_compact(_attach_remote_watch_hint(res, ctx))
+                except (RemoteCliError, OSError) as rem_exc:
+                    if host_explicit:
+                        raise
+                    remote_fallback_reason = (
+                        f"默认远端 {remote_host} 不可用或不兼容，已自动回退本机: {rem_exc}"
+                    )[:280]
             to_step = str(spec.get("to_step") or "write_bitstream")
             incremental = str(spec.get("incremental") or "keep")
             route_mode = str(spec.get("route_mode") or "safe")
@@ -472,6 +525,9 @@ async def run_batch_tcl(
         pf_brief = warnings_brief(preflight_res) if preflight_res else None
         if pf_brief:
             summary["preflight"] = pf_brief
+        if remote_fallback_reason:
+            summary["execution_host"] = "local"
+            summary["remote_fallback_reason"] = remote_fallback_reason
         _attach_parallel_info(summary, admission, max_bytes=2000)
         return _json_compact(summary)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
@@ -492,6 +548,7 @@ async def run_ooc_synth(
     output_dir: str | None = None,
     vivado_path: str | None = None,
     profile: str | None = None,
+    host: str | None = None,
     timeout_seconds: int | None = None,
     wait: bool = True,
     stall_seconds: int | None = None,
@@ -500,7 +557,8 @@ async def run_ooc_synth(
     goal: str | None = None,
     ctx: Context = None,
 ) -> str:
-    """独立 Out-of-Context 综合（无需 .xpr），支持 profile、``goal`` 说明与早醒，返回紧凑摘要。"""
+    """独立 Out-of-Context 综合（无需 .xpr），支持 ``host``（默认走配置的 Linux ``default_host``，
+    传 ``host="local"`` 强制本机）、``profile``、``goal`` 与早醒，返回紧凑摘要。"""
     try:
         requested_wait = (
             None
@@ -508,6 +566,51 @@ async def run_ooc_synth(
             else max(1, min(int(timeout_seconds), 1800))
         )
         wait_limit, wait_clamped = _clamp_mcp_wait_slice(requested_wait)
+        remote_fallback_reason = ""
+        remote_host, host_explicit = _resolve_execution_host(
+            host,
+            has_local_vivado_path=bool(vivado_path),
+            allow_default=True,
+        )
+        if remote_host:
+            try:
+                res = await asyncio.to_thread(
+                    submit_remote_ooc_synth,
+                    remote_host,
+                    top=top,
+                    part=part,
+                    files=files,
+                    include_dirs=include_dirs,
+                    defines=defines,
+                    generics=generics,
+                    clock_port=clock_port,
+                    clock_period_ns=clock_period_ns,
+                    synth_args=synth_args,
+                    profile=profile,
+                    goal=goal or "",
+                )
+                if wait and res.get("handle"):
+                    slice_sec = wait_limit or DEFAULT_MAX_MCP_WAIT_SECONDS
+                    res = await asyncio.to_thread(
+                        wait_remote_ooc_synth,
+                        res["handle"],
+                        wait_seconds=slice_sec,
+                        output_dir=output_dir,
+                        top=top,
+                        part=part,
+                        host=remote_host,
+                        watch_cmd=res.get("watch_cmd", ""),
+                    )
+                    if res.get("still_running") and wait_clamped:
+                        res["wait_clamped_to"] = slice_sec
+                return _json_compact(_attach_remote_watch_hint(res, ctx))
+            except (RemoteCliError, OSError) as rem_exc:
+                if host_explicit:
+                    raise
+                remote_fallback_reason = (
+                    f"默认远端 {remote_host} 不可用或不兼容，已自动回退本机: {rem_exc}"
+                )[:280]
+
         registry = _registry(ctx)
         admission = await _evaluate_start_admission(ctx, kind="ooc_synth")
         if admission and not admission.get("can_start", True) and mem_guard:
@@ -561,6 +664,9 @@ async def run_ooc_synth(
         mem_warn = await _collect_memory_warning()
         if mem_warn:
             summary["memory_warning"] = mem_warn
+        if remote_fallback_reason:
+            summary["execution_host"] = "local"
+            summary["remote_fallback_reason"] = remote_fallback_reason
         _attach_parallel_info(summary, admission, max_bytes=2000)
         return _json_compact(summary)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
@@ -862,12 +968,13 @@ async def remote_build(
             ]
             return _json_compact(data)
         if act == "probe":
-            if not host or not host.strip():
-                raise ValueError("action=probe 需要 host")
+            eff_host = (host or "").strip() or (get_default_remote_host() or "")
+            if not eff_host:
+                raise ValueError("action=probe 需要 host（或在 remote-hosts.local.json 配 default_host）")
             return _json_compact(
                 await asyncio.to_thread(
                     probe_remote_host,
-                    host.strip(),
+                    eff_host,
                     vivado_version=vivado_version,
                     tool_profile=tool_profile,
                     part=str(opts.get("part") or ""),
@@ -876,11 +983,12 @@ async def remote_build(
         if act == "submit":
             if opts.get("manifest") or (project and project.strip().lower().endswith(".json")):
                 raise ValueError("检测到 manifest (.json)，请改用 action='run_tcl'")
-            if not host or not host.strip() or not project or not project.strip():
-                raise ValueError("action=submit 需要 host 和 project（工程目录或 .xpr）")
+            eff_host = (host or "").strip() or (get_default_remote_host() or "")
+            if not eff_host or not project or not project.strip():
+                raise ValueError("action=submit 需要 host（或 default_host）和 project（工程目录或 .xpr）")
             res = await asyncio.to_thread(
                 submit_remote_xpr_build,
-                host.strip(),
+                eff_host,
                 project.strip(),
                 workspace=workspace,
                 target=target,
@@ -894,14 +1002,11 @@ async def remote_build(
                 goal=goal,
                 skip_preflight=skip_preflight,
             )
-            if res.get("handle"):
-                curl = _console_url(ctx, f"remote:{res['handle']}")
-                if curl:
-                    res["console_url"] = curl
-            return _json_compact(res)
+            return _json_compact(_attach_remote_watch_hint(res, ctx))
         if act in {"run_tcl", "run-tcl"}:
-            if not host or not host.strip():
-                raise ValueError("action=run_tcl 需要 host")
+            eff_host = (host or "").strip() or (get_default_remote_host() or "")
+            if not eff_host:
+                raise ValueError("action=run_tcl 需要 host（或在 remote-hosts.local.json 配 default_host）")
             manifest = opts.get("manifest") or (
                 project.strip() if project and project.strip().lower().endswith(".json") else None
             )
@@ -910,7 +1015,7 @@ async def remote_build(
             )
             res = await asyncio.to_thread(
                 submit_remote_tcl_build,
-                host.strip(),
+                eff_host,
                 manifest=manifest,
                 tcl_file=tcl_file,
                 name=str(opts.get("name") or ""),
@@ -924,11 +1029,7 @@ async def remote_build(
                 jobs=jobs,
                 goal=goal,
             )
-            if res.get("handle"):
-                curl = _console_url(ctx, f"remote:{res['handle']}")
-                if curl:
-                    res["console_url"] = curl
-            return _json_compact(res)
+            return _json_compact(_attach_remote_watch_hint(res, ctx))
         if act == "status":
             if handle and handle.strip():
                 res = await asyncio.to_thread(
